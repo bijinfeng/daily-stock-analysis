@@ -1,0 +1,60 @@
+{
+  "name": "Daily Stock Analysis",
+  "id": "com.example.dailystockanalysis",
+  "version": "1.0.0",
+  "build": 1,
+  "icon": "assets/icon.svg",
+  "theme": "theme.json",
+  "locales": [
+    "zh-CN",
+    "en"
+  ],
+  "window": {
+    "title": "Daily Stock Analysis",
+    "defaultSize": {
+      "width": 1280,
+      "height": 820
+    },
+    "minSize": {
+      "width": 960,
+      "height": 640
+    },
+    "titleBar": {
+      "style": "hidden",
+      "height": 40
+    }
+  },
+  "web": {
+    "history": true
+  },
+  "tailwind": {
+    "ease": {
+      "standard": [
+        0.22,
+        1,
+        0.36,
+        1
+      ],
+      "enter": [
+        0,
+        0,
+        0.2,
+        1
+      ],
+      "exit": [
+        0.4,
+        0,
+        1,
+        1
+      ]
+    }
+  },
+  "dependencies": {
+    "dsa-native": {
+      "path": "ext/dsa-native"
+    },
+    "nsh-ui": "^0.2.0",
+    "nsh-icon": "^0.2.6",
+    "nsh-icon-lucide": "^0.2.6"
+  }
+}

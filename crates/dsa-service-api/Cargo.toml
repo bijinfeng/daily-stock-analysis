@@ -1,0 +1,26 @@
+[package]
+name = "dsa-service-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+dsa-plugin-api = { path = "../dsa-plugin-api" }
+dsa-plugin-host = { path = "../dsa-plugin-host" }
+dsa-service-security = { path = "../dsa-service-security" }
+dsa-ui-api = { path = "../dsa-ui-api" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tower.workspace = true
+

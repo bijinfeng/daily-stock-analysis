@@ -1,0 +1,472 @@
+_version: 2
+
+app.name:
+  en: Daily Stock Analysis
+  zh-CN: 股票智能分析
+app.tagline:
+  en: Decision workspace
+  zh-CN: 决策工作台
+
+shell.navigation:
+  en: Primary navigation
+  zh-CN: 主导航
+shell.openNavigation:
+  en: Open navigation
+  zh-CN: 打开导航
+shell.closeNavigation:
+  en: Close navigation
+  zh-CN: 关闭导航
+shell.appearance:
+  en: Appearance
+  zh-CN: 外观
+shell.appearance.system:
+  en: System
+  zh-CN: 跟随系统
+shell.appearance.light:
+  en: Light
+  zh-CN: 浅色
+shell.appearance.dark:
+  en: Dark
+  zh-CN: 深色
+shell.language:
+  en: Language
+  zh-CN: 语言
+shell.language.system:
+  en: Follow system
+  zh-CN: 跟随系统
+shell.language.zh:
+  en: 简体中文
+  zh-CN: 简体中文
+shell.language.en:
+  en: English
+  zh-CN: English
+
+nav.section.research:
+  en: Research
+  zh-CN: 研究
+nav.section.portfolio:
+  en: Portfolio
+  zh-CN: 组合
+nav.section.system:
+  en: System
+  zh-CN: 系统
+nav.home:
+  en: Today
+  zh-CN: 今日概览
+nav.home.desc:
+  en: Watchlist summary and quick analysis
+  zh-CN: 自选摘要与快速分析
+nav.agent:
+  en: Strategy Agent
+  zh-CN: 策略问股
+nav.agent.desc:
+  en: Multi-turn strategy research
+  zh-CN: 多轮策略研究
+nav.screener:
+  en: Smart Screener
+  zh-CN: 智能选股
+nav.screener.desc:
+  en: Discover opportunities by rule
+  zh-CN: 按条件发现机会
+nav.holdings:
+  en: Holdings
+  zh-CN: 真实持仓
+nav.holdings.desc:
+  en: Cost, position and risk
+  zh-CN: 成本、仓位与风险
+nav.signals:
+  en: Decision Signals
+  zh-CN: 决策信号
+nav.signals.desc:
+  en: Scores and action checklist
+  zh-CN: 评分与操作检查
+nav.backtest:
+  en: Backtest
+  zh-CN: 历史回测
+nav.backtest.desc:
+  en: Validate strategy performance
+  zh-CN: 验证策略表现
+nav.alerts:
+  en: Alerts
+  zh-CN: 提醒
+nav.alerts.desc:
+  en: Price and event notifications
+  zh-CN: 价格与事件通知
+nav.data:
+  en: Data Center
+  zh-CN: 数据中心
+nav.data.desc:
+  en: Sources and refresh status
+  zh-CN: 数据源与更新状态
+nav.usage:
+  en: Token Usage
+  zh-CN: Token 用量
+nav.usage.desc:
+  en: Model call cost
+  zh-CN: 模型调用开销
+nav.settings:
+  en: Settings
+  zh-CN: 系统设置
+nav.settings.desc:
+  en: Models, delivery and preferences
+  zh-CN: 模型、推送与偏好
+nav.gallery:
+  en: UI Gallery
+  zh-CN: 组件画廊
+nav.gallery.desc:
+  en: UI baseline and state review
+  zh-CN: UI 基线与状态验收
+
+home.eyebrow:
+  en: Workspace
+  zh-CN: 工作台
+home.title:
+  en: Today's decision desk
+  zh-CN: 今日决策台
+home.description:
+  en: Bring watchlist moves, signals and risks together, then make the next action obvious.
+  zh-CN: 聚合自选变化、信号和风险，把下一步行动放在最显眼的位置。
+home.action.analyze:
+  en: Start analysis
+  zh-CN: 开始分析
+home.action.settings:
+  en: Open settings
+  zh-CN: 打开设置
+home.demoBadge:
+  en: UI preview
+  zh-CN: 界面预览
+home.market.title:
+  en: Market overview
+  zh-CN: 市场概览
+home.market.description:
+  en: Sample data validates hierarchy only and will be replaced by the quote provider.
+  zh-CN: 示例数据仅用于验证界面层级，接入行情源后自动替换。
+home.market.a:
+  en: Shanghai Composite
+  zh-CN: 上证指数
+home.market.hk:
+  en: Hang Seng Index
+  zh-CN: 恒生指数
+home.market.us:
+  en: NASDAQ
+  zh-CN: 纳斯达克
+home.watchlist.title:
+  en: Focus list
+  zh-CN: 重点自选
+home.watchlist.description:
+  en: "Market colors follow the Chinese convention: red for gains, green for losses."
+  zh-CN: 涨跌颜色遵循 A 股约定：红涨、绿跌。
+home.watchlist.symbol:
+  en: Stock / symbol
+  zh-CN: 股票 / 代码
+home.watchlist.price:
+  en: Last
+  zh-CN: 最新价
+home.watchlist.change:
+  en: Change
+  zh-CN: 涨跌幅
+home.watchlist.signal:
+  en: Signal
+  zh-CN: 决策信号
+home.watchlist.signal.hold:
+  en: Watch
+  zh-CN: 观察
+home.watchlist.signal.buy:
+  en: Opportunity
+  zh-CN: 关注机会
+home.watchlist.signal.risk:
+  en: Risk
+  zh-CN: 注意风险
+home.analysis.title:
+  en: Quick analysis
+  zh-CN: 快速分析
+home.analysis.description:
+  en: Enter a symbol or company name to prepare the next analysis flow.
+  zh-CN: 输入股票代码或名称，进入后续分析流程。
+home.analysis.label:
+  en: Symbol / company
+  zh-CN: 股票代码 / 名称
+home.analysis.placeholder:
+  en: Try 600519, AAPL or Tencent
+  zh-CN: 例如 600519、AAPL 或 腾讯控股
+home.analysis.submit:
+  en: Create analysis task
+  zh-CN: 创建分析任务
+home.analysis.submitted:
+  en: "Local draft recorded: %{query}"
+  zh-CN: 已记录本地草稿：%{query}
+home.analysis.empty:
+  en: Enter a symbol or company name.
+  zh-CN: 请输入股票代码或名称
+home.analysis.disclaimer:
+  en: "Initialization stage: no analysis backend is connected yet."
+  zh-CN: 当前为应用初始化阶段，尚未连接分析后端。
+home.status.title:
+  en: System status
+  zh-CN: 系统状态
+home.status.description:
+  en: The local interface layer is running and ready for feature modules.
+  zh-CN: 本地界面层已运行，后续模块可以沿用同一套基础组件。
+home.status.one:
+  en: Theme and components
+  zh-CN: 主题与组件
+home.status.oneValue:
+  en: Ready
+  zh-CN: 已就绪
+home.status.two:
+  en: Preference persistence
+  zh-CN: 偏好持久化
+home.status.twoValue:
+  en: Enabled
+  zh-CN: 已启用
+home.status.three:
+  en: Analysis engine
+  zh-CN: 分析引擎
+home.status.threeValue:
+  en: Not connected
+  zh-CN: 待接入
+home.status.help:
+  en: Review design rules and component baseline
+  zh-CN: 查看设计规范与组件基线
+
+page.placeholder.badge:
+  en: Module entry
+  zh-CN: 模块入口
+page.placeholder.title:
+  en: Module prepared
+  zh-CN: 模块已预留
+page.placeholder.description:
+  en: Navigation and the design system already support this page. Its product workflow can be implemented here next.
+  zh-CN: 这个功能页的结构已经接入，但业务实现尚未开始。下一步可直接在这里实现页面，无需再改导航和设计系统。
+page.placeholder.back:
+  en: Back to Today
+  zh-CN: 返回今日概览
+page.placeholder.openGallery:
+  en: Open UI Gallery
+  zh-CN: 查看组件画廊
+
+gallery.eyebrow:
+  en: Design system
+  zh-CN: 设计系统
+gallery.title:
+  en: Components and states
+  zh-CN: 组件与状态
+gallery.description:
+  en: Review the foundational controls in light, dark and mobile layouts. Every example uses semantic tokens.
+  zh-CN: 在浅色、深色和移动端布局中验收基础组件。所有示例都使用语义 Token。
+gallery.section.buttons:
+  en: Buttons
+  zh-CN: 按钮
+gallery.section.buttonsDesc:
+  en: Variants, sizes and disabled or busy states.
+  zh-CN: 变体、尺寸与禁用或加载状态。
+gallery.section.inputs:
+  en: Inputs and fields
+  zh-CN: 输入与字段
+gallery.section.inputsDesc:
+  en: Labels, help, errors and selection controls.
+  zh-CN: 标签、说明、错误和选择控件。
+gallery.section.controls:
+  en: Choice controls
+  zh-CN: 选择控件
+gallery.section.controlsDesc:
+  en: Tabs, segmented control, checkbox and switch.
+  zh-CN: Tabs、分段控件、复选框与开关。
+gallery.section.feedback:
+  en: Feedback
+  zh-CN: 反馈
+gallery.section.feedbackDesc:
+  en: Badges, progress, skeleton and empty state.
+  zh-CN: 徽标、进度、骨架与空状态。
+gallery.section.overlays:
+  en: Overlays
+  zh-CN: 浮层
+gallery.section.overlaysDesc:
+  en: Dialog and side sheet.
+  zh-CN: 对话框与侧边 Sheet。
+gallery.button.primary:
+  en: Primary action
+  zh-CN: 主操作
+gallery.button.secondary:
+  en: Secondary
+  zh-CN: 次操作
+gallery.button.outline:
+  en: Outline
+  zh-CN: 描边
+gallery.button.ghost:
+  en: Ghost
+  zh-CN: 轻量
+gallery.button.danger:
+  en: Delete
+  zh-CN: 删除
+gallery.button.loading:
+  en: Working
+  zh-CN: 处理中
+gallery.button.selected:
+  en: Selected
+  zh-CN: 已选中
+gallery.button.disabled:
+  en: Disabled
+  zh-CN: 不可用
+gallery.input.name:
+  en: Symbol
+  zh-CN: 股票代码
+gallery.input.help:
+  en: Supports A-share, Hong Kong and US symbols.
+  zh-CN: 支持 A 股、港股和美股代码。
+gallery.input.placeholder:
+  en: Search symbol or company
+  zh-CN: 搜索代码或名称
+gallery.input.error:
+  en: Enter a valid symbol.
+  zh-CN: 请输入有效的代码。
+gallery.select.label:
+  en: Market
+  zh-CN: 市场
+gallery.select.placeholder:
+  en: Select a market
+  zh-CN: 选择市场
+gallery.select.a:
+  en: A-shares
+  zh-CN: A 股
+gallery.select.hk:
+  en: Hong Kong
+  zh-CN: 港股
+gallery.select.us:
+  en: United States
+  zh-CN: 美股
+gallery.tab.overview:
+  en: Overview
+  zh-CN: 概览
+gallery.tab.signal:
+  en: Signal
+  zh-CN: 信号
+gallery.tab.risk:
+  en: Risk
+  zh-CN: 风险
+gallery.tabs.label:
+  en: Sample views
+  zh-CN: 示例视图
+gallery.segment.system:
+  en: System
+  zh-CN: 系统
+gallery.segment.light:
+  en: Light
+  zh-CN: 浅色
+gallery.segment.dark:
+  en: Dark
+  zh-CN: 深色
+gallery.controls.checkbox:
+  en: Enable pre-market alert
+  zh-CN: 启用盘前提醒
+gallery.controls.switch:
+  en: Show sample data
+  zh-CN: 显示示例数据
+gallery.badge.up:
+  en: Up +2.31%
+  zh-CN: 上涨 +2.31%
+gallery.badge.down:
+  en: Down -1.08%
+  zh-CN: 下跌 -1.08%
+gallery.badge.flat:
+  en: Flat 0.00%
+  zh-CN: 平盘 0.00%
+gallery.badge.success:
+  en: Data updated
+  zh-CN: 数据已更新
+gallery.badge.warning:
+  en: Delayed
+  zh-CN: 数据延迟
+gallery.badge.info:
+  en: New signal
+  zh-CN: 新信号
+gallery.progress.label:
+  en: Batch progress
+  zh-CN: 分页任务进度
+gallery.progress.value:
+  en: 64% complete
+  zh-CN: 已完成 64%
+gallery.empty.title:
+  en: No watchlist items
+  zh-CN: 暂无自选
+gallery.empty.description:
+  en: Add a stock to see its latest decision summary here.
+  zh-CN: 添加股票后，这里会显示最新决策摘要。
+gallery.empty.action:
+  en: Add watchlist item
+  zh-CN: 添加自选
+gallery.dialog.open:
+  en: Open dialog
+  zh-CN: 打开对话框
+gallery.dialog.title:
+  en: Remove this watchlist item?
+  zh-CN: 确认移除自选？
+gallery.dialog.description:
+  en: Saved historical reports remain available after removal.
+  zh-CN: 移除后不会影响已保存的历史报告。
+gallery.dialog.cancel:
+  en: Cancel
+  zh-CN: 取消
+gallery.dialog.confirm:
+  en: Remove
+  zh-CN: 确认移除
+gallery.sheet.open:
+  en: Open side panel
+  zh-CN: 打开侧边面板
+gallery.sheet.title:
+  en: Filters
+  zh-CN: 筛选条件
+gallery.sheet.description:
+  en: Filter the watchlist by market, score and signal.
+  zh-CN: 按市场、评分与信号类型筛选自选。
+gallery.sheet.footer:
+  en: Apply filters
+  zh-CN: 应用筛选
+gallery.toast.show:
+  en: Show notification
+  zh-CN: 显示通知
+gallery.toast.title:
+  en: Settings saved
+  zh-CN: 设置已保存
+gallery.toast.description:
+  en: Appearance and language apply immediately and restore on next launch.
+  zh-CN: 外观和语言会立即生效，并在下次启动时恢复。
+gallery.tooltip:
+  en: Details
+  zh-CN: 说明
+gallery.tooltip.content:
+  en: A consistent hint built from semantic tokens
+  zh-CN: 使用语义 Token 的统一提示
+gallery.popover.open:
+  en: View status
+  zh-CN: 查看状态
+gallery.popover.title:
+  en: UI layer status
+  zh-CN: 界面层状态
+gallery.popover.description:
+  en: Components wrap the behavior of nsh/base.
+  zh-CN: 组件已基于 nsh/base 的行为封装。
+gallery.menu.open:
+  en: More actions
+  zh-CN: 更多操作
+gallery.menu.copy:
+  en: Copy code
+  zh-CN: 复制代码
+gallery.menu.refresh:
+  en: Refresh data
+  zh-CN: 刷新数据
+gallery.menu.delete:
+  en: Remove item
+  zh-CN: 移除自选
+common.loading:
+  en: Loading
+  zh-CN: 加载中
+common.close:
+  en: Close
+  zh-CN: 关闭
+common.cancel:
+  en: Cancel
+  zh-CN: 取消
+common.confirm:
+  en: Confirm
+  zh-CN: 确认

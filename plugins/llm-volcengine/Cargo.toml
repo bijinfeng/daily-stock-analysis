@@ -1,0 +1,14 @@
+[package]
+name = "llm-volcengine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsa-plugin-api = { path = "../../crates/dsa-plugin-api" }
+dsa-service-http = { path = "../../crates/dsa-service-http" }
+llm-core = { path = "../llm-core" }
+
+[dev-dependencies]
+tokio.workspace = true

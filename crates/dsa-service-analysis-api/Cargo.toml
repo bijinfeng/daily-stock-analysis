@@ -1,0 +1,27 @@
+[package]
+name = "dsa-service-analysis-api"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+# Independently buildable because the root workspace manifest is read-only in
+# this change stream.
+
+[dependencies]
+analysis-core = { path = "../../plugins/analysis-core" }
+axum = { version = "0.8.9", features = ["json", "query"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+dsa-service-api = { path = "../dsa-service-api" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+dsa-plugin-api = { path = "../dsa-plugin-api" }
+dsa-plugin-host = { path = "../dsa-plugin-host" }
+dsa-service-storage = { path = "../dsa-service-storage" }
+dsa-ui-api = { path = "../dsa-ui-api" }
+http-body-util = "0.1.5"
+rusqlite = { version = "0.42.0", features = ["backup", "bundled"] }
+tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5.3", features = ["util"] }

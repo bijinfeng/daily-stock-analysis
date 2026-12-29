@@ -1,0 +1,365 @@
+import { Scroll, Text, View, resource, signal } from "nsh";
+import { Icon } from "nsh-icon";
+import {
+  ArrowRight,
+  CircleAlert,
+  KeyRound,
+  Lock,
+  LogIn,
+  LogOut,
+  RefreshCw,
+  ShieldCheck,
+} from "nsh-icon-lucide";
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Field,
+  FieldDescription,
+  FieldError,
+  FieldLabel,
+  Input,
+  Skeleton,
+  toast,
+} from "nsh-ui";
+import {
+  errorMessage,
+  fetchAuthStatus,
+  isServiceUnavailable,
+  login,
+  logout,
+} from "../api";
+import { DisabledAlert, ErrorAlert } from "../components";
+
+const SETUP_STATE_LABEL: Record<string, string> = {
+  enabled: "登录保护已启用",
+  password_retained: "登录保护未开启，已保留密码",
+  no_password: "登录保护未开启，尚未设置密码",
+};
+
+function setupStateLabel(value: string): string {
+  return SETUP_STATE_LABEL[value] ?? (value || "未知状态");
+}
+
+function PanelHeader(props: { title: string; icon: string; tone?: "default" | "success" | "warning" }) {
+  const toneClass = () => {
+    if (props.tone === "success") return "bg-success-soft text-success";
+    if (props.tone === "warning") return "bg-warning-soft text-warning";
+    return "bg-muted text-muted-foreground";
+  };
+  return (
+    <View class="flex-row items-center gap-2.5">
+      <View class={`size-9 items-center justify-center rounded-(--radius-sm) ${toneClass()}`}>
+        <Icon icon={props.icon} size={18} class="text-current" />
+      </View>
+      <View class="min-w-0 flex-1 gap-0.5">
+        <Text class="truncate text-base font-semibold text-foreground" role="header" accessibilityLevel={2}>
+          {props.title}
+        </Text>
+        <Text class="truncate text-xs text-muted-foreground">Daily Stock Analysis</Text>
+      </View>
+    </View>
+  );
+}
+
+function LoadingPanel() {
+  return (
+    <View class="gap-3" accessibilityState={{ busy: true }} accessibilityLabel="正在加载登录状态">
+      <View class="flex-row items-center gap-2.5">
+        <Skeleton class="size-9 rounded-(--radius-sm)" />
+        <View class="flex-1 gap-1.5">
+          <Skeleton class="h-4 w-28" />
+          <Skeleton class="h-2.5 w-40" />
+        </View>
+      </View>
+      <Skeleton class="h-3 w-full" />
+      <Skeleton class="h-8 w-full rounded-(--radius-sm)" />
+      <Skeleton class="h-8 w-full rounded-(--radius-sm)" />
+    </View>
+  );
+}
+
+function DisabledLoginPanel(props: { onEnter?: () => void }) {
+  return (
+    <View class="gap-4">
+      <PanelHeader title="当前未开启登录保护" icon={ShieldCheck} tone="success" />
+      <Text class="text-sm leading-5 text-muted-foreground">
+        服务端未启用认证，本机访问无需输入密码。你仍然可以进入工作台。
+      </Text>
+      <View class="flex-row items-center gap-2 rounded-(--radius-sm) bg-success-soft px-2.5 py-2">
+        <Icon icon={ShieldCheck} size={14} class="shrink-0 text-success" />
+        <Text class="min-w-0 flex-1 text-xs text-success">当前访问不受登录保护限制。</Text>
+      </View>
+      <Button
+        class="w-full"
+        onPress={() => {
+          toast("已进入工作台", { kind: "success" });
+          props.onEnter?.();
+        }}
+        accessibilityLabel="进入工作台"
+      >
+        <Icon icon={ArrowRight} size={16} class="text-current" />
+        <Text class="text-sm text-current">进入工作台</Text>
+      </Button>
+    </View>
+  );
+}
+
+function LoggedInPanel(props: {
+  busy: boolean;
+  message: string;
+  onEnter?: () => void;
+  onLogout: () => void;
+}) {
+  return (
+    <View class="gap-4">
+      <PanelHeader title="已登录" icon={ShieldCheck} tone="success" />
+      <Text class="text-sm leading-5 text-muted-foreground">
+        当前会话已通过认证，可以直接进入工作台。
+      </Text>
+      <If when={props.message}>
+        <View class="flex-row items-start gap-1.5 rounded-(--radius-sm) bg-destructive-soft px-2.5 py-2">
+          <Icon icon={CircleAlert} size={14} class="shrink-0 text-destructive" />
+          <Text class="min-w-0 flex-1 text-xs text-destructive">{props.message}</Text>
+        </View>
+      </If>
+      <View class="flex-row flex-wrap gap-2">
+        <Button class="min-w-[128px] flex-1" onPress={props.onEnter} accessibilityLabel="进入工作台">
+          <Icon icon={ArrowRight} size={16} class="text-current" />
+          <Text class="text-sm text-current">进入工作台</Text>
+        </Button>
+        <Button
+          variant="outline"
+          class="min-w-[128px] flex-1"
+          loading={props.busy}
+          onPress={props.onLogout}
+          accessibilityLabel="退出登录"
+        >
+          <Icon icon={LogOut} size={16} class="text-current" />
+          <Text class="text-sm text-current">退出登录</Text>
+        </Button>
+      </View>
+    </View>
+  );
+}
+
+function NoPasswordPanel(props: { setupState: string; onRetry: () => void }) {
+  return (
+    <View class="gap-4">
+      <PanelHeader title="尚未设置登录密码" icon={Lock} tone="warning" />
+      <Empty class="border-0 p-2">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <Icon icon={KeyRound} size={20} class="text-muted-foreground" />
+          </EmptyMedia>
+          <EmptyTitle>暂无可用于登录的密码</EmptyTitle>
+          <EmptyDescription>
+            服务端已开启登录保护，但尚未配置管理员密码（{setupStateLabel(props.setupState)}）。
+          </EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>
+          <Button variant="outline" size="sm" onPress={props.onRetry} accessibilityLabel="重新检查登录状态">
+            <Icon icon={RefreshCw} size={14} class="text-current" />
+            <Text class="text-sm text-current">重新检查</Text>
+          </Button>
+        </EmptyContent>
+      </Empty>
+    </View>
+  );
+}
+
+export function LoginPage(props: { onEnter?: () => void }) {
+  const refreshTick = signal(0);
+  const password = signal("");
+  const validation = signal("");
+  const submitting = signal(false);
+  const loginError = signal("");
+  const loginDisabled = signal(false);
+  const loggingOut = signal(false);
+  const logoutError = signal("");
+
+  const status = resource(refreshTick, async (_tick, { signal: abort }) => fetchAuthStatus(abort));
+
+  const dismissMessages = () => {
+    loginError.set("");
+    loginDisabled.set(false);
+    logoutError.set("");
+  };
+
+  const submit = async () => {
+    if (submitting()) return;
+    const value = password();
+    if (!value) {
+      validation.set("请输入管理员密码");
+      return;
+    }
+    validation.set("");
+    loginError.set("");
+    loginDisabled.set(false);
+    submitting.set(true);
+    try {
+      const result = await login(value);
+      if (result.authEnabled === false) {
+        // 服务端已关闭登录保护：按未开启保护处理，直接进入工作台。
+        password.set("");
+        toast("当前未开启登录保护", { kind: "info" });
+        props.onEnter?.();
+        status.refetch();
+        return;
+      }
+      password.set("");
+      toast("登录成功", { kind: "success" });
+      props.onEnter?.();
+      status.refetch();
+    } catch (error) {
+      if (isServiceUnavailable(error)) {
+        loginDisabled.set(true);
+      }
+      loginError.set(errorMessage(error));
+    } finally {
+      submitting.set(false);
+    }
+  };
+
+  const doLogout = async () => {
+    if (loggingOut()) return;
+    dismissMessages();
+    loggingOut.set(true);
+    try {
+      await logout();
+      toast("已退出登录", { kind: "success" });
+      status.refetch();
+    } catch (error) {
+      logoutError.set(errorMessage(error));
+    } finally {
+      loggingOut.set(false);
+    }
+  };
+
+  const retry = () => {
+    dismissMessages();
+    status.refetch();
+  };
+
+  return (
+    <Scroll
+      class="flex-1 min-h-0"
+      contentClass="gap-4 p-4 md:p-6"
+      contentStyle={{ flexGrow: 1, justifyContent: "center" }}
+    >
+      <View class="w-full items-center gap-4">
+        <View class="w-full max-w-[360px] gap-3">
+          <View class="flex-row items-center gap-2.5 px-1">
+            <View class="size-8 items-center justify-center rounded-(--radius-sm) bg-accent">
+              <Icon icon={LogIn} size={16} class="text-accent-foreground" />
+            </View>
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="truncate text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>
+                登录
+              </Text>
+              <Text class="truncate text-sm text-muted-foreground">访问股票智能分析工作台</Text>
+            </View>
+            <Badge variant="secondary" presentation="dot">安全认证</Badge>
+          </View>
+
+          <View class="gap-4 rounded-(--radius-md) border border-border bg-card p-4">
+            <If when={status.loading() && !status()}>
+              <LoadingPanel />
+            </If>
+
+            <If when={status.error() && isServiceUnavailable(status.error())}>
+              <DisabledAlert detail="认证服务暂时不可用（HTTP 503）。请确认登录插件已启用后重试。" onRetry={retry} />
+            </If>
+            <If when={status.error() && !isServiceUnavailable(status.error())}>
+              <ErrorAlert title="无法获取登录状态" error={status.error()} onRetry={retry} retryLabel="重试加载登录状态" />
+            </If>
+
+            <If when={status() && !status.error()}>
+              <If when={!status()!.authEnabled}>
+                <DisabledLoginPanel onEnter={props.onEnter} />
+              </If>
+
+              <If when={status()!.authEnabled && status()!.loggedIn}>
+                <LoggedInPanel
+                  busy={loggingOut()}
+                  message={logoutError()}
+                  onEnter={props.onEnter}
+                  onLogout={doLogout}
+                />
+              </If>
+
+              <If when={status()!.authEnabled && !status()!.loggedIn && !status()!.passwordSet}>
+                <NoPasswordPanel setupState={status()!.setupState} onRetry={retry} />
+              </If>
+
+              <If when={status()!.authEnabled && !status()!.loggedIn && status()!.passwordSet}>
+                <View class="gap-4">
+                  <PanelHeader title="输入管理员密码" icon={Lock} />
+                  <Field invalid={validation().length > 0}>
+                    <FieldLabel>
+                      <Text>管理员密码</Text>
+                    </FieldLabel>
+                    <Input
+                      value={password()}
+                      onChange={({ value }) => {
+                        password.set(value);
+                        if (validation()) validation.set("");
+                        if (loginError()) loginError.set("");
+                      }}
+                      onSubmit={submit}
+                      placeholder="请输入管理员密码"
+                      accessibilityLabel="管理员密码"
+                      masked={true}
+                      autoComplete="password"
+                      maxLength={256}
+                    />
+                    <FieldDescription>
+                      密码仅用于本次登录校验，不会保存在本地。
+                    </FieldDescription>
+                    <FieldError>{validation()}</FieldError>
+                  </Field>
+
+                  <If when={loginError()}>
+                    <Alert variant={loginDisabled() ? "warning" : "destructive"} icon={loginDisabled() ? "info" : "triangle-alert"}>
+                      <AlertTitle>{loginDisabled() ? "该功能插件已禁用" : "登录失败"}</AlertTitle>
+                      <AlertDescription>{loginError()}</AlertDescription>
+                    </Alert>
+                  </If>
+
+                  <Button
+                    class="w-full"
+                    loading={submitting()}
+                    disabled={!password() || submitting()}
+                    onPress={submit}
+                    accessibilityLabel="登录"
+                  >
+                    <Icon icon={LogIn} size={16} class="text-current" />
+                    <Text class="text-sm text-current">登录</Text>
+                  </Button>
+                  <If when={!password()}>
+                    <Text class="text-xs text-muted-foreground">请输入管理员密码后登录。</Text>
+                  </If>
+                </View>
+              </If>
+            </If>
+          </View>
+
+          <View class="flex-row flex-wrap items-center justify-center gap-1.5 px-1">
+            <Icon icon={ShieldCheck} size={12} class="text-muted-foreground" />
+            <Text class="text-xs text-muted-foreground">
+              {status()?.setupState ? setupStateLabel(status()!.setupState) : "会话状态由服务端管理"}
+            </Text>
+          </View>
+        </View>
+      </View>
+    </Scroll>
+  );
+}

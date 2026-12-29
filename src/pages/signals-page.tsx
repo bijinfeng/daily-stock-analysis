@@ -1,0 +1,784 @@
+import { Scroll, Text, View, resource, signal } from "nsh";
+import { Icon } from "nsh-icon";
+import {
+  Activity,
+  ChevronLeft,
+  ChevronRight,
+  RefreshCw,
+  Search,
+  Target,
+  TrendingDown,
+  TrendingUp,
+} from "nsh-icon-lucide";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  Badge,
+  Button,
+  Field,
+  FieldLabel,
+  Input,
+  Select,
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+  toast,
+  type BadgeVariant,
+  type SelectItem,
+} from "nsh-ui";
+import {
+  errorMessage,
+  fetchDecisionSignals,
+  fetchOutcomeStats,
+  fetchSignalFeedback,
+  fetchSignalOutcomes,
+  isServiceUnavailable,
+  putSignalFeedback,
+  updateDecisionSignalStatus,
+  type DecisionSignal,
+  type Page,
+  type SignalFeedback,
+  type SignalOutcome,
+} from "../api";
+import {
+  DisabledAlert,
+  EmptyState,
+  MetricCell,
+  ErrorAlert,
+  LoadingCard,
+  PageHeader,
+  SectionHeading,
+  StatTile,
+} from "../components";
+import { actionLabel, fmtDateTime, fmtPct, fmtPrice, planQualityLabel, signalStatusLabel } from "../format";
+
+const PAGE_SIZE = 12;
+
+const MARKET_ITEMS: SelectItem[] = [
+  { value: "", title: "全部市场" },
+  { value: "cn", title: "A 股" },
+  { value: "hk", title: "港股" },
+  { value: "us", title: "美股" },
+  { value: "jp", title: "日本" },
+  { value: "kr", title: "韩国" },
+  { value: "tw", title: "台湾" },
+  { value: "au", title: "澳洲" },
+];
+
+const ACTION_ITEMS: SelectItem[] = [
+  { value: "", title: "全部操作" },
+  { value: "buy", title: "买入" },
+  { value: "add", title: "加仓" },
+  { value: "hold", title: "持有" },
+  { value: "reduce", title: "减仓" },
+  { value: "sell", title: "卖出" },
+  { value: "watch", title: "观望" },
+  { value: "avoid", title: "回避" },
+  { value: "alert", title: "提醒" },
+];
+
+const STATUS_ITEMS: SelectItem[] = [
+  { value: "", title: "全部状态" },
+  { value: "active", title: "生效中" },
+  { value: "expired", title: "已过期" },
+  { value: "invalidated", title: "已失效" },
+  { value: "closed", title: "已结束" },
+  { value: "archived", title: "已归档" },
+];
+
+const SOURCE_ITEMS: SelectItem[] = [
+  { value: "", title: "全部来源" },
+  { value: "analysis", title: "分析报告" },
+  { value: "agent", title: "策略问股" },
+  { value: "alert", title: "提醒" },
+  { value: "market_review", title: "市场复盘" },
+  { value: "manual", title: "手动" },
+];
+
+const MARKET_LABEL: Record<string, string> = {
+  cn: "A 股",
+  hk: "港股",
+  us: "美股",
+  jp: "日本",
+  kr: "韩国",
+  tw: "台湾",
+  au: "澳洲",
+};
+
+const PHASE_LABEL: Record<string, string> = {
+  premarket: "盘前",
+  intraday: "盘中",
+  lunch_break: "午间休市",
+  closing_auction: "集合竞价",
+  postmarket: "盘后",
+  non_trading: "非交易日",
+  unknown: "未知",
+};
+
+const PROFILE_LABEL: Record<string, string> = {
+  conservative: "稳健",
+  balanced: "均衡",
+  aggressive: "进取",
+  unknown: "未知",
+};
+
+const HORIZON_LABEL: Record<string, string> = {
+  short: "短期",
+  medium: "中期",
+  long: "长期",
+  "1d": "1 日",
+  "5d": "5 日",
+  "20d": "20 日",
+};
+
+const STATUS_TONE: Record<string, BadgeVariant> = {
+  active: "success",
+  expired: "warning",
+  invalidated: "destructive",
+  closed: "secondary",
+  archived: "secondary",
+};
+
+function actionTone(action: string): BadgeVariant {
+  if (action === "buy" || action === "add" || action === "hold") return "success";
+  if (action === "sell" || action === "reduce") return "destructive";
+  return "warning";
+}
+
+function horizonLabel(value: string | null): string {
+  if (!value) return "—";
+  return HORIZON_LABEL[value] ?? value;
+}
+
+function entryRange(signal: DecisionSignal): string {
+  if (signal.entry_low === null && signal.entry_high === null) return "—";
+  if (signal.entry_low !== null && signal.entry_high !== null) {
+    return `${fmtPrice(signal.entry_low)} – ${fmtPrice(signal.entry_high)}`;
+  }
+  return fmtPrice(signal.entry_low ?? signal.entry_high);
+}
+
+function fmtScore(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return value.toFixed(1);
+}
+
+function fmtConfidence(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  const pct = value <= 1 ? value * 100 : value;
+  return `${pct.toFixed(0)}%`;
+}
+
+// ---------------------------------------------------------------------------
+// Signal card
+// ---------------------------------------------------------------------------
+
+function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
+  const signal = () => props.signal;
+  const hasPlan = () =>
+    signal().entry_low !== null ||
+    signal().entry_high !== null ||
+    signal().stop_loss !== null ||
+    signal().target_price !== null;
+  return (
+    <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+      <View class="flex-row flex-wrap items-start justify-between gap-3">
+        <View class="min-w-0 flex-1 gap-1">
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <Badge variant={actionTone(signal().action)}>
+              {actionLabel(signal().action, signal().action_label)}
+            </Badge>
+            <Badge variant={STATUS_TONE[signal().status] ?? "secondary"}>
+              {signalStatusLabel(signal().status)}
+            </Badge>
+            <If when={signal().decision_profile}>
+              <Badge variant="info">
+                画像 {PROFILE_LABEL[signal().decision_profile ?? "unknown"] ?? signal().decision_profile}
+              </Badge>
+            </If>
+          </View>
+          <View class="flex-row flex-wrap items-baseline gap-2">
+            <Text class="truncate text-base font-semibold text-foreground">
+              {signal().stock_name || signal().stock_code}
+            </Text>
+            <Text class="font-mono text-xs text-muted-foreground">
+              {signal().stock_code} · {MARKET_LABEL[signal().market] ?? signal().market}
+            </Text>
+          </View>
+        </View>
+        <Text class="text-xs text-muted-foreground">{fmtDateTime(signal().created_at)}</Text>
+      </View>
+
+      <View class="flex-row flex-wrap gap-3">
+        <MetricCell label="评分" value={fmtScore(signal().score)} />
+        <MetricCell label="置信度" value={fmtConfidence(signal().confidence)} />
+        <MetricCell label="周期" value={horizonLabel(signal().horizon)} />
+      </View>
+
+      <If when={hasPlan()}>
+        <View class="gap-2 rounded-(--radius-sm) bg-muted px-3 py-2">
+          <MetricCell label="入场区间" value={entryRange(signal())} />
+          <View class="flex-row flex-wrap gap-3">
+            <MetricCell label="止损" value={fmtPrice(signal().stop_loss)} tone="destructive" />
+            <MetricCell label="目标价" value={fmtPrice(signal().target_price)} tone="success" />
+          </View>
+        </View>
+      </If>
+
+      <If when={signal().reason}>
+        <Text class="text-sm leading-5 text-muted-foreground">{signal().reason}</Text>
+      </If>
+
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <View class="flex-row flex-wrap items-center gap-1.5">
+          <If when={signal().plan_quality}>
+            <Badge variant="secondary">计划{planQualityLabel(signal().plan_quality)}</Badge>
+          </If>
+          <If when={signal().market_phase}>
+            <Badge variant="secondary">
+              {PHASE_LABEL[signal().market_phase ?? "unknown"] ?? signal().market_phase}
+            </Badge>
+          </If>
+        </View>
+        <Button variant="outline" size="sm" onPress={props.onSelect} accessibilityLabel={`查看 ${signal().stock_code} 信号详情`}>
+          <Text class="text-sm text-current">详情</Text>
+        </Button>
+      </View>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Detail sheet
+// ---------------------------------------------------------------------------
+
+const STATUS_ACTIONS: { status: string; label: string }[] = [
+  { status: "closed", label: "标记已结束" },
+  { status: "invalidated", label: "标记已失效" },
+  { status: "archived", label: "归档" },
+];
+
+function OutcomeRow(props: { outcome: SignalOutcome }) {
+  const outcome = () => props.outcome;
+  const tone = () =>
+    outcome().outcome === "hit" ? "success" : outcome().outcome === "miss" ? "destructive" : "warning";
+  return (
+    <View class="gap-2 rounded-(--radius-sm) border border-border bg-card px-3 py-2.5">
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <View class="flex-row items-center gap-2">
+          <Text class="text-sm font-medium text-foreground">{horizonLabel(outcome().horizon)}</Text>
+          <Badge variant={outcome().outcome ? tone() : "warning"}>
+            {outcome().outcome === "hit"
+              ? "命中"
+              : outcome().outcome === "miss"
+                ? "未命中"
+                : outcome().outcome === "neutral"
+                  ? "中性"
+                  : outcome().eval_status === "completed"
+                    ? "已完成"
+                    : "数据不足"}
+          </Badge>
+        </View>
+        <Text class="text-xs text-muted-foreground">{outcome().engine_version}</Text>
+      </View>
+      <View class="flex-row flex-wrap gap-3">
+        <MetricCell label="区间收益" value={fmtPct(outcome().stock_return_pct)} />
+        <MetricCell label="方向预期" value={outcome().direction_expected ?? "—"} />
+        <MetricCell label="无法评估原因" value={outcome().unable_reason ?? "—"} />
+      </View>
+    </View>
+  );
+}
+
+function SignalDetailSheet(props: {
+  signal: DecisionSignal | null;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const outcomesTick = signal(0);
+  const feedbackTick = signal(0);
+  const saving = signal(false);
+  const pending = signal<{ status: string; label: string } | null>(null);
+  const feedbackBusy = signal(false);
+
+  const activeId = () => props.signal?.id ?? 0;
+  const outcomes = resource(
+    () => `${activeId()}|${outcomesTick()}`,
+    async (_key, { signal: abort }) =>
+      activeId() > 0 ? fetchSignalOutcomes({ signal_id: activeId(), page_size: 50 }, abort) : null,
+  );
+  const feedback = resource(
+    () => `${activeId()}|${feedbackTick()}`,
+    async (_key, { signal: abort }) =>
+      activeId() > 0 ? fetchSignalFeedback(activeId(), abort) : null,
+  );
+
+  const submitFeedback = async (value: "useful" | "not_useful") => {
+    if (feedbackBusy()) return;
+    feedbackBusy.set(true);
+    try {
+      await putSignalFeedback(activeId(), { feedback_value: value });
+      toast("反馈已保存", { kind: "success" });
+      feedbackTick.set(feedbackTick() + 1);
+    } catch (err) {
+      toast("反馈保存失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      feedbackBusy.set(false);
+    }
+  };
+
+  const changeStatus = async () => {
+    const next = pending();
+    if (!next || saving()) return;
+    saving.set(true);
+    try {
+      await updateDecisionSignalStatus(activeId(), next.status);
+      toast(`已${next.label}`, { kind: "success" });
+      pending.set(null);
+      props.onChanged();
+      props.onClose();
+    } catch (err) {
+      toast("状态更新失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  return (
+    <>
+      <Sheet open={props.signal !== null} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
+        <SheetContent side="right" class="sm:max-w-[560px] p-0" accessibilityLabel="决策信号详情">
+          <If when={props.signal}>
+            <SheetHeader class="border-b border-border p-4">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <SheetTitle>{props.signal?.stock_name || props.signal?.stock_code}</SheetTitle>
+                <Badge variant={actionTone(props.signal?.action ?? "watch")}>
+                  {actionLabel(props.signal?.action, props.signal?.action_label)}
+                </Badge>
+                <Badge variant={STATUS_TONE[props.signal?.status ?? "active"] ?? "secondary"}>
+                  {signalStatusLabel(props.signal?.status ?? "")}
+                </Badge>
+              </View>
+              <SheetDescription>
+                {props.signal?.stock_code} · {MARKET_LABEL[props.signal?.market ?? ""] ?? props.signal?.market} ·
+                画像 {PROFILE_LABEL[props.signal?.decision_profile ?? "unknown"] ?? "未知"} · 创建于{" "}
+                {fmtDateTime(props.signal?.created_at)}
+              </SheetDescription>
+            </SheetHeader>
+
+            <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
+              <View class="flex-row flex-wrap gap-3">
+                <MetricCell label="评分" value={fmtScore(props.signal?.score ?? null)} />
+                <MetricCell label="置信度" value={fmtConfidence(props.signal?.confidence ?? null)} />
+                <MetricCell label="周期" value={horizonLabel(props.signal?.horizon ?? null)} />
+                <MetricCell label="计划质量" value={planQualityLabel(props.signal?.plan_quality)} />
+              </View>
+
+              <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+                <Text class="text-xs font-medium text-muted-foreground">交易计划</Text>
+                <View class="flex-row flex-wrap gap-3">
+                  <MetricCell label="入场区间" value={entryRange(props.signal ?? ({} as DecisionSignal))} />
+                  <MetricCell label="止损" value={fmtPrice(props.signal?.stop_loss ?? null)} tone="destructive" />
+                  <MetricCell label="目标价" value={fmtPrice(props.signal?.target_price ?? null)} tone="success" />
+                </View>
+              </View>
+
+              <View class="gap-2">
+                <TextBlock label="依据" value={props.signal?.reason} />
+                <TextBlock label="催化剂" value={props.signal?.catalyst_summary} />
+                <TextBlock label="观察条件" value={props.signal?.watch_conditions} />
+                <TextBlock label="风险" value={props.signal?.risk_summary} />
+                <TextBlock label="失效条件" value={props.signal?.invalidation} />
+              </View>
+
+              <View class="gap-2">
+                <SectionHeading
+                  title="后验结果"
+                  meta={`${outcomes()?.total ?? 0} 条`}
+                  action={
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onPress={() => outcomesTick.set(outcomesTick() + 1)}
+                      accessibilityLabel="刷新后验结果"
+                    >
+                      <Icon icon={RefreshCw} size={12} class="text-current" />
+                      <Text class="text-xs text-current">刷新</Text>
+                    </Button>
+                  }
+                />
+                <If when={outcomes.error()}>
+                  <ErrorAlert
+                    title="无法加载后验结果"
+                    error={outcomes.error()}
+                    onRetry={() => outcomesTick.set(outcomesTick() + 1)}
+                  />
+                </If>
+                <If when={outcomes.loading() && !outcomes()}>
+                  <LoadingCard rows={2} label="正在加载后验结果" />
+                </If>
+                <If when={outcomes() && !outcomes.error()}>
+                  <If when={(outcomes()?.items ?? []).length === 0}>
+                    <Text class="text-sm text-muted-foreground">尚无后验评估；在评估窗口结束后运行后验任务生成。</Text>
+                  </If>
+                  <Each of={outcomes()?.items ?? []} key={(item) => item.id}>
+                    {(item) => <OutcomeRow outcome={item()} />}
+                  </Each>
+                </If>
+              </View>
+
+              <View class="gap-2">
+                <SectionHeading title="信号反馈" meta="用于后续策略校准" />
+                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+                  <View class="min-w-0 flex-1 gap-0.5">
+                    <Text class="text-sm text-foreground">{feedbackLabel(feedback() ?? null)}</Text>
+                    <If when={feedback()?.reason_code}>
+                      <Text class="text-xs text-muted-foreground">{feedback()?.reason_code}</Text>
+                    </If>
+                  </View>
+                  <View class="flex-row gap-2">
+                    <Button
+                      variant={feedback()?.feedback_value === "useful" ? "default" : "outline"}
+                      size="sm"
+                      loading={feedbackBusy()}
+                      onPress={() => submitFeedback("useful")}
+                      accessibilityLabel="反馈：有用"
+                    >
+                      <Icon icon={TrendingUp} size={14} class="text-current" />
+                      <Text class="text-sm text-current">有用</Text>
+                    </Button>
+                    <Button
+                      variant={feedback()?.feedback_value === "not_useful" ? "default" : "outline"}
+                      size="sm"
+                      loading={feedbackBusy()}
+                      onPress={() => submitFeedback("not_useful")}
+                      accessibilityLabel="反馈：无用"
+                    >
+                      <Icon icon={TrendingDown} size={14} class="text-current" />
+                      <Text class="text-sm text-current">无用</Text>
+                    </Button>
+                  </View>
+                </View>
+              </View>
+            </Scroll>
+
+            <SheetFooter class="flex-row flex-wrap items-center justify-end gap-2 border-t border-border p-4">
+              <Each of={STATUS_ACTIONS} key={(item) => item.status}>
+                {(item) => (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={props.signal?.status === item().status}
+                    onPress={() => pending.set({ status: item().status, label: item().label })}
+                    accessibilityLabel={item().label}
+                  >
+                    <Text class="text-sm text-current">{item().label}</Text>
+                  </Button>
+                )}
+              </Each>
+              <Button size="sm" onPress={props.onClose}>
+                <Text class="text-sm text-current">关闭</Text>
+              </Button>
+            </SheetFooter>
+          </If>
+        </SheetContent>
+      </Sheet>
+
+      <AlertDialog
+        open={pending() !== null}
+        onOpenChange={({ open, reason }) => {
+          // A select action keeps the dialog open while the request runs;
+          // cancel and Escape close it immediately.
+          if (!open && reason !== "select") pending.set(null);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认更新信号状态？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将把 {props.signal?.stock_name || props.signal?.stock_code} 的信号状态改为「
+              {pending()?.label}」，可在列表中按状态筛选查看。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消状态更新">
+              <Text class="text-sm text-current">取消</Text>
+            </AlertDialogCancel>
+            <AlertDialogAction accessibilityLabel="确认标记状态" onPress={changeStatus} loading={saving()}>
+              <Text class="text-sm text-current">确认</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
+function feedbackLabel(item: SignalFeedback | null): string {
+  if (!item || !item.feedback_value) return "尚未反馈";
+  return item.feedback_value === "useful" ? "你标记了：有用" : "你标记了：无用";
+}
+
+function TextBlock(props: { label: string; value: string | null | undefined }) {
+  return (
+    <If when={props.value}>
+      <View class="gap-0.5 rounded-(--radius-md) border border-border bg-card px-3 py-2">
+        <Text class="text-xs text-muted-foreground">{props.label}</Text>
+        <Text class="text-sm leading-5 text-foreground">{props.value}</Text>
+      </View>
+    </If>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Page
+// ---------------------------------------------------------------------------
+
+export function SignalsPage() {
+  const refreshTick = signal(0);
+  const page = signal(1);
+  const market = signal("");
+  const action = signal("");
+  const status = signal("");
+  const sourceType = signal("");
+  const stockCode = signal("");
+  const selected = signal<DecisionSignal | null>(null);
+
+  const query = () => ({
+    market: market() || undefined,
+    action: action() || undefined,
+    status: status() || undefined,
+    source_type: sourceType() || undefined,
+    stock_code: stockCode().trim() || undefined,
+  });
+
+  const signals = resource(
+    () =>
+      `${page()}|${market()}|${action()}|${status()}|${sourceType()}|${stockCode().trim()}|${refreshTick()}`,
+    async (_key, { signal: abort }) =>
+      fetchDecisionSignals({ ...query(), page: page(), page_size: PAGE_SIZE }, abort),
+  );
+  const stats = resource(refreshTick, async (_tick, { signal: abort }) => fetchOutcomeStats({}, abort));
+
+  const items = (): DecisionSignal[] => signals()?.items ?? [];
+  const total = () => signals()?.total ?? 0;
+  const pages = () => Math.max(1, Math.ceil(total() / PAGE_SIZE));
+  const stat = (key: string): number | null => {
+    const value = stats()?.[key];
+    return typeof value === "number" ? value : null;
+  };
+  const statPct = (key: string): string => {
+    const value = stat(key);
+    return value === null ? "—" : `${value.toFixed(2)}%`;
+  };
+
+  const applyFilter = (setter: (value: string) => void) => (value: string | null) => {
+    setter(value ?? "");
+    page.set(1);
+  };
+
+  const refresh = () => refreshTick.set(refreshTick() + 1);
+
+  return (
+    <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
+      <PageHeader
+        title="决策信号"
+        description="汇总分析、策略问股与提醒产生的决策信号，跟踪后验结果与反馈。"
+        badge={<Badge variant="secondary" presentation="dot">decision-signals-core</Badge>}
+        action={
+          <Button
+            variant="outline"
+            onPress={refresh}
+            loading={signals.state() === "pending" || signals.state() === "refreshing"}
+            accessibilityLabel="刷新决策信号"
+          >
+            <Icon icon={RefreshCw} size={16} class="text-current" />
+            <Text class="text-sm text-current">刷新</Text>
+          </Button>
+        }
+      />
+
+      <View class="flex-row flex-wrap gap-3">
+        <StatTile
+          label="后验样本"
+          value={stat("total") === null ? "—" : String(stat("total"))}
+          hint="全部已评估信号"
+          icon={Activity}
+          loading={stats.loading() && !stats()}
+        />
+        <StatTile
+          label="方向命中率"
+          value={statPct("hit_rate_pct")}
+          hint="命中 / (命中 + 未命中)"
+          icon={Target}
+          tone="success"
+          loading={stats.loading() && !stats()}
+        />
+        <StatTile
+          label="命中"
+          value={stat("hit") === null ? "—" : String(stat("hit"))}
+          icon={TrendingUp}
+          tone="success"
+          loading={stats.loading() && !stats()}
+        />
+        <StatTile
+          label="未命中"
+          value={stat("miss") === null ? "—" : String(stat("miss"))}
+          icon={TrendingDown}
+          tone="destructive"
+          loading={stats.loading() && !stats()}
+        />
+        <StatTile
+          label="数据不足"
+          value={stat("unable") === null ? "—" : String(stat("unable"))}
+          hint="窗口未结束或缺少行情"
+          tone="warning"
+          loading={stats.loading() && !stats()}
+        />
+      </View>
+
+      <If when={stats.error() && isServiceUnavailable(stats.error())}>
+        <DisabledAlert title="后验统计不可用" onRetry={() => stats.refetch()} />
+      </If>
+
+      <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+        <Field class="min-w-[132px] flex-1">
+          <FieldLabel><Text>市场</Text></FieldLabel>
+          <Select
+            items={MARKET_ITEMS}
+            value={market()}
+            onChange={({ value }) => applyFilter(market)(value)}
+            accessibilityLabel="按市场筛选"
+          />
+        </Field>
+        <Field class="min-w-[132px] flex-1">
+          <FieldLabel><Text>操作</Text></FieldLabel>
+          <Select
+            items={ACTION_ITEMS}
+            value={action()}
+            onChange={({ value }) => applyFilter(action)(value)}
+            accessibilityLabel="按操作筛选"
+          />
+        </Field>
+        <Field class="min-w-[132px] flex-1">
+          <FieldLabel><Text>状态</Text></FieldLabel>
+          <Select
+            items={STATUS_ITEMS}
+            value={status()}
+            onChange={({ value }) => applyFilter(status)(value)}
+            accessibilityLabel="按状态筛选"
+          />
+        </Field>
+        <Field class="min-w-[140px] flex-1">
+          <FieldLabel><Text>来源</Text></FieldLabel>
+          <Select
+            items={SOURCE_ITEMS}
+            value={sourceType()}
+            onChange={({ value }) => applyFilter(sourceType)(value)}
+            accessibilityLabel="按来源筛选"
+          />
+        </Field>
+        <Field class="min-w-[156px] flex-1">
+          <FieldLabel><Text>股票代码</Text></FieldLabel>
+          <Input
+            value={stockCode()}
+            onChange={({ value }) => { stockCode.set(value); page.set(1); }}
+            onSubmit={() => refresh()}
+            placeholder="例如 600519"
+            accessibilityLabel="按股票代码筛选"
+            cleanable={true}
+          />
+        </Field>
+        <Button variant="outline" onPress={() => refresh()} accessibilityLabel="应用筛选">
+          <Icon icon={Search} size={16} class="text-current" />
+          <Text class="text-sm text-current">筛选</Text>
+        </Button>
+      </View>
+
+      <If when={signals.error()}>
+        <If when={isServiceUnavailable(signals.error())}>
+          <DisabledAlert title="决策信号不可用" onRetry={() => signals.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(signals.error())}>
+          <ErrorAlert title="无法加载决策信号" error={signals.error()} onRetry={() => signals.refetch()} />
+        </If>
+      </If>
+      <If when={signals.loading() && !signals()}>
+        <LoadingCard rows={4} label="正在加载决策信号" />
+      </If>
+      <If when={signals() && !signals.error()}>
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text class="text-sm text-muted-foreground">共 {total()} 条信号</Text>
+            <If when={status() !== "" || action() !== "" || market() !== "" || sourceType() !== "" || stockCode().trim() !== ""}>
+              <Badge variant="info">已筛选</Badge>
+            </If>
+          </View>
+          <Text class="text-xs text-muted-foreground">第 {page()} / {pages()} 页</Text>
+        </View>
+        <If when={items().length === 0}>
+          <EmptyState
+            icon={Activity}
+            title="没有符合条件的决策信号"
+            description="调整筛选条件，或在完成一次分析后由分析流水线生成信号。"
+            action={
+              <Button variant="outline" size="sm" onPress={refresh}>
+                <Icon icon={RefreshCw} size={14} class="text-current" />
+                <Text class="text-sm text-current">刷新</Text>
+              </Button>
+            }
+          />
+        </If>
+        <If when={items().length > 0}>
+          <View class="flex-row flex-wrap gap-3">
+            <Each of={items()} key={(item) => item.id}>
+              {(item) => (
+                <View class="min-w-[340px] flex-1">
+                  <SignalCard signal={item()} onSelect={() => selected.set(item())} />
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+        <If when={total() > PAGE_SIZE}>
+          <View class="flex-row items-center justify-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page() <= 1}
+              onPress={() => page.set(page() - 1)}
+              accessibilityLabel="上一页"
+            >
+              <Icon icon={ChevronLeft} size={14} class="text-current" />
+              <Text class="text-sm text-current">上一页</Text>
+            </Button>
+            <Text class="font-mono text-xs tabular-nums text-muted-foreground">
+              {page()} / {pages()}
+            </Text>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page() >= pages()}
+              onPress={() => page.set(page() + 1)}
+              accessibilityLabel="下一页"
+            >
+              <Text class="text-sm text-current">下一页</Text>
+              <Icon icon={ChevronRight} size={14} class="text-current" />
+            </Button>
+          </View>
+        </If>
+      </If>
+
+      <SignalDetailSheet signal={selected()} onClose={() => selected.set(null)} onChanged={refresh} />
+    </Scroll>
+  );
+}

@@ -1,0 +1,20 @@
+[package]
+name = "market-pytdx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dsa-plugin-api = { path = "../../crates/dsa-plugin-api" }
+dsa-service-http = { path = "../../crates/dsa-service-http" }
+market-core = { path = "../market-core" }
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+tokio.workspace = true
+
+
+[dev-dependencies]
+tokio.workspace = true

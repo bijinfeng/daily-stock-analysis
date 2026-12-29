@@ -1,0 +1,1179 @@
+//! Shared server composition for desktop (in-process) and standalone Web deployment.
+
+pub mod llm;
+pub mod notify;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+
+use axum::Router;
+use dsa_plugin_api::Plugin;
+use dsa_plugin_host::PluginHost;
+use dsa_service_api::{router_with, ApiState, AuthState, DesktopProof};
+use dsa_service_http::{HttpClient, HttpPolicy, LiveHttpClient};
+use dsa_service_security::SessionCodec;
+use dsa_service_storage::{Database, StorageError};
+use dsa_ui_api::{NavigationContribution, PageContribution, UiRegistry};
+use market_core::{MarketDataProvider, MarketRegistry, SqliteHistoryStore};
+
+pub struct BuiltinRuntime {
+    pub market_registry: Arc<MarketRegistry>,
+    pub database: Arc<Database>,
+    pub backtest: Option<backtest_core::service::BacktestService>,
+    pub alerts: Option<alert_core::service::AlertService>,
+    pub portfolio: Option<portfolio_core::service::PortfolioService>,
+    pub analysis: Option<analysis_core::service::AnalysisService>,
+    pub decision_signals: Option<decision_signals_core::DecisionSignals>,
+    pub notify: Option<notify_core::service::NotifyService>,
+    pub screening: Option<screening_core::ScreeningService>,
+    pub llm: llm_core::LlmRegistry,
+    pub usage: Option<usage_core::UsageService>,
+}
+
+impl BuiltinRuntime {
+    pub fn set_provider_enabled(&self, id: &str, enabled: bool) {
+        self.market_registry.set_enabled(id, enabled);
+    }
+
+    /// Restricts lookup to the given provider ids. Intended for deterministic
+    /// fixture runs and operator diagnostics; disabled plugins stay registered
+    /// in the host so their status remains visible.
+    pub fn only_providers(&self, ids: &[&str]) {
+        for id in self.market_registry.ids() {
+            self.market_registry
+                .set_enabled(&id, ids.contains(&id.as_str()));
+        }
+    }
+}
+
+pub struct AppRuntime {
+    pub router: Router,
+    pub host: Arc<PluginHost>,
+    pub state: Arc<ApiState>,
+    pub bound: SocketAddr,
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Outbound HTTP policy. Loopback is allowed so local model servers (Ollama,
+/// LM Studio, local relays) work; every other egress rule still applies.
+fn egress_policy() -> HttpPolicy {
+    HttpPolicy {
+        allow_loopback: true,
+        ..HttpPolicy::default()
+    }
+}
+
+pub fn open_database() -> Result<Arc<Database>, StorageError> {
+    let database = match env_nonempty("DSA_DATABASE_PATH") {
+        Some(path) => Database::open(path)?,
+        None => Database::in_memory()?,
+    };
+    database.migrate()?;
+    Ok(Arc::new(database))
+}
+
+fn add_provider<P>(host: &PluginHost, registry: &MarketRegistry, provider: P)
+where
+    P: MarketDataProvider + Plugin + Clone + 'static,
+{
+    let shared: Arc<dyn MarketDataProvider> = Arc::new(provider.clone());
+    if let Err(error) = host.register(Box::new(provider)) {
+        tracing::warn!(%error, "failed to register market plugin in host");
+    }
+    registry.register(shared);
+}
+
+fn register_providers(
+    host: &PluginHost,
+    registry: &MarketRegistry,
+    transport: Arc<dyn HttpClient>,
+) {
+    #[cfg(feature = "market-tencent")]
+    add_provider(
+        host,
+        registry,
+        market_tencent::TencentProvider::new(transport.clone()),
+    );
+
+    #[cfg(feature = "market-sina")]
+    add_provider(
+        host,
+        registry,
+        market_sina::SinaProvider::new(transport.clone()),
+    );
+
+    #[cfg(feature = "market-eastmoney")]
+    add_provider(
+        host,
+        registry,
+        market_eastmoney::EastmoneyProvider::new(transport.clone()),
+    );
+
+    #[cfg(feature = "market-stooq")]
+    add_provider(
+        host,
+        registry,
+        market_stooq::StooqProvider::new(transport.clone()),
+    );
+
+    #[cfg(feature = "market-finnhub")]
+    add_provider(
+        host,
+        registry,
+        market_finnhub::FinnhubProvider::new(
+            transport.clone(),
+            env_nonempty("FINNHUB_API_KEY"),
+        ),
+    );
+
+    #[cfg(feature = "market-alphavantage")]
+    add_provider(
+        host,
+        registry,
+        market_alphavantage::AlphaVantageProvider::new(
+            transport.clone(),
+            env_nonempty("ALPHAVANTAGE_API_KEY"),
+        ),
+    );
+
+    #[cfg(feature = "market-tickplus")]
+    add_provider(
+        host,
+        registry,
+        market_tickplus::TickPlusProvider::new(
+            transport.clone(),
+            env_nonempty("TICKPLUS_API_KEY"),
+        ),
+    );
+
+    #[cfg(feature = "market-tushare")]
+    {
+        let mut provider = market_tushare::TushareProvider::new(
+            transport.clone(),
+            env_nonempty("TUSHARE_TOKEN"),
+        );
+        if let Some(endpoint) = env_nonempty("TUSHARE_HTTP_URL") {
+            provider = provider.with_endpoint(endpoint);
+        }
+        add_provider(host, registry, provider);
+    }
+
+    #[cfg(feature = "market-hithink")]
+    add_provider(
+        host,
+        registry,
+        market_hithink::HiThinkProvider::new(
+            transport.clone(),
+            env_nonempty("HITHINK_FINANCE_API_KEY"),
+        ),
+    );
+
+    #[cfg(feature = "market-miaoxiang")]
+    add_provider(
+        host,
+        registry,
+        market_miaoxiang::MiaoxiangProvider::new(
+            transport.clone(),
+            env_nonempty("MX_APIKEY"),
+        ),
+    );
+
+    #[cfg(feature = "market-tw-institutional")]
+    add_provider(
+        host,
+        registry,
+        market_tw_institutional::TwInstitutionalProvider::new(transport.clone()),
+    );
+
+    #[cfg(feature = "market-akshare")]
+    add_provider(
+        host,
+        registry,
+        market_akshare::AkshareProvider::new(transport.clone()),
+    );
+
+    #[cfg(feature = "market-efinance")]
+    add_provider(
+        host,
+        registry,
+        market_efinance::EfinanceProvider::new(transport.clone()),
+    );
+
+    #[cfg(feature = "market-yfinance")]
+    add_provider(
+        host,
+        registry,
+        market_yfinance::YfinanceProvider::new(transport.clone()),
+    );
+
+    #[cfg(feature = "market-tickflow")]
+    {
+        let mut provider = market_tickflow::TickflowProvider::new(
+            transport.clone(),
+            env_nonempty("TICKFLOW_API_KEY"),
+        );
+        if let Some(base_url) = env_nonempty("TICKFLOW_BASE_URL") {
+            provider = provider.with_base_url(base_url);
+        }
+        add_provider(host, registry, provider);
+    }
+
+    #[cfg(feature = "market-longbridge")]
+    {
+        let mut provider =
+            market_longbridge::LongbridgeProvider::new(market_longbridge::Credentials::from_env());
+        if let Some(url) = env_nonempty("LONGBRIDGE_HTTP_URL") {
+            provider = provider.with_http_url(url);
+        }
+        add_provider(host, registry, provider);
+    }
+
+    #[cfg(feature = "market-baostock")]
+    {
+        let server = env_nonempty("BAOSTOCK_SERVER")
+            .unwrap_or_else(|| "public-api.baostock.com:10030".into());
+        let io: Arc<dyn market_baostock::BaostockIo> =
+            Arc::new(market_baostock::TcpIo::new(server));
+        add_provider(
+            host,
+            registry,
+            market_baostock::BaostockProvider::new(io, env_nonempty("BAOSTOCK_API_KEY")),
+        );
+    }
+
+    #[cfg(feature = "market-pytdx")]
+    {
+        let servers = pytdx_servers();
+        let io: Arc<dyn market_pytdx::TdxIo> =
+            Arc::new(market_pytdx::TcpTdxIo::new(servers));
+        add_provider(host, registry, market_pytdx::PytdxProvider::new(io));
+    }
+
+    #[cfg(feature = "market-futu")]
+    {
+        let host_addr = env_nonempty("FUTU_OPEND_HOST").unwrap_or_else(|| "127.0.0.1".into());
+        let port = env_nonempty("FUTU_OPEND_PORT")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(11111);
+        let client_id = env_nonempty("FUTU_CLIENT_ID").unwrap_or_else(|| "dsa-rust".into());
+        add_provider(
+            host,
+            registry,
+            market_futu::FutuProvider::new(host_addr, port, client_id),
+        );
+    }
+
+    let _ = transport;
+}
+
+#[cfg(feature = "market-pytdx")]
+fn pytdx_servers() -> Vec<String> {
+    if let Some(list) = env_nonempty("PYTDX_SERVERS") {
+        return list
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    match (env_nonempty("PYTDX_HOST"), env_nonempty("PYTDX_PORT")) {
+        (Some(host), Some(port)) => vec![format!("{host}:{port}")],
+        _ => Vec::new(),
+    }
+}
+
+/// Registers the compiled-in plugins and opens the configured SQLite store.
+pub fn register_builtin_plugins(
+    host: &PluginHost,
+    features: &str,
+) -> Result<BuiltinRuntime, StorageError> {
+    let transport: Arc<dyn HttpClient> =
+        Arc::new(LiveHttpClient::new(egress_policy()));
+    let database = open_database()?;
+    Ok(register_builtin_plugins_with(
+        host, features, transport, database,
+    ))
+}
+
+/// Composition helper used by fixture tests and embedded hosts. The feature
+/// set is fixed at compile time; `features` is retained for status logging.
+pub fn register_builtin_plugins_with(
+    host: &PluginHost,
+    features: &str,
+    transport: Arc<dyn HttpClient>,
+    database: Arc<Database>,
+) -> BuiltinRuntime {
+    let market_core = market_core::MarketCore::default();
+    let registry = market_core.registry.clone();
+    if let Err(error) = host.register(Box::new(market_core)) {
+        tracing::warn!(%error, "failed to register market-core");
+    }
+    {
+        let registry_for_host = registry.clone();
+        host.on_enabled_change(move |id, enabled| {
+            registry_for_host.set_enabled(id, enabled);
+        });
+    }
+    registry.attach_history_store(Arc::new(SqliteHistoryStore::new(database.clone())));
+    register_providers(host, &registry, transport.clone());
+    let backtest = backtest_core::BacktestCore::new(database.clone());
+    let backtest_service = backtest.service();
+    if let Err(error) = host.register(Box::new(backtest)) {
+        tracing::warn!(%error, "failed to register backtest-core");
+    }
+    let alerts = alert_core::AlertCore::new(database.clone());
+    let alert_service = alerts.service();
+    if let Err(error) = host.register(Box::new(alerts)) {
+        tracing::warn!(%error, "failed to register alert-core");
+    }
+    let portfolio = portfolio_core::PortfolioCore::new(database.clone());
+    let portfolio_service = portfolio.service();
+    if let Err(error) = host.register(Box::new(portfolio)) {
+        tracing::warn!(%error, "failed to register portfolio-core");
+    }
+    let analysis = analysis_core::AnalysisCore::new(database.clone());
+    let analysis_service = analysis.service();
+    if let Err(error) = host.register(Box::new(analysis)) {
+        tracing::warn!(%error, "failed to register analysis-core");
+    }
+    let decision_signals = decision_signals_core::DecisionSignalsCore::new(database.clone());
+    let decision_signals_service = decision_signals.service();
+    if let Err(error) = host.register(Box::new(decision_signals)) {
+        tracing::warn!(%error, "failed to register decision-signals-core");
+    }
+    let screening = screening_core::ScreeningCore::new(database.clone());
+    let screening_service = screening.service();
+    if let Err(error) = host.register(Box::new(screening)) {
+        tracing::warn!(%error, "failed to register screening-core");
+    }
+    let notify_service = Some(notify::register_notify_plugins(host, transport.clone()));
+    let usage_core = usage_core::UsageCore::new(database.clone());
+    let usage_service = usage_core.service();
+    if let Err(error) = host.register(Box::new(usage_core)) {
+        tracing::warn!(%error, "failed to register usage-core");
+    }
+    let usage_sink: Arc<dyn llm_core::UsageSink> = Arc::new(usage_service.clone());
+    let llm_registry = llm::register_llm_plugins(host, transport.clone(), Some(usage_sink));
+    let llm_registry_for_runtime = llm_registry.clone();
+    tracing::info!(
+        feature_set = %features,
+        providers = registry.ids().len(),
+        "registered builtin market plugins"
+    );
+    BuiltinRuntime {
+        market_registry: registry,
+        database,
+        backtest: Some(backtest_service),
+        alerts: Some(alert_service),
+        portfolio: Some(portfolio_service),
+        analysis: Some(analysis_service),
+        decision_signals: Some(decision_signals_service),
+        notify: notify_service,
+        screening: Some(screening_service),
+        llm: llm_registry_for_runtime,
+        usage: Some(usage_service),
+    }
+}
+
+pub fn default_ui_registry() -> UiRegistry {
+    let mut registry = UiRegistry::default();
+    let pages = [
+        ("home", "今日概览", "dashboard", "/", "ui.home"),
+        ("agent", "策略问股", "bot", "/agent", "ui.agent"),
+        ("screener", "智能选股", "list-filter", "/screener", "ui.screening"),
+        ("holdings", "真实持仓", "briefcase", "/portfolio", "ui.portfolio"),
+        ("signals", "决策信号", "activity", "/signals", "ui.decision-signals"),
+        ("backtest", "历史回测", "history", "/backtest", "ui.backtest"),
+        ("alerts", "提醒", "bell", "/alerts", "ui.alerts"),
+        ("data", "数据中心", "database", "/data", "ui.data"),
+        ("usage", "Token 用量", "gauge", "/usage", "ui.usage"),
+        ("settings", "系统设置", "settings", "/settings", "ui.settings"),
+        ("gallery", "组件画廊", "sparkles", "/gallery", "ui.gallery"),
+    ];
+    for (order, (id, label, icon, route, plugin_id)) in pages.into_iter().enumerate() {
+        let _ = registry.register_page(PageContribution {
+            id: id.into(),
+            title: label.into(),
+            route: route.into(),
+            plugin_id: plugin_id.into(),
+            slot: "main".into(),
+        });
+        let _ = registry.register_navigation(NavigationContribution {
+            id: id.into(),
+            label: label.into(),
+            icon: icon.into(),
+            route: route.into(),
+            section: if order < 3 {
+                "research"
+            } else if order < 7 {
+                "portfolio"
+            } else {
+                "system"
+            }
+            .into(),
+            order: order as i32,
+            plugin_id: plugin_id.into(),
+        });
+    }
+    registry
+}
+
+fn api_state(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    auth: AuthState,
+    desktop: DesktopProof,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+    alerts: Option<alert_core::service::AlertService>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
+    analysis: Option<analysis_core::service::AnalysisService>,
+    decision_signals: Option<decision_signals_core::DecisionSignals>,
+    notify: Option<notify_core::service::NotifyService>,
+    screening: Option<screening_core::ScreeningService>,
+    llm: Option<llm_core::LlmRegistry>,
+    usage: Option<usage_core::UsageService>,
+    transport: Option<Arc<dyn HttpClient>>,
+) -> Arc<ApiState> {
+    let state = ApiState::new(host, ui, Arc::new(auth), Arc::new(desktop));
+    if let Some(registry) = market {
+        state.extensions.insert_arc(registry);
+    }
+    if let Some(service) = backtest {
+        state.extensions.insert(service);
+    }
+    if let Some(service) = alerts {
+        state.extensions.insert(service);
+    }
+    if let Some(service) = portfolio {
+        state.extensions.insert(service);
+    }
+    if let Some(service) = analysis {
+        state.extensions.insert(service);
+    }
+    if let Some(service) = decision_signals {
+        state.extensions.insert(service);
+    }
+    if let Some(service) = notify {
+        state.extensions.insert(service);
+    }
+    if let Some(service) = screening {
+        state.extensions.insert(service);
+    }
+    if let Some(registry) = llm {
+        state.extensions.insert(registry);
+    }
+    if let Some(transport) = transport {
+        state
+            .extensions
+            .insert(dsa_service_llm_api::LlmProbe::new(transport));
+    }
+    if let Some(usage) = usage {
+        state.extensions.insert(usage);
+    }
+    Arc::new(state)
+}
+
+pub fn build_router(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    auth: AuthState,
+    market: Option<Arc<MarketRegistry>>,
+) -> Router {
+    build_router_with_domains(host, ui, auth, market, None, None, None)
+}
+
+pub fn build_router_with_backtest(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    auth: AuthState,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+) -> Router {
+    build_router_with_domains(host, ui, auth, market, backtest, None, None)
+}
+
+/// Full domain-router constructor used by `main` and embedded hosts.
+pub fn build_router_with_domains(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    auth: AuthState,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+    alerts: Option<alert_core::service::AlertService>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
+) -> Router {
+    build_router_full(
+        host, ui, auth, market, backtest, alerts, portfolio, None, None, None, None, None, None,
+    )
+}
+
+/// Full constructor including the analysis and decision-signals domains.
+#[allow(clippy::too_many_arguments)]
+pub fn build_router_full(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    auth: AuthState,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+    alerts: Option<alert_core::service::AlertService>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
+    analysis: Option<analysis_core::service::AnalysisService>,
+    decision_signals: Option<decision_signals_core::DecisionSignals>,
+    notify: Option<notify_core::service::NotifyService>,
+    screening: Option<screening_core::ScreeningService>,
+    llm: Option<llm_core::LlmRegistry>,
+    usage: Option<usage_core::UsageService>,
+) -> Router {
+    let probe_transport: Arc<dyn HttpClient> =
+        Arc::new(LiveHttpClient::new(egress_policy()));
+    let state = api_state(
+        host,
+        ui,
+        auth,
+        DesktopProof::disabled(),
+        market,
+        backtest,
+        alerts,
+        portfolio,
+        analysis,
+        decision_signals,
+        notify,
+        screening,
+        llm,
+        usage,
+        Some(probe_transport),
+    );
+    router_with(state, domain_routes())
+}
+
+fn domain_routes() -> Router<Arc<ApiState>> {
+    dsa_service_market_api::routes()
+        .merge(dsa_service_backtest_api::routes())
+        .merge(dsa_service_alert_api::routes())
+        .merge(dsa_service_portfolio_api::routes())
+        .merge(dsa_service_analysis_api::routes())
+        .merge(dsa_service_decision_signals_api::routes())
+        .merge(dsa_service_notify_api::routes())
+        .merge(dsa_service_screening_api::routes())
+        .merge(dsa_service_llm_api::routes())
+        .merge(dsa_service_usage_api::routes())
+}
+
+pub async fn bind_local(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    market: Option<Arc<MarketRegistry>>,
+) -> std::io::Result<AppRuntime> {
+    bind_local_full(host, ui, market, None, None, None, None, None, None, None).await
+}
+
+pub async fn bind_local_with_backtest(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+) -> std::io::Result<AppRuntime> {
+    bind_local_full(host, ui, market, backtest, None, None, None, None, None, None).await
+}
+
+pub async fn bind_local_with_domains(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+    alerts: Option<alert_core::service::AlertService>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
+) -> std::io::Result<AppRuntime> {
+    bind_local_full(
+        host, ui, market, backtest, alerts, portfolio, None, None, None, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_local_full(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+    alerts: Option<alert_core::service::AlertService>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
+    analysis: Option<analysis_core::service::AnalysisService>,
+    decision_signals: Option<decision_signals_core::DecisionSignals>,
+    notify: Option<notify_core::service::NotifyService>,
+    screening: Option<screening_core::ScreeningService>,
+) -> std::io::Result<AppRuntime> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let bound = listener.local_addr()?;
+    let auth = AuthState {
+        enabled: false,
+        credential: None,
+        sessions: SessionCodec::random_secret(),
+        rate_limit: Default::default(),
+    };
+    let desktop = DesktopProof::new(format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    ));
+    let state = api_state(
+        host.clone(),
+        ui,
+        auth,
+        desktop,
+        market,
+        backtest,
+        alerts,
+        portfolio,
+        analysis,
+        decision_signals,
+        notify,
+        screening,
+        None,
+        None,
+        None,
+    );
+    let app = router_with(state.clone(), domain_routes());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(AppRuntime {
+        router: Router::new(),
+        host,
+        state,
+        bound,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use dsa_service_http::{FixtureResponse, FixtureTransport};
+    use http_body_util::BodyExt;
+    use std::collections::HashMap;
+    use tower::ServiceExt;
+
+    fn response(body: impl Into<String>) -> FixtureResponse {
+        FixtureResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: body.into(),
+        }
+    }
+
+    fn fixture_runtime_with(
+        host: &PluginHost,
+        transport: Arc<FixtureTransport>,
+    ) -> BuiltinRuntime {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        register_builtin_plugins_with(host, "test", transport, db)
+    }
+
+    #[test]
+    fn ui_registry_contains_all_eleven_workspace_pages() {
+        assert_eq!(default_ui_registry().pages().len(), 11);
+        assert_eq!(default_ui_registry().navigation().len(), 11);
+    }
+
+    #[test]
+    fn builtin_registration_exposes_compiled_providers() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let ids = runtime.market_registry.ids();
+        assert!(ids.contains(&"market.tencent".into()));
+        #[cfg(feature = "standard")]
+        assert!(ids.contains(&"market.efinance".into()));
+        #[cfg(feature = "full")]
+        assert!(ids.contains(&"market.futu".into()));
+        assert!(host.report().statuses.iter().any(|s| s.id == "market-core"));
+    }
+
+    #[tokio::test]
+    async fn in_process_server_binds_loopback_and_serves_health() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let ui = Arc::new(RwLock::new(default_ui_registry()));
+        let app_runtime = bind_local(host, ui, Some(runtime.market_registry))
+            .await
+            .unwrap();
+        assert!(app_runtime.bound.ip().is_loopback());
+        assert_ne!(app_runtime.bound.port(), 0);
+        let app = router_with(app_runtime.state.clone(), dsa_service_market_api::routes());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"status\":\"ok\""));
+    }
+
+    #[tokio::test]
+    async fn alert_routes_are_mounted_and_core_is_registered() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        assert!(host
+            .report()
+            .statuses
+            .iter()
+            .any(|status| status.id == "alert-core"));
+        let app = build_router_with_domains(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/alerts/rules")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["total"], 0);
+    }
+
+    #[cfg(feature = "market-tencent")]
+    #[tokio::test]
+    async fn quote_and_history_work_through_server_router_with_fixture() {
+        let host = Arc::new(PluginHost::new());
+        let transport = Arc::new(FixtureTransport::default());
+        let code = "sh600519";
+        let quote_body = format!(
+            "v_{code}=\"1~贵州茅台~600519~1728.00~1700.00~0~10~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~2026-12-28 15:00:00~1.65~0.10~0~0~0~0~0~0~0~0~100.0\";"
+        );
+        transport.add(
+            format!("GET https://qt.gtimg.cn/q={code}"),
+            response(quote_body),
+        );
+        let history_url = format!(
+            "GET https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},day,,,30,qfq"
+        );
+        transport.add(
+            history_url,
+            response(format!(
+                r#"{{"data":{{"{code}":{{"qfqday":[["2026-12-24","1700","1710","1720","1690","100","170000"],["2026-12-25","1710","1728","1735","1705","120","200000"]]}}}}}}"#
+            )),
+        );
+        let runtime = fixture_runtime_with(&host, transport);
+        runtime.only_providers(&["market.tencent"]);
+        let ui = Arc::new(RwLock::new(default_ui_registry()));
+        let app = build_router(
+            host.clone(),
+            ui,
+            AuthState::disabled(),
+            Some(runtime.market_registry.clone()),
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stocks/600519/quote")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let quote: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(quote["stock_name"], "贵州茅台");
+        assert_eq!(quote["current_price"], 1728.0);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stocks/600519/history?period=daily&days=30")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let history: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(history["data"].as_array().unwrap().len(), 2);
+        assert_eq!(history["data"][1]["close"], 1728.0);
+
+        // A second history request after disabling every provider is served
+        // from SQLite instead of failing with a missing provision.
+        runtime.only_providers(&[]);
+        runtime.market_registry.clear_cache();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stocks/600519/history?period=daily&days=30")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cached: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(cached["data"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn screening_routes_are_mounted_and_core_is_registered() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        assert!(host
+            .report()
+            .statuses
+            .iter()
+            .any(|status| status.id == "screening-core"));
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            None,
+            None,
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/screening/strategies")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["strategies"].as_array().unwrap().len(), 12);
+    }
+
+    #[cfg(feature = "market-tencent")]
+    #[test]
+    fn disabled_provider_does_not_break_server_startup() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        runtime.set_provider_enabled("market.tencent", false);
+        assert!(!runtime.market_registry.is_enabled("market.tencent"));
+        assert!(runtime.market_registry.provider("market.tencent").is_none());
+    }
+
+    #[cfg(feature = "market-tencent")]
+    #[test]
+    fn host_toggle_is_synced_to_market_registry() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        host.set_enabled("market.tencent", false).unwrap();
+        assert!(!runtime.market_registry.is_enabled("market.tencent"));
+        assert!(runtime.market_registry.provider("market.tencent").is_none());
+        assert!(!host.is_enabled("market.tencent"));
+        host.set_enabled("market.tencent", true).unwrap();
+        assert!(runtime.market_registry.is_enabled("market.tencent"));
+        assert!(runtime.market_registry.provider("market.tencent").is_some());
+        assert!(host.is_enabled("market.tencent"));
+    }
+
+    #[test]
+    fn builtin_registration_exposes_llm_core_and_providers() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let statuses = host.report().statuses;
+        assert!(statuses.iter().any(|s| s.id == "llm-core"));
+        let ids = runtime.llm.ids();
+        assert!(ids.contains(&"ollama".to_owned()));
+        assert!(ids.contains(&"openai".to_owned()));
+        assert!(ids.contains(&"deepseek".to_owned()));
+        assert!(ids.contains(&"anthropic".to_owned()));
+    }
+
+    #[test]
+    fn disabling_llm_core_degrades_without_breaking_other_plugins() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        host.set_enabled("llm-core", false).unwrap();
+        // unrelated domains are still registered and enabled
+        assert!(host.is_enabled("market-core"));
+        assert!(runtime.llm.is_enabled("openai") || runtime.llm.ids().contains(&"openai".to_owned()));
+    }
+
+    #[test]
+    fn host_toggle_is_synced_to_llm_registry() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        host.set_enabled("llm.openai", false).unwrap();
+        let descriptor = runtime
+            .llm
+            .descriptors()
+            .into_iter()
+            .find(|item| item.id == "openai")
+            .expect("openai provider registered");
+        assert!(!descriptor.enabled);
+        assert!(!descriptor.configured);
+        host.set_enabled("llm.openai", true).unwrap();
+        assert!(runtime.llm.is_enabled("openai"));
+    }
+
+    #[tokio::test]
+    async fn llm_routes_are_mounted_and_return_models_and_status() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            Some(runtime.llm),
+            None,
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(body["models"].as_array().is_some());
+        assert!(!body["models"].as_array().unwrap().is_empty());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["backend"], "llm-core");
+    }
+
+    #[tokio::test]
+    async fn llm_routes_return_503_when_core_is_disabled() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        host.set_enabled("llm-core", false).unwrap();
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            Some(runtime.llm),
+            None,
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn llm_test_channel_reports_unconfigured_channel() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            Some(runtime.llm),
+            None,
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/system/config/llm/test-channel")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"probe","protocol":"openai","base_url":"","api_key":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["success"], false);
+        assert_eq!(body["error_code"], "not_configured");
+    }
+
+    #[tokio::test]
+    async fn usage_routes_are_mounted_and_record_provider_events() {
+        let host = Arc::new(PluginHost::new());
+        let transport = Arc::new(FixtureTransport::default());
+        transport.add(
+            "POST http://localhost:11434/api/chat",
+            response(r#"{"message":{"content":"你好"},"done_reason":"stop","prompt_eval_count":12,"eval_count":5}"#),
+        );
+        let runtime = fixture_runtime_with(&host, transport);
+        // A real provider call must flow through llm-core's UsageSink into SQLite.
+        runtime
+            .llm
+            .chat(
+                Some("ollama"),
+                &llm_core::ChatRequest {
+                    model: "qwen3:8b".into(),
+                    messages: vec![llm_core::ChatMessage::user("hi")],
+                    call_type: Some("analysis".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("fixture provider responds");
+        let usage = runtime.usage.clone().expect("usage service attached");
+        let summary = usage.summary("today");
+        assert_eq!(summary.total_calls, 1);
+        assert_eq!(summary.total_tokens, 17);
+
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            Some(runtime.llm),
+            runtime.usage,
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/usage/dashboard?period=today&limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["total_calls"], 1);
+        assert_eq!(body["recent_calls"][0]["model"], "qwen3:8b");
+        assert_eq!(body["recent_calls"][0]["provider"], "ollama");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/usage/summary?period=bogus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["period"], "month");
+    }
+
+    #[tokio::test]
+    async fn usage_routes_return_503_when_plugin_is_disabled() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        host.set_enabled("usage-core", false).unwrap();
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            Some(runtime.llm),
+            runtime.usage,
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/usage/summary")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "dsa-service-market-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+dsa-plugin-api = { path = "../dsa-plugin-api" }
+dsa-plugin-host = { path = "../dsa-plugin-host" }
+dsa-service-api = { path = "../dsa-service-api" }
+market-core = { path = "../../plugins/market-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+dsa-ui-api = { path = "../dsa-ui-api" }
+http-body-util.workspace = true
+tokio.workspace = true
+tower.workspace = true

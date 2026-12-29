@@ -1,0 +1,19 @@
+[package]
+name = "backtest-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+dsa-plugin-api = { path = "../../crates/dsa-plugin-api" }
+dsa-service-storage = { path = "../../crates/dsa-service-storage" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

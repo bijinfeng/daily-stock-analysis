@@ -1,0 +1,581 @@
+//! SQLite access with a migration ledger, integrity checks, and atomic backups.
+
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("storage mutex poisoned")]
+    Poisoned,
+    #[error("database integrity check failed: {0}")]
+    Integrity(String),
+    #[error("unknown migration {0}")]
+    UnknownMigration(u32),
+}
+
+pub type Result<T> = std::result::Result<T, StorageError>;
+
+#[derive(Debug, Clone)]
+pub struct Migration {
+    pub version: u32,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "core_init",
+        sql: "CREATE TABLE IF NOT EXISTS dsa_runtime_meta (\n\
+              key TEXT PRIMARY KEY,\n\
+              value TEXT NOT NULL\n\
+              );\n\
+              INSERT OR IGNORE INTO dsa_runtime_meta(key, value) VALUES ('schema_version', '1');",
+    },
+    Migration {
+        version: 2,
+        name: "jobs_init",
+        sql: "CREATE TABLE IF NOT EXISTS dsa_jobs (\n\
+              id TEXT PRIMARY KEY,\n\
+              kind TEXT NOT NULL,\n\
+              state TEXT NOT NULL,\n\
+              attempts INTEGER NOT NULL DEFAULT 0,\n\
+              payload TEXT NOT NULL DEFAULT '{}',\n\
+              created_at INTEGER NOT NULL,\n\
+              updated_at INTEGER NOT NULL\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS idx_dsa_jobs_state ON dsa_jobs(state);",
+    },
+    Migration {
+        version: 3,
+        name: "market_history_init",
+        sql: "CREATE TABLE IF NOT EXISTS stock_daily (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              code TEXT NOT NULL,\n\
+              date TEXT NOT NULL,\n\
+              open REAL,\n\
+              high REAL,\n\
+              low REAL,\n\
+              close REAL,\n\
+              volume REAL,\n\
+              amount REAL,\n\
+              pct_chg REAL,\n\
+              ma5 REAL,\n\
+              ma10 REAL,\n\
+              ma20 REAL,\n\
+              volume_ratio REAL,\n\
+              data_source TEXT,\n\
+              volume_provenance TEXT,\n\
+              ohlc_provenance TEXT,\n\
+              canonical_id TEXT\n\
+              );\n\
+              CREATE UNIQUE INDEX IF NOT EXISTS ux_stock_daily_code_date ON stock_daily(code, date);\n\
+              CREATE INDEX IF NOT EXISTS ix_stock_daily_date ON stock_daily(date);\n\
+              CREATE INDEX IF NOT EXISTS ix_stock_daily_canonical_id ON stock_daily(canonical_id);",
+    },
+    Migration {
+        version: 4,
+        name: "backtest_init",
+        sql: "CREATE TABLE IF NOT EXISTS analysis_history (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              query_id TEXT, code TEXT NOT NULL, name TEXT, report_type TEXT,\n\
+              sentiment_score INTEGER, operation_advice TEXT, trend_prediction TEXT,\n\
+              analysis_summary TEXT, raw_result TEXT, news_content TEXT, context_snapshot TEXT,\n\
+              ideal_buy REAL, secondary_buy REAL, stop_loss REAL, take_profit REAL, created_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_analysis_code_time ON analysis_history(code, created_at);\n\
+              CREATE TABLE IF NOT EXISTS backtest_results (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              analysis_history_id INTEGER NOT NULL, code TEXT NOT NULL, analysis_date TEXT,\n\
+              eval_window_days INTEGER NOT NULL DEFAULT 10, engine_version TEXT NOT NULL DEFAULT 'v1.2',\n\
+              eval_status TEXT NOT NULL DEFAULT 'pending', evaluated_at TEXT,\n\
+              operation_advice TEXT, position_recommendation TEXT,\n\
+              start_price REAL, end_close REAL, max_high REAL, min_low REAL, stock_return_pct REAL,\n\
+              direction_expected TEXT, direction_correct INTEGER, outcome TEXT,\n\
+              stop_loss REAL, take_profit REAL, hit_stop_loss INTEGER, hit_take_profit INTEGER,\n\
+              first_hit TEXT, first_hit_date TEXT, first_hit_trading_days INTEGER,\n\
+              simulated_entry_price REAL, simulated_exit_price REAL, simulated_exit_reason TEXT,\n\
+              simulated_return_pct REAL,\n\
+              UNIQUE(analysis_history_id, eval_window_days, engine_version)\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_backtest_code_date ON backtest_results(code, analysis_date);\n\
+              CREATE INDEX IF NOT EXISTS ix_backtest_evaluated_at ON backtest_results(evaluated_at);\n\
+              CREATE TABLE IF NOT EXISTS backtest_summaries (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              scope TEXT NOT NULL, code TEXT, eval_window_days INTEGER NOT NULL DEFAULT 10,\n\
+              engine_version TEXT NOT NULL DEFAULT 'v1', computed_at TEXT,\n\
+              total_evaluations INTEGER DEFAULT 0, completed_count INTEGER DEFAULT 0,\n\
+              insufficient_count INTEGER DEFAULT 0, long_count INTEGER DEFAULT 0, cash_count INTEGER DEFAULT 0,\n\
+              win_count INTEGER DEFAULT 0, loss_count INTEGER DEFAULT 0, neutral_count INTEGER DEFAULT 0,\n\
+              direction_accuracy_pct REAL, win_rate_pct REAL, neutral_rate_pct REAL,\n\
+              avg_stock_return_pct REAL, avg_simulated_return_pct REAL,\n\
+              stop_loss_trigger_rate REAL, take_profit_trigger_rate REAL, ambiguous_rate REAL,\n\
+              avg_days_to_first_hit REAL, advice_breakdown_json TEXT, diagnostics_json TEXT,\n\
+              UNIQUE(scope, code, eval_window_days, engine_version)\n\
+              );",
+    },
+    Migration {
+        version: 5,
+        name: "alerts_init",
+        sql: "CREATE TABLE IF NOT EXISTS alert_rules (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              name TEXT NOT NULL, target_scope TEXT NOT NULL DEFAULT 'single_symbol',\n\
+              target TEXT NOT NULL, alert_type TEXT NOT NULL, parameters TEXT NOT NULL DEFAULT '{}',\n\
+              severity TEXT NOT NULL DEFAULT 'warning', enabled INTEGER NOT NULL DEFAULT 1,\n\
+              source TEXT NOT NULL DEFAULT 'api', cooldown_policy TEXT, notification_policy TEXT,\n\
+              created_at TEXT, updated_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_alert_rule_type_target ON alert_rules(alert_type, target);\n\
+              CREATE INDEX IF NOT EXISTS ix_alert_rule_enabled ON alert_rules(enabled);\n\
+              CREATE TABLE IF NOT EXISTS alert_triggers (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER, target TEXT NOT NULL,\n\
+              observed_value REAL, threshold REAL, reason TEXT, data_source TEXT,\n\
+              data_timestamp TEXT, triggered_at TEXT, status TEXT NOT NULL DEFAULT 'triggered',\n\
+              diagnostics TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_alert_trigger_rule_time ON alert_triggers(rule_id, triggered_at);\n\
+              CREATE TABLE IF NOT EXISTS alert_notifications (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_id INTEGER, channel TEXT NOT NULL,\n\
+              attempt INTEGER NOT NULL DEFAULT 1, success INTEGER NOT NULL DEFAULT 0,\n\
+              error_code TEXT, retryable INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER,\n\
+              diagnostics TEXT, created_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_alert_notification_trigger_channel ON alert_notifications(trigger_id, channel);\n\
+              CREATE TABLE IF NOT EXISTS alert_cooldowns (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER, rule_key TEXT, target TEXT NOT NULL,\n\
+              severity TEXT NOT NULL DEFAULT 'warning', last_triggered_at TEXT, cooldown_until TEXT,\n\
+              reason TEXT, state TEXT NOT NULL DEFAULT 'active', updated_at TEXT,\n\
+              UNIQUE(rule_id, target, severity)\n\
+              );",
+    },
+    Migration {
+        version: 6,
+        name: "portfolio_init",
+        sql: "CREATE TABLE IF NOT EXISTS portfolio_accounts (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              owner_id TEXT,\n\
+              name TEXT NOT NULL,\n\
+              broker TEXT,\n\
+              market TEXT NOT NULL DEFAULT 'cn',\n\
+              base_currency TEXT NOT NULL DEFAULT 'CNY',\n\
+              is_active INTEGER NOT NULL DEFAULT 1,\n\
+              created_at TEXT,\n\
+              updated_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_portfolio_account_owner_active ON portfolio_accounts(owner_id, is_active);\n\
+              CREATE TABLE IF NOT EXISTS portfolio_trades (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              account_id INTEGER NOT NULL REFERENCES portfolio_accounts(id) ON DELETE CASCADE,\n\
+              trade_uid TEXT,\n\
+              symbol TEXT NOT NULL,\n\
+              market TEXT NOT NULL DEFAULT 'cn',\n\
+              currency TEXT NOT NULL DEFAULT 'CNY',\n\
+              trade_date TEXT NOT NULL,\n\
+              side TEXT NOT NULL,\n\
+              quantity REAL NOT NULL,\n\
+              price REAL NOT NULL,\n\
+              fee REAL NOT NULL DEFAULT 0,\n\
+              tax REAL NOT NULL DEFAULT 0,\n\
+              note TEXT,\n\
+              dedup_hash TEXT,\n\
+              created_at TEXT,\n\
+              UNIQUE(account_id, trade_uid),\n\
+              UNIQUE(account_id, dedup_hash)\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_portfolio_trade_account_date ON portfolio_trades(account_id, trade_date);\n\
+              CREATE TABLE IF NOT EXISTS portfolio_cash_ledger (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              account_id INTEGER NOT NULL REFERENCES portfolio_accounts(id) ON DELETE CASCADE,\n\
+              event_date TEXT NOT NULL,\n\
+              direction TEXT NOT NULL,\n\
+              amount REAL NOT NULL,\n\
+              currency TEXT NOT NULL DEFAULT 'CNY',\n\
+              note TEXT,\n\
+              source_uid TEXT,\n\
+              created_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_portfolio_cash_account_date ON portfolio_cash_ledger(account_id, event_date);\n\
+              CREATE UNIQUE INDEX IF NOT EXISTS ix_portfolio_cash_source_uid ON portfolio_cash_ledger(account_id, source_uid) WHERE source_uid IS NOT NULL;\n\
+              CREATE TABLE IF NOT EXISTS portfolio_corporate_actions (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              account_id INTEGER NOT NULL REFERENCES portfolio_accounts(id) ON DELETE CASCADE,\n\
+              symbol TEXT NOT NULL,\n\
+              market TEXT NOT NULL DEFAULT 'cn',\n\
+              currency TEXT NOT NULL DEFAULT 'CNY',\n\
+              effective_date TEXT NOT NULL,\n\
+              action_type TEXT NOT NULL,\n\
+              cash_dividend_per_share REAL,\n\
+              split_ratio REAL,\n\
+              note TEXT,\n\
+              created_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_portfolio_ca_account_date ON portfolio_corporate_actions(account_id, effective_date);\n\
+              CREATE TABLE IF NOT EXISTS portfolio_positions (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              account_id INTEGER NOT NULL,\n\
+              cost_method TEXT NOT NULL DEFAULT 'fifo',\n\
+              symbol TEXT NOT NULL,\n\
+              market TEXT NOT NULL,\n\
+              currency TEXT NOT NULL,\n\
+              quantity REAL NOT NULL DEFAULT 0,\n\
+              avg_cost REAL NOT NULL DEFAULT 0,\n\
+              total_cost REAL NOT NULL DEFAULT 0,\n\
+              last_price REAL NOT NULL DEFAULT 0,\n\
+              market_value_base REAL NOT NULL DEFAULT 0,\n\
+              unrealized_pnl_base REAL NOT NULL DEFAULT 0,\n\
+              valuation_currency TEXT NOT NULL DEFAULT 'CNY',\n\
+              updated_at TEXT\n\
+              );\n\
+              CREATE UNIQUE INDEX IF NOT EXISTS uix_portfolio_position_account_symbol_market_currency ON portfolio_positions(account_id, symbol, market, currency, cost_method);\n\
+              CREATE TABLE IF NOT EXISTS portfolio_position_lots (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              account_id INTEGER NOT NULL,\n\
+              cost_method TEXT NOT NULL DEFAULT 'fifo',\n\
+              symbol TEXT NOT NULL,\n\
+              market TEXT NOT NULL,\n\
+              currency TEXT NOT NULL,\n\
+              open_date TEXT NOT NULL,\n\
+              remaining_quantity REAL NOT NULL DEFAULT 0,\n\
+              unit_cost REAL NOT NULL DEFAULT 0,\n\
+              source_trade_id INTEGER,\n\
+              updated_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_portfolio_lot_account_symbol ON portfolio_position_lots(account_id, symbol);\n\
+              CREATE TABLE IF NOT EXISTS portfolio_daily_snapshots (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              account_id INTEGER NOT NULL,\n\
+              snapshot_date TEXT NOT NULL,\n\
+              cost_method TEXT NOT NULL DEFAULT 'fifo',\n\
+              base_currency TEXT NOT NULL DEFAULT 'CNY',\n\
+              total_cash REAL NOT NULL DEFAULT 0,\n\
+              total_market_value REAL NOT NULL DEFAULT 0,\n\
+              total_equity REAL NOT NULL DEFAULT 0,\n\
+              unrealized_pnl REAL NOT NULL DEFAULT 0,\n\
+              realized_pnl REAL NOT NULL DEFAULT 0,\n\
+              fee_total REAL NOT NULL DEFAULT 0,\n\
+              tax_total REAL NOT NULL DEFAULT 0,\n\
+              fx_stale INTEGER NOT NULL DEFAULT 0,\n\
+              payload TEXT,\n\
+              created_at TEXT,\n\
+              updated_at TEXT\n\
+              );\n\
+              CREATE UNIQUE INDEX IF NOT EXISTS uix_portfolio_snapshot_account_date_method ON portfolio_daily_snapshots(account_id, snapshot_date, cost_method);\n\
+              CREATE TABLE IF NOT EXISTS portfolio_fx_rates (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              from_currency TEXT NOT NULL,\n\
+              to_currency TEXT NOT NULL,\n\
+              rate_date TEXT NOT NULL,\n\
+              rate REAL NOT NULL,\n\
+              source TEXT NOT NULL DEFAULT 'manual',\n\
+              is_stale INTEGER NOT NULL DEFAULT 0,\n\
+              updated_at TEXT\n\
+              );\n\
+              CREATE UNIQUE INDEX IF NOT EXISTS uix_portfolio_fx_pair_date ON portfolio_fx_rates(from_currency, to_currency, rate_date);",
+    },
+    Migration {
+        version: 7,
+        name: "decision_signals_init",
+        sql: "CREATE TABLE IF NOT EXISTS decision_signals (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              stock_code TEXT NOT NULL, stock_name TEXT, market TEXT NOT NULL,\n\
+              source_type TEXT NOT NULL, source_agent TEXT, source_report_id INTEGER,\n\
+              trace_id TEXT, decision_profile TEXT, market_phase TEXT,\n\
+              trigger_source TEXT NOT NULL, action TEXT NOT NULL, action_label TEXT,\n\
+              confidence REAL, score INTEGER, horizon TEXT,\n\
+              entry_low REAL, entry_high REAL, stop_loss REAL, target_price REAL,\n\
+              invalidation TEXT, watch_conditions TEXT, reason TEXT,\n\
+              risk_summary TEXT, catalyst_summary TEXT, evidence_json TEXT,\n\
+              data_quality_summary_json TEXT, plan_quality TEXT NOT NULL DEFAULT 'unknown',\n\
+              status TEXT NOT NULL DEFAULT 'active', expires_at TEXT,\n\
+              created_at TEXT, updated_at TEXT, metadata_json TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_decision_signal_stock_status_time ON decision_signals(stock_code,status,created_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_decision_signal_market_status_time ON decision_signals(market,status,created_at);\n\
+              CREATE TABLE IF NOT EXISTS decision_signal_outcomes (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              signal_id INTEGER NOT NULL, horizon TEXT NOT NULL, engine_version TEXT NOT NULL,\n\
+              eval_status TEXT NOT NULL DEFAULT 'unable', outcome TEXT, direction_expected TEXT,\n\
+              direction_correct INTEGER, unable_reason TEXT, anchor_date TEXT, eval_window_days INTEGER,\n\
+              start_price REAL, end_close REAL, max_high REAL, min_low REAL, stock_return_pct REAL,\n\
+              action TEXT, market TEXT, market_phase TEXT, source_type TEXT, source_agent TEXT,\n\
+              plan_quality TEXT, data_quality_level TEXT, holding_state TEXT NOT NULL DEFAULT 'unknown',\n\
+              created_at TEXT, updated_at TEXT,\n\
+              UNIQUE(signal_id,horizon,engine_version)\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_decision_signal_outcome_stats_action ON decision_signal_outcomes(engine_version,action,horizon);\n\
+              CREATE INDEX IF NOT EXISTS ix_decision_signal_outcome_stats_market ON decision_signal_outcomes(engine_version,market,horizon);\n\
+              CREATE TABLE IF NOT EXISTS decision_signal_feedback (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              signal_id INTEGER NOT NULL UNIQUE, feedback_value TEXT NOT NULL, reason_code TEXT,\n\
+              note TEXT, source TEXT NOT NULL DEFAULT 'api', created_at TEXT, updated_at TEXT\n\
+              );",
+    },
+    Migration {
+        version: 8,
+        name: "screening_intelligence_init",
+        sql: "CREATE TABLE IF NOT EXISTS screening_runs (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL UNIQUE,\n\
+              strategy TEXT NOT NULL, market TEXT NOT NULL, snapshot_source TEXT,\n\
+              snapshot_count INTEGER, after_filter_count INTEGER, candidate_count INTEGER NOT NULL DEFAULT 0,\n\
+              llm_ranked INTEGER, daily_enriched INTEGER, source_errors_json TEXT,\n\
+              warnings_json TEXT, result_json TEXT NOT NULL, created_at TEXT NOT NULL\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_screening_run_strategy_created ON screening_runs(strategy,created_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_screening_run_market_created ON screening_runs(market,created_at);\n\
+              CREATE TABLE IF NOT EXISTS intelligence_sources (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, source_type TEXT NOT NULL DEFAULT 'rss',\n\
+              url TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, scope_type TEXT NOT NULL DEFAULT 'market',\n\
+              scope_value TEXT, market TEXT NOT NULL DEFAULT 'cn', description TEXT,\n\
+              last_status TEXT, last_error TEXT, last_fetched_at TEXT, created_at TEXT, updated_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_intel_source_scope ON intelligence_sources(scope_type,scope_value,market);\n\
+              CREATE TABLE IF NOT EXISTS intelligence_items (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER REFERENCES intelligence_sources(id) ON DELETE SET NULL,\n\
+              source_name TEXT, source_type TEXT NOT NULL DEFAULT 'rss', title TEXT NOT NULL,\n\
+              summary TEXT, url TEXT NOT NULL, source TEXT, published_at TEXT, fetched_at TEXT,\n\
+              scope_type TEXT NOT NULL DEFAULT 'market', scope_value TEXT NOT NULL DEFAULT '__dsa_null_scope_value__',\n\
+              market TEXT NOT NULL DEFAULT 'cn', raw_payload TEXT,\n\
+              UNIQUE(source_id,url,scope_type,scope_value,market)\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_intel_item_scope_time ON intelligence_items(scope_type,scope_value,market,published_at);\n\
+              CREATE TABLE IF NOT EXISTS market_sentiment_snapshots (\n\
+              market TEXT NOT NULL, trade_date TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT,\n\
+              PRIMARY KEY(market,trade_date)\n\
+              );\n\
+              CREATE TABLE IF NOT EXISTS market_sentiment_narratives (\n\
+              market TEXT NOT NULL, trade_date TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT,\n\
+              PRIMARY KEY(market,trade_date)\n\
+              );",
+    },
+    Migration {
+        version: 9,
+        name: "llm_usage_init",
+        sql: "CREATE TABLE IF NOT EXISTS llm_usage (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              call_type TEXT NOT NULL,\n\
+              model TEXT NOT NULL,\n\
+              stock_code TEXT,\n\
+              provider TEXT,\n\
+              prompt_tokens INTEGER NOT NULL DEFAULT 0,\n\
+              completion_tokens INTEGER NOT NULL DEFAULT 0,\n\
+              total_tokens INTEGER NOT NULL DEFAULT 0,\n\
+              session_id TEXT,\n\
+              latency_ms INTEGER NOT NULL DEFAULT 0,\n\
+              status TEXT NOT NULL DEFAULT 'ok',\n\
+              error_code TEXT,\n\
+              called_at TEXT NOT NULL\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_llm_usage_called_at ON llm_usage(called_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_llm_usage_call_type ON llm_usage(call_type);\n\
+              CREATE INDEX IF NOT EXISTS ix_llm_usage_model ON llm_usage(model);\n\
+              CREATE INDEX IF NOT EXISTS ix_llm_usage_stock_code ON llm_usage(stock_code);\n\
+              CREATE TABLE IF NOT EXISTS conversation_sessions (\n\
+              id TEXT PRIMARY KEY,\n\
+              title TEXT,\n\
+              kind TEXT NOT NULL DEFAULT 'agent',\n\
+              created_at TEXT NOT NULL,\n\
+              updated_at TEXT NOT NULL\n\
+              );\n\
+              CREATE TABLE IF NOT EXISTS conversation_messages (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              session_id TEXT NOT NULL REFERENCES conversation_sessions(id) ON DELETE CASCADE,\n\
+              role TEXT NOT NULL,\n\
+              content TEXT NOT NULL,\n\
+              metadata_json TEXT,\n\
+              created_at TEXT NOT NULL\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_conversation_messages_session ON conversation_messages(session_id, id);\n\
+              CREATE TABLE IF NOT EXISTS agent_runs (\n\
+              run_id TEXT PRIMARY KEY,\n\
+              session_id TEXT NOT NULL,\n\
+              status TEXT NOT NULL DEFAULT 'running',\n\
+              thread_id TEXT,\n\
+              started_at TEXT NOT NULL,\n\
+              finished_at TEXT,\n\
+              error TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_runs_session ON agent_runs(session_id);",
+    },
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppliedMigration {
+    pub version: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Database {
+    path: PathBuf,
+    connection: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let connection = Connection::open(&path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Self {
+            path,
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        let connection = Connection::open_in_memory()?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        Ok(Self {
+            path: PathBuf::from(":memory:"),
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.connection.lock().map_err(|_| StorageError::Poisoned)
+    }
+
+    pub fn migrate(&self) -> Result<Vec<AppliedMigration>> {
+        let mut conn = self.connection()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (\n\
+             version INTEGER PRIMARY KEY,\n\
+             name TEXT NOT NULL,\n\
+             applied_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))\n\
+             );",
+        )?;
+        let mut applied = Vec::new();
+        for migration in MIGRATIONS {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT version FROM schema_migrations WHERE version = ?1",
+                    [migration.version],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            let tx = conn.transaction()?;
+            tx.execute_batch(migration.sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations(version, name) VALUES (?1, ?2)",
+                (migration.version, migration.name),
+            )?;
+            tx.commit()?;
+            applied.push(AppliedMigration {
+                version: migration.version,
+                name: migration.name.into(),
+            });
+        }
+        Ok(applied)
+    }
+
+    pub fn applied_migrations(&self) -> Result<Vec<AppliedMigration>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT version, name FROM schema_migrations ORDER BY version ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AppliedMigration {
+                version: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn integrity_check(&self) -> Result<()> {
+        let conn = self.connection()?;
+        let result: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if result == "ok" {
+            Ok(())
+        } else {
+            Err(StorageError::Integrity(result))
+        }
+    }
+
+    /// Writes a consistent online backup, then validates the copied database before publishing it.
+    pub fn backup_to(&self, destination: impl AsRef<Path>) -> Result<PathBuf> {
+        let destination = destination.as_ref().to_path_buf();
+        let source = self.connection()?;
+        let temp = destination.with_extension("sqlite.tmp");
+        let _ = std::fs::remove_file(&temp);
+        {
+            let mut target = Connection::open(&temp)?;
+            {
+                let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
+                backup.run_to_completion(32, Duration::from_millis(10), None)?;
+            }
+            let check: String =
+                target.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            if check != "ok" {
+                return Err(StorageError::Integrity(check));
+            }
+        }
+        std::fs::rename(&temp, &destination)?;
+        Ok(destination)
+    }
+
+    pub fn restore_from(&self, source: impl AsRef<Path>) -> Result<()> {
+        let source = Connection::open(source)?;
+        let check: String = source.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if check != "ok" {
+            return Err(StorageError::Integrity(check));
+        }
+        let mut target = self.connection()?;
+        let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
+        backup.run_to_completion(32, Duration::from_millis(10), None)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let db = Database::in_memory().unwrap();
+        let first = db.migrate().unwrap();
+        assert_eq!(first.len(), MIGRATIONS.len());
+        let second = db.migrate().unwrap();
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn backup_roundtrip_is_integrity_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("source.sqlite")).unwrap();
+        db.migrate().unwrap();
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO dsa_runtime_meta(key, value) VALUES ('probe', 'ok')",
+                [],
+            )
+            .unwrap();
+        let backup = db.backup_to(dir.path().join("backup.sqlite")).unwrap();
+        let restored = Database::open(dir.path().join("restored.sqlite")).unwrap();
+        restored.restore_from(&backup).unwrap();
+        let value: String = restored
+            .connection()
+            .unwrap()
+            .query_row("SELECT value FROM dsa_runtime_meta WHERE key='probe'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "ok");
+    }
+}
+

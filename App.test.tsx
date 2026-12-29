@@ -1,0 +1,1422 @@
+import { expect, open, test } from "nsh/test";
+
+const API = "http://127.0.0.1:8000";
+
+const quote = {
+  stock_code: "600519",
+  stock_name: "贵州茅台",
+  current_price: 1728,
+  change: -18.5,
+  change_percent: -1.06,
+  open: 1750,
+  high: 1760,
+  low: 1720,
+  prev_close: 1746.5,
+  volume: 123456,
+  amount: 213456789,
+  update_time: "2026-12-28 15:00:00",
+};
+
+const history = {
+  stock_code: "600519",
+  stock_name: "贵州茅台",
+  period: "daily",
+  price_adjustment: "qfq",
+  ohlc_synthesized: false,
+  data: [
+    {
+      date: "2026-12-25",
+      open: 1740,
+      high: 1750,
+      low: 1720,
+      close: 1728,
+      volume: 123456,
+      amount: 213456789,
+      change_percent: -1.06,
+    },
+    {
+      date: "2026-12-24",
+      open: 1760,
+      high: 1770,
+      low: 1740,
+      close: 1746.5,
+      volume: 100000,
+      amount: 180000000,
+      change_percent: 0.85,
+    },
+  ],
+};
+
+function dataRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/stocks/600519/quote`]: { body: quote },
+    [`GET ${API}/api/v1/stocks/600519/history?period=daily&days=30`]: { body: history },
+    [`GET ${API}/api/v1/stocks/600519/history?period=daily&days=90`]: { body: history },
+    ...overrides,
+  };
+}
+
+test("renders the decision workspace shell on desktop", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  expect(app.texts()).toContain("今日概览");
+  expect(app.texts()).toContain("需要处理");
+  expect(app.texts()).toContain("市场概览");
+  expect(app.texts()).toContain("重点自选");
+  expect(app.texts()).toContain("快速分析");
+  expect(app.texts()).toContain("贵州茅台");
+  expect(app.texts()).toContain("数据源健康度");
+});
+
+test("records a quick analysis draft", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  await app.type("label:股票代码或名称", "600519");
+  await app.press("创建分析");
+  await app.waitFor("已记录本地草稿：600519");
+});
+
+test("switches pages from the sidebar", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  await app.press("label:真实持仓");
+  await app.waitFor("账户、交易流水、FIFO 成本、风险与券商 CSV 导入。");
+  expect(app.texts()).toContain("真实持仓");
+  await app.press("今日概览");
+  await app.waitFor("市场概览");
+});
+
+test("switches appearance from the top bar", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  await app.press("label:深色");
+  await app.waitFor("深色");
+  expect(app.texts()).toContain("示例数据");
+});
+
+test("switches workspace tabs", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  await app.press("role:tab[决策信号]");
+  await app.waitFor("今日决策信号");
+  await app.press("role:tab[分析任务]");
+  await app.waitFor("当前仅展示静态任务状态，接入插件执行器后将实时更新。");
+  await app.press("role:tab[概览]");
+  await app.waitFor("重点自选");
+});
+
+test("opens the navigation sheet in a narrow window", async () => {
+  const app = await open("./App.tsx", { width: 960, height: 720 });
+  await app.press("label:打开导航");
+  await app.waitFor("插件中心");
+  await app.press("label:真实持仓");
+  await app.waitFor("账户、交易流水、FIFO 成本、风险与券商 CSV 导入。");
+  expect(app.texts()).toContain("真实持仓");
+});
+
+test("reads the native contract version from Rust", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  expect(app.texts()).toContain("Rust Core 0.1.0 · phase-2");
+});
+
+test("loads quote and history in the data center", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: dataRoutes(),
+  });
+  await app.press("label:数据中心");
+  await app.waitFor("贵州茅台");
+  expect(app.texts()).toContain("1728.00");
+  expect(app.texts()).toContain("2 条记录");
+  // Negative percentage keeps its minus sign and uses the down colour.
+  expect(app.texts()).toContain("-1.06%");
+  expect(app.texts()).toContain("-18.50");
+  expect(app.texts()).toContain("2026-12-25");
+});
+
+test("shows a loading state while the data center request is pending", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: dataRoutes({
+      [`GET ${API}/api/v1/stocks/600519/quote`]: { body: quote, delay: 1500 },
+      [`GET ${API}/api/v1/stocks/600519/history?period=daily&days=30`]: {
+        body: history,
+        delay: 1500,
+      },
+    }),
+  });
+  await app.press("label:数据中心");
+  await app.waitFor("label:正在加载行情");
+  await app.waitFor("贵州茅台");
+  expect(app.texts()).toContain("1728.00");
+});
+
+test("shows an error state and retries the data center request", async () => {
+  let failures = 1;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: {
+      [`GET ${API}/api/v1/stocks/600519/quote`]: () => {
+        if (failures > 0) {
+          failures -= 1;
+          return {
+            status: 503,
+            body: { error: "no_provider", message: "暂无可用的行情数据源" },
+          };
+        }
+        return { body: quote };
+      },
+      [`GET ${API}/api/v1/stocks/600519/history?period=daily&days=30`]: { body: history },
+    },
+  });
+  await app.press("label:数据中心");
+  await app.waitFor("无法加载行情数据");
+  expect(app.texts()).toContain("暂无可用的行情数据源");
+  await app.press("重试");
+  await app.waitFor("贵州茅台");
+  expect(app.texts()).toContain("1728.00");
+});
+
+test("requests a new range when the history period changes", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: dataRoutes(),
+  });
+  await app.press("label:数据中心");
+  await app.waitFor("贵州茅台");
+  await app.press("label:历史区间");
+  await app.press("近 90 日");
+  await app.waitFor("label:历史区间");
+  expect(app.texts()).toContain("近 90 日");
+  expect(app.texts()).toContain("1728.00");
+});
+
+test("renders the data center in a narrow window", async () => {
+  const app = await open("./App.tsx", {
+    width: 960,
+    height: 720,
+    network: dataRoutes(),
+  });
+  await app.press("label:打开导航");
+  await app.press("label:数据中心");
+  await app.waitFor("贵州茅台");
+  expect(app.texts()).toContain("历史日线");
+  expect(app.texts()).toContain("1728.00");
+});
+
+test("shows the empty state when the history has no bars", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: dataRoutes({
+      [`GET ${API}/api/v1/stocks/600519/history?period=daily&days=30`]: {
+        body: { ...history, data: [] },
+      },
+    }),
+  });
+  await app.press("label:数据中心");
+  await app.waitFor("该股票暂无历史日线");
+  expect(app.texts()).toContain("该股票暂无历史日线");
+});
+
+test("rejects an empty stock code before requesting data", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: dataRoutes(),
+  });
+  await app.press("label:数据中心");
+  await app.waitFor("贵州茅台");
+  await app.clear("label:数据中心股票代码");
+  await app.press("查询行情");
+  await app.waitFor("请输入有效的股票代码（例如 600519、HK00700、AAPL）");
+  expect(app.texts()).toContain("请输入有效的股票代码（例如 600519、HK00700、AAPL）");
+});
+
+// ---------------------------------------------------------------------------
+// 提醒（alert-core）
+// ---------------------------------------------------------------------------
+
+const alertRule = {
+  id: 7,
+  name: "茅台跌破 1600",
+  target_scope: "single_symbol",
+  target: "600519",
+  alert_type: "price_cross",
+  parameters: { direction: "below", price: 1600 },
+  severity: "warning",
+  enabled: true,
+  source: "api",
+  cooldown_policy: null,
+  notification_policy: null,
+  last_triggered_at: null,
+  cooldown_until: null,
+  cooldown_active: false,
+  created_at: "2026-12-28T15:00:00",
+  updated_at: "2026-12-28T15:00:00",
+};
+
+function alertRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/alerts/rules?page_size=100`]: {
+      body: { items: [alertRule], total: 1, page: 1, page_size: 100 },
+    },
+    [`GET ${API}/api/v1/alerts/triggers?page_size=50`]: {
+      body: { items: [], total: 0, page: 1, page_size: 50 },
+    },
+    [`GET ${API}/api/v1/alerts/notifications?page_size=50`]: {
+      body: { items: [], total: 0, page: 1, page_size: 50 },
+    },
+    ...overrides,
+  };
+}
+
+test("lists alert rules with readable trigger condition", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: alertRoutes(),
+  });
+  await app.press("label:提醒");
+  await app.waitFor("茅台跌破 1600");
+  const text = app.texts().join(" ");
+  expect(text).toContain("价格穿越 · 600519 · 下穿 1600.00");
+  expect(text).toContain("共  1  条");
+});
+
+test("creates an alert rule from the dialog", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: alertRoutes({
+      [`POST ${API}/api/v1/alerts/rules`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return { status: 201, body: { ...alertRule, id: 8, name: "新建规则" } };
+      },
+    }),
+  });
+  await app.press("label:提醒");
+  await app.waitFor("茅台跌破 1600");
+  await app.press("新建提醒规则");
+  await app.type("label:规则名称", "平安银行上穿 12");
+  await app.type("label:提醒目标", "000001");
+  await app.type("label:阈值", "12");
+  await app.press("创建规则");
+  await app.waitFor("提醒规则已创建");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.alert_type).toBe("price_cross");
+  expect(body?.target).toBe("000001");
+  expect(body?.target_scope).toBe("single_symbol");
+});
+
+test("shows the disabled-plugin state when alerts answer 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: alertRoutes({
+      [`GET ${API}/api/v1/alerts/rules?page_size=100`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "alert-core plugin is disabled" },
+      },
+    }),
+  });
+  await app.press("label:提醒");
+  await app.waitFor("提醒中心不可用 · 该功能插件已禁用");
+  expect(app.texts()).toContain("服务端返回 503，当前功能插件未启用。启用后重新加载即可恢复。");
+});
+
+test("toggles an alert rule enablement", async () => {
+  let disabledHit = false;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: alertRoutes({
+      [`POST ${API}/api/v1/alerts/rules/7/disable`]: () => {
+        disabledHit = true;
+        return { body: { ...alertRule, enabled: false } };
+      },
+    }),
+  });
+  await app.press("label:提醒");
+  await app.waitFor("茅台跌破 1600");
+  await app.press("label:启用 茅台跌破 1600");
+  await app.waitFor("规则已停用");
+  expect(disabledHit).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// 决策信号
+// ---------------------------------------------------------------------------
+
+const decisionSignal = {
+  id: 11,
+  stock_code: "600519",
+  stock_name: "贵州茅台",
+  market: "cn",
+  source_type: "analysis",
+  source_agent: null,
+  source_report_id: 3,
+  trace_id: "trace-1",
+  decision_profile: "balanced",
+  market_phase: "intraday",
+  trigger_source: "manual",
+  action: "buy",
+  action_label: "买入",
+  confidence: 0.72,
+  score: 86.5,
+  horizon: "5d",
+  entry_low: 1700,
+  entry_high: 1720,
+  stop_loss: 1650,
+  target_price: 1850,
+  invalidation: "跌破 1650 需要离场",
+  watch_conditions: "放量站上 1780",
+  reason: "趋势与量能同步改善",
+  risk_summary: "追高风险",
+  catalyst_summary: "业绩预增",
+  evidence: null,
+  data_quality_summary: null,
+  plan_quality: "complete",
+  status: "active",
+  expires_at: null,
+  created_at: "2026-12-28T14:30:00",
+  updated_at: "2026-12-28T14:30:00",
+  metadata: null,
+};
+
+const signalOutcome = {
+  id: 5,
+  signal_id: 11,
+  horizon: "5d",
+  engine_version: "v1",
+  eval_status: "completed",
+  outcome: "hit",
+  direction_expected: "up",
+  direction_correct: true,
+  unable_reason: null,
+  anchor_date: "2026-12-28",
+  eval_window_days: 5,
+  start_price: 1728,
+  end_close: 1800,
+  max_high: 1810,
+  min_low: 1710,
+  stock_return_pct: 4.17,
+  action: "buy",
+  market: "cn",
+  market_phase: "intraday",
+  source_type: "analysis",
+  source_agent: null,
+  plan_quality: "complete",
+};
+
+function signalRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/decision-signals?page=1&page_size=12`]: {
+      body: { items: [decisionSignal], total: 1, page: 1, page_size: 12 },
+    },
+    [`GET ${API}/api/v1/decision-signals/outcomes/stats`]: {
+      body: { total: 1, completed: 1, unable: 0, hit: 1, miss: 0, neutral: 0, hit_rate_pct: 100, avg_stock_return_pct: 4.17 },
+    },
+    [`GET ${API}/api/v1/decision-signals/outcomes?signal_id=11&page_size=50`]: {
+      body: { items: [signalOutcome], total: 1, page: 1, page_size: 50 },
+    },
+    [`GET ${API}/api/v1/decision-signals/11/feedback`]: {
+      body: { signal_id: 11, feedback_value: null, reason_code: null, note: null, source: null, created_at: null, updated_at: null },
+    },
+    ...overrides,
+  };
+}
+
+test("lists decision signals with plan and outcome summary", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: signalRoutes(),
+  });
+  await app.press("label:决策信号");
+  await app.waitFor("贵州茅台");
+  const text = app.texts().join(" ");
+  expect(text).toContain("决策信号");
+  expect(text).toContain("贵州茅台");
+  expect(text).toContain("买入");
+  expect(text).toContain("86.5");
+  expect(text).toContain("100.00%");
+  expect(text).toContain("共 1 条信号");
+});
+
+test("filters decision signals by stock code", async () => {
+  const urls: string[] = [];
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: signalRoutes({
+      [`GET ${API}/api/v1/decision-signals?stock_code=600519&page=1&page_size=12`]: (request: { url: string }) => {
+        urls.push(request.url);
+        return {
+          body: { items: [decisionSignal], total: 1, page: 1, page_size: 12 },
+        };
+      },
+    }),
+  });
+  await app.press("label:决策信号");
+  await app.waitFor("贵州茅台");
+  await app.type("label:按股票代码筛选", "600519");
+  await app.press("label:应用筛选");
+  await app.waitFor("已筛选");
+  expect(urls.length).toBeGreaterThan(0);
+});
+
+test("shows the disabled-plugin state when decision signals answer 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: signalRoutes({
+      [`GET ${API}/api/v1/decision-signals?page=1&page_size=12`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "decision-signals-core plugin is disabled" },
+      },
+    }),
+  });
+  await app.press("label:决策信号");
+  await app.waitFor("决策信号不可用 · 该功能插件已禁用");
+});
+
+test("opens signal detail with outcome and saves useful feedback", async () => {
+  let feedbackBody: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: signalRoutes({
+      [`PUT ${API}/api/v1/decision-signals/11/feedback`]: (request: { body: string }) => {
+        feedbackBody = JSON.parse(request.body);
+        return {
+          body: { signal_id: 11, feedback_value: "useful", reason_code: null, note: null, source: null, created_at: null, updated_at: null },
+        };
+      },
+    }),
+  });
+  await app.press("label:决策信号");
+  await app.waitFor("贵州茅台");
+  await app.press("label:查看 600519 信号详情");
+  await app.waitFor("后验结果");
+  const text = app.texts().join(" ");
+  expect(text).toContain("命中");
+  expect(text).toContain("+4.17%");
+  await app.press("label:反馈：有用");
+  await app.waitFor("反馈已保存");
+  const body = feedbackBody as Record<string, unknown> | null;
+  expect(body?.feedback_value).toBe("useful");
+});
+
+test("marks a decision signal closed after confirmation", async () => {
+  let patched: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: signalRoutes({
+      [`PATCH ${API}/api/v1/decision-signals/11/status`]: (request: { body: string }) => {
+        patched = JSON.parse(request.body);
+        return { body: { ...decisionSignal, status: "closed" } };
+      },
+    }),
+  });
+  await app.press("label:决策信号");
+  await app.waitFor("贵州茅台");
+  await app.press("label:查看 600519 信号详情");
+  await app.waitFor("后验结果");
+  await app.press("label:标记已结束");
+  await app.waitFor("确认更新信号状态？");
+  await app.press("label:确认标记状态");
+  await app.waitFor("已标记已结束");
+  const body = patched as Record<string, unknown> | null;
+  expect(body?.status).toBe("closed");
+});
+
+test("deletes an alert rule after confirmation", async () => {
+  let deleted = false;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: alertRoutes({
+      [`DELETE ${API}/api/v1/alerts/rules/7`]: () => {
+        deleted = true;
+        return { body: { deleted: 1 } };
+      },
+    }),
+  });
+  await app.press("label:提醒");
+  await app.waitFor("茅台跌破 1600");
+  await app.press("label:删除 茅台跌破 1600");
+  await app.waitFor("删除这条提醒规则？");
+  await app.press("label:确认删除规则");
+  await app.waitFor("规则已删除");
+  expect(deleted).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// 智能选股（screening-core）
+// ---------------------------------------------------------------------------
+
+const screeningStrategy = {
+  name: "dual_low",
+  display_name: "双低选股",
+  description: "偏稳健的低估值筛选策略，叠加当日活跃度与形态确认。",
+  version: "1.2",
+  category: "value",
+  tags: ["value", "defensive"],
+  market_scope: ["cn"],
+  analysis_skills: ["rsi_mean_reversion"],
+  requires_daily_features: true,
+  data_requirements: ["snapshot"],
+  required_snapshot_fields: ["name", "amount", "price", "total_mv", "pe_ratio", "pb_ratio", "change_pct"],
+  required_daily_fields: [],
+  active_filters: ["exclude_st", "amount_min", "pe_ttm_min", "pb_max"],
+  factor_weights: [
+    ["value", 0.34],
+    ["stability", 0.20],
+    ["momentum", 0.10],
+  ],
+  profile_keys: {},
+  style: {
+    risk_profile: "defensive",
+    holding_period: "watchlist",
+    execution_style: "mean_reversion",
+    market_regime: ["range_bound"],
+    capital_profile: "medium_liquidity",
+    ui_badge: "价值",
+  },
+};
+
+const screeningCheck = {
+  strategy: "dual_low",
+  strategy_version: "1.2",
+  market: "cn",
+  provenance: "supplied_snapshot",
+  passed: false,
+  checks: [
+    {
+      filter: "pe_ttm_max",
+      field: "pe_ttm",
+      source_field: "pe_ratio",
+      threshold: 15,
+      current_value: 8,
+      status: "pass",
+      passed: true,
+      missing_reason: null,
+    },
+    {
+      filter: "pb_max",
+      field: "pb",
+      source_field: "pb_ratio",
+      threshold: 2,
+      current_value: 2.4,
+      status: "fail",
+      passed: false,
+      missing_reason: null,
+    },
+  ],
+};
+
+const screeningPick = {
+  rank: 1,
+  code: "600001",
+  name: "示例银行",
+  final_score: 82.5,
+  screen_score: 80.2,
+  llm_score: null,
+  ranking_reason: "估值与稳定性领先",
+  risk_summary: "低估值修复",
+  price: 10,
+  change_pct: 1.5,
+  amount: 500000000,
+  total_mv: 60000000000,
+  turnover_rate: 2.5,
+  volume_ratio: 1.3,
+  pe_ratio: 6,
+  pb_ratio: 0.8,
+  industry: "银行",
+  concepts: "金融科技",
+  risk_score: 20,
+  risk_level: "low",
+  risk_penalty: 0,
+  risk_flags: [],
+  excluded_by_risk: false,
+  portfolio_penalty: 0,
+  portfolio_flags: [],
+  post_analysis_status: {},
+  post_analysis_summaries: {},
+  post_analysis_score_deltas: {},
+  post_analysis_tags: [],
+  factor_scores: { value: 88.1, stability: 74.2, momentum: 60.5 },
+  industry_heat_score: 71,
+  concept_heat_score: 40,
+  board_heat_state: "",
+  board_heat_summary: "银行:rank:3",
+  macd_status: "",
+  rsi_status: "",
+  volume_ratio_20d: 1.1,
+  daily_quality_score: 92,
+  daily_quality_flags: "",
+  daily_source: "",
+  llm_confidence: null,
+  llm_sector: "",
+  llm_theme: "",
+  llm_thesis: "",
+  llm_risks: [],
+  llm_catalysts: [],
+};
+
+const screeningResult = {
+  strategy: "dual_low",
+  market: "cn",
+  strategy_version: "1.2",
+  strategy_category: "value",
+  analysis_skills: ["rsi_mean_reversion"],
+  effective_factor_weights: [
+    ["value", 0.34],
+    ["stability", 0.20],
+  ],
+  snapshot_count: 3,
+  after_filter_count: 2,
+  picks: [screeningPick],
+  run_id: "run-1",
+  llm_ranked: false,
+  ranking_mode: "rule",
+  degradation: [],
+  snapshot_source: "request",
+  source_errors: [],
+  post_analyzers: [],
+  daily_enriched: false,
+  daily_enrich_count: 0,
+  risk_enabled: true,
+  portfolio_diversity_enabled: true,
+  portfolio_concentration_notes: [],
+  result_variant_applied: false,
+  result_variant_pool_size: 0,
+  result_variant_rotated_slots: 0,
+};
+
+const screeningRun = {
+  run_id: "run-1",
+  strategy: "dual_low",
+  market: "cn",
+  snapshot_source: "request",
+  snapshot_count: 3,
+  after_filter_count: 2,
+  candidate_count: 1,
+  llm_ranked: false,
+  daily_enriched: false,
+  created_at: "2026-12-28T15:00:00",
+  result: screeningResult,
+};
+
+function screeningRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/screening/strategies`]: {
+      body: { strategies: [screeningStrategy] },
+    },
+    [`GET ${API}/api/v1/screening/history?limit=20`]: {
+      body: {
+        runs: [
+          {
+            run_id: "run-1",
+            strategy: "dual_low",
+            market: "cn",
+            snapshot_count: 3,
+            after_filter_count: 2,
+            candidate_count: 1,
+            created_at: "2026-12-28T15:00:00",
+          },
+        ],
+      },
+    },
+    ...overrides,
+  };
+}
+
+test("lists screening strategies with metadata and switches tabs", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes(),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("双低选股");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("双低选股");
+  expect(text).toContain("dual_low");
+  expect(text).toContain("价值");
+  expect(text).toContain("4 项硬过滤");
+  expect(text).toContain("1 / 1 个策略");
+  await app.press("role:tab[硬过滤检查]");
+  await app.waitFor("尚未执行硬过滤检查");
+  await app.press("role:tab[运行选股]");
+  await app.waitFor("尚未运行选股");
+});
+
+test("checks hard filters and shows per-condition result", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes({
+      [`POST ${API}/api/v1/screening/screen/check`]: { body: screeningCheck },
+    }),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("双低选股");
+  await app.press("role:tab[硬过滤检查]");
+  await app.waitFor("尚未执行硬过滤检查");
+  await app.press("label:检查硬过滤条件");
+  await app.waitFor("存在未通过条件");
+  const text = app.texts().join(" ");
+  expect(text).toContain("pe_ttm_max");
+  expect(text).toContain("pb_max");
+  expect(text).toContain("未通过");
+});
+
+test("runs screening and shows ranked picks with factors", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes({
+      [`POST ${API}/api/v1/screening/screen`]: { body: screeningResult },
+    }),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("双低选股");
+  await app.press("role:tab[运行选股]");
+  await app.waitFor("尚未运行选股");
+  await app.press("label:运行选股");
+  await app.waitFor("示例银行");
+  const text = app.texts().join(" ");
+  expect(text).toContain("示例银行");
+  expect(text).toContain("82.50");
+  expect(text).toContain("低风险");
+  await app.press("label:展开 600001 选股依据");
+  await app.waitFor("估值与稳定性领先");
+  expect(app.texts().join(" ").replace(/\s+/g, " ")).toContain("估值 88.10");
+});
+
+test("shows the disabled-plugin state when screening answers 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes({
+      [`GET ${API}/api/v1/screening/strategies`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "screening-core plugin is disabled" },
+      },
+    }),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("智能选股不可用 · 该功能插件已禁用");
+});
+
+test("opens a persisted screening run from history", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes({
+      [`GET ${API}/api/v1/screening/history/run-1`]: { body: screeningRun },
+    }),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("双低选股");
+  await app.press("text:历史记录");
+  await app.waitFor("run-1 · 2026-12-28 15:00:00");
+  await app.press("label:查看选股运行 run-1");
+  await app.waitFor("示例银行");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("82.50");
+  expect(text).toContain("运行 run-1");
+});
+
+// ---------------------------------------------------------------------------
+// 真实持仓（portfolio-core）
+// ---------------------------------------------------------------------------
+
+const portfolioPosition = {
+  symbol: "600519",
+  market: "cn",
+  currency: "CNY",
+  quantity: 100,
+  avg_cost: 1600,
+  total_cost: 160000,
+  last_price: 1728,
+  market_value_base: 172800,
+  unrealized_pnl_base: 12800,
+  unrealized_pnl_pct: 8,
+  valuation_currency: "CNY",
+  price_source: "tencent",
+  price_date: "2026-12-28",
+  price_stale: false,
+  price_available: true,
+};
+
+const portfolioAccount = {
+  id: 1,
+  owner_id: null,
+  name: "华泰主账户",
+  broker: "huatai",
+  market: "cn",
+  base_currency: "CNY",
+  is_active: true,
+  created_at: "2026-12-28T09:00:00",
+  updated_at: "2026-12-28T09:00:00",
+};
+
+const portfolioSnapshot = {
+  as_of: "2026-12-28",
+  cost_method: "fifo",
+  currency: "CNY",
+  account_count: 1,
+  total_cash: 20000,
+  total_market_value: 172800,
+  total_equity: 192800,
+  realized_pnl: 0,
+  unrealized_pnl: 12800,
+  fee_total: 5,
+  tax_total: 0,
+  fx_stale: false,
+  data_quality: "ok",
+  limitations: [],
+  accounts: [
+    {
+      account_id: 1,
+      account_name: "华泰主账户",
+      owner_id: null,
+      broker: "huatai",
+      market: "cn",
+      base_currency: "CNY",
+      as_of: "2026-12-28",
+      cost_method: "fifo",
+      total_cash: 20000,
+      total_market_value: 172800,
+      total_equity: 192800,
+      realized_pnl: 0,
+      unrealized_pnl: 12800,
+      fee_total: 5,
+      tax_total: 0,
+      fx_stale: false,
+      positions: [portfolioPosition],
+    },
+  ],
+};
+
+const portfolioRisk = {
+  as_of: "2026-12-28",
+  account_id: null,
+  cost_method: "fifo",
+  currency: "CNY",
+  thresholds: { concentration_alert_pct: 50, drawdown_alert_pct: 10, stop_loss_alert_pct: 8 },
+  concentration: { triggered: true, alert_pct: 50, items: [{ symbol: "600519", pct: 89.63 }] },
+  drawdown: { triggered: false, alert_pct: 10, max_drawdown_pct: 4.2 },
+  stop_loss: { triggered: false, alert_pct: 8, items: [{ symbol: "600519", status: "near", drawdown_pct: 3.1 }] },
+};
+
+const portfolioTrade = {
+  id: 42,
+  account_id: 1,
+  trade_uid: null,
+  symbol: "600519",
+  market: "cn",
+  currency: "CNY",
+  trade_date: "2026-12-01",
+  side: "buy",
+  quantity: 100,
+  price: 1600,
+  fee: 5,
+  tax: 0,
+  note: null,
+  created_at: "2026-12-01T10:00:00",
+};
+
+function portfolioRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/portfolio/accounts`]: { body: { accounts: [portfolioAccount] } },
+    [`GET ${API}/api/v1/portfolio/snapshot?cost_method=fifo`]: { body: portfolioSnapshot },
+    [`GET ${API}/api/v1/portfolio/risk?cost_method=fifo`]: { body: portfolioRisk },
+    [`GET ${API}/api/v1/portfolio/trades?page=1&page_size=20`]: {
+      body: { items: [portfolioTrade], total: 1, page: 1, page_size: 20 },
+    },
+    [`GET ${API}/api/v1/portfolio/imports/csv/brokers`]: {
+      body: { brokers: [{ broker: "huatai", aliases: ["ht"], display_name: "华泰证券" }] },
+    },
+    ...overrides,
+  };
+}
+
+test("renders holdings, risk report and account summary", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes(),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("华泰主账户");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("总权益");
+  expect(text).toContain("19.28 万");
+  expect(text).toContain("600519");
+  expect(text).toContain("风险报告");
+  expect(text).toContain("集中度高：600519");
+  expect(text).toContain("89.63%");
+  expect(text).toContain("止损接近：600519");
+});
+
+test("creates a trade from the trade dialog", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`POST ${API}/api/v1/portfolio/trades`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return { status: 201, body: { id: 43 } };
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("华泰主账户");
+  await app.press("label:快捷录入交易");
+  await app.waitFor("买入/卖出会进入 FIFO 或加权平均成本重放。");
+  await app.press("label:交易账户");
+  await app.press("华泰主账户");
+  await app.type("label:交易股票代码", "000001");
+  await app.type("label:交易数量", "200");
+  await app.type("label:成交价格", "12.5");
+  await app.press("label:提交交易");
+  await app.waitFor("交易已录入");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.symbol).toBe("000001");
+  expect(body?.side).toBe("buy");
+  expect(body?.quantity).toBe(200);
+  expect(body?.price).toBe(12.5);
+});
+
+test("deletes a trade after confirmation", async () => {
+  let deleted = false;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`DELETE ${API}/api/v1/portfolio/trades/42`]: () => {
+        deleted = true;
+        return { body: { deleted: 1 } };
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("华泰主账户");
+  await app.press("role:tab[交易流水]");
+  await app.waitFor("共 1 条交易");
+  await app.press("label:删除交易 42");
+  await app.waitFor("删除这笔交易？");
+  await app.press("label:确认删除交易");
+  await app.waitFor("交易已删除");
+  expect(deleted).toBe(true);
+});
+
+test("parses and commits a CSV import", async () => {
+  let parsedBody: Record<string, unknown> | null = null;
+  let committedBody: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`POST ${API}/api/v1/portfolio/imports/csv/parse-json`]: (request: { body: string }) => {
+        parsedBody = JSON.parse(request.body);
+        return {
+          body: {
+            broker: "huatai",
+            record_count: 1,
+            skipped_count: 0,
+            error_count: 0,
+            records: [
+              {
+                trade_date: "2026-12-01",
+                symbol: "600519",
+                side: "buy",
+                quantity: 100,
+                price: 1600,
+                fee: 5,
+                tax: 0,
+                trade_uid: null,
+                dedup_hash: "hash-1",
+                currency: "CNY",
+              },
+            ],
+            errors: [],
+          },
+        };
+      },
+      [`POST ${API}/api/v1/portfolio/imports/csv/commit-json`]: (request: { body: string }) => {
+        committedBody = JSON.parse(request.body);
+        return {
+          body: {
+            account_id: 1,
+            record_count: 1,
+            inserted_count: 1,
+            duplicate_count: 0,
+            failed_count: 0,
+            dry_run: false,
+            errors: [],
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("华泰主账户");
+  await app.press("role:tab[CSV 导入]");
+  await app.waitFor("尚未解析 CSV");
+  await app.press("label:CSV 券商");
+  await app.press("华泰证券");
+  await app.press("label:CSV 导入账户");
+  await app.press("华泰主账户");
+  await app.type("label:CSV 内容", "date,symbol,side,quantity,price\n2026-12-01,600519,buy,100,1600");
+  await app.press("label:解析 CSV");
+  await app.waitFor("解析完成：1 条记录");
+  expect(app.texts()).toContain("600519");
+  await app.press("label:导入 CSV 到账户");
+  await app.waitFor("导入完成");
+  const parse = parsedBody as Record<string, unknown> | null;
+  expect(typeof parse?.content_base64).toBe("string");
+  expect((parse?.content_base64 as string).length).toBeGreaterThan(10);
+  expect((committedBody as Record<string, unknown> | null)?.account_id).toBe(1);
+});
+
+test("shows the disabled-plugin state when portfolio answers 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`GET ${API}/api/v1/portfolio/snapshot?cost_method=fifo`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "portfolio-core plugin is disabled" },
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("组合不可用 · 该功能插件已禁用");
+});
+
+// ---------------------------------------------------------------------------
+// 历史回测（backtest-core）
+// ---------------------------------------------------------------------------
+
+const backtestStrategies = [
+  { id: "ma_cross", label: "均线交叉", description: "快速均线上穿慢速均线买入，下穿卖出" },
+  { id: "buy_and_hold", label: "买入持有", description: "首个交易日开盘买入并持有至窗口结束" },
+  { id: "rsi_reversion", label: "RSI 均值回归", description: "Wilder RSI 低位买入、高位卖出" },
+];
+
+const backtestHistory = {
+  stock_code: "600519",
+  stock_name: "贵州茅台",
+  period: "daily",
+  price_adjustment: "qfq",
+  ohlc_synthesized: false,
+  data: [
+    { date: "2026-12-21", open: 1700, high: 1710, low: 1690, close: 1705, volume: 100000, amount: 170000000, change_percent: 0.4 },
+    { date: "2026-12-22", open: 1705, high: 1720, low: 1700, close: 1712, volume: 110000, amount: 188000000, change_percent: 0.41 },
+    { date: "2026-12-23", open: 1712, high: 1735, low: 1708, close: 1728, volume: 120000, amount: 207000000, change_percent: 0.93 },
+  ],
+};
+
+const parameterizedResult = {
+  symbol: "600519",
+  strategy: "ma_cross",
+  start_date: "2026-12-21",
+  end_date: "2026-12-23",
+  params: {
+    strategy: "ma_cross",
+    fast_period: 5,
+    slow_period: 20,
+    rsi_period: 14,
+    rsi_buy_below: 30,
+    rsi_sell_above: 70,
+    initial_cash: 100000,
+    commission_bps: 3,
+    slippage_bps: 2,
+    position_pct: 1,
+    risk_free_rate_pct: 2,
+    symbol: "600519",
+  },
+  initial_cash: 100000,
+  final_equity: 112500,
+  total_return_pct: 12.5,
+  annualized_return_pct: 18.25,
+  benchmark_return_pct: 8.1,
+  excess_return_pct: 4.4,
+  max_drawdown_pct: 6.2,
+  sharpe_ratio: 1.42,
+  sortino_ratio: 1.88,
+  calmar_ratio: 2.1,
+  volatility_pct: 15.4,
+  win_rate_pct: 100,
+  profit_factor: 2.35,
+  trade_count: 1,
+  trades: [
+    {
+      entry_date: "2026-12-21",
+      exit_date: "2026-12-23",
+      entry_price: 1700,
+      exit_price: 1728,
+      quantity: 58,
+      pnl: 12500,
+      return_pct: 12.5,
+      holding_days: 2,
+      exit_reason: "window_end",
+    },
+  ],
+  equity_curve: [
+    { date: "2026-12-21", equity: 100000, benchmark: 100000, drawdown_pct: 0 },
+    { date: "2026-12-22", equity: 105200, benchmark: 102400, drawdown_pct: 0 },
+    { date: "2026-12-23", equity: 112500, benchmark: 108100, drawdown_pct: 2.1 },
+  ],
+  monthly_returns: { "2026-11": 3.2, "2026-12": 9.1 },
+  assumptions: [
+    { key: "成交价", value: "次日开盘价加减滑点" },
+    { key: "手续费", value: "按成交金额收取双边佣金" },
+  ],
+  warnings: [],
+};
+
+const backtestSummary = {
+  scope: "overall",
+  code: null,
+  eval_window_days: 10,
+  engine_version: "v1",
+  total_evaluations: 12,
+  completed_count: 10,
+  insufficient_count: 2,
+  long_count: 8,
+  cash_count: 4,
+  win_count: 6,
+  loss_count: 3,
+  neutral_count: 1,
+  direction_accuracy_pct: 66.7,
+  win_rate_pct: 60,
+  neutral_rate_pct: 10,
+  avg_stock_return_pct: 2.45,
+  avg_simulated_return_pct: 1.8,
+  stop_loss_trigger_rate: 20,
+  take_profit_trigger_rate: 30,
+};
+
+const backtestResultItem = {
+  analysis_history_id: 101,
+  analysis_query_id: "q-101",
+  analysis_created_at: "2026-12-01T09:30:00",
+  code: "600519",
+  stock_name: "贵州茅台",
+  analysis_date: "2026-12-01",
+  eval_window_days: 10,
+  engine_version: "v1",
+  eval_status: "completed",
+  evaluated_at: "2026-12-15T15:00:00",
+  operation_advice: "buy",
+  position_recommendation: "long",
+  start_price: 1600,
+  end_close: 1728,
+  max_high: 1740,
+  min_low: 1580,
+  stock_return_pct: 8,
+  actual_return_pct: 8,
+  actual_movement: "up",
+  direction_expected: "up",
+  direction_correct: true,
+  outcome: "win",
+  stop_loss: 1520,
+  take_profit: 1760,
+  hit_stop_loss: false,
+  hit_take_profit: false,
+  first_hit: "take_profit",
+  first_hit_date: "2026-12-12",
+  first_hit_trading_days: 9,
+  simulated_entry_price: 1605,
+  simulated_exit_price: 1720,
+  simulated_exit_reason: "window_end",
+  simulated_return_pct: 7.16,
+};
+
+function backtestRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/backtest/strategies`]: { body: { strategies: backtestStrategies } },
+    [`GET ${API}/api/v1/stocks/600519/history?period=daily&days=250`]: { body: backtestHistory },
+    [`GET ${API}/api/v1/backtest/performance`]: { body: backtestSummary },
+    [`GET ${API}/api/v1/backtest/results?page=1&limit=20`]: {
+      body: { total: 1, page: 1, limit: 20, items: [backtestResultItem] },
+    },
+    ...overrides,
+  };
+}
+
+test("loads bars and runs a parameterized backtest", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: backtestRoutes({
+      [`POST ${API}/api/v1/backtest/parameterized`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return { body: parameterizedResult };
+      },
+    }),
+  });
+  await app.press("label:历史回测");
+  await app.waitFor("尚未运行参数回测");
+  await app.press("label:获取行情");
+  await app.waitFor("行情已就绪");
+  await app.press("label:运行参数回测");
+  await app.waitFor("回测结果");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("最大回撤");
+  expect(text).toContain("月度表现");
+  expect(text).toContain("交易明细");
+  expect(text).toContain("2026-12-21");
+  expect(text).toContain("窗口结束");
+  expect(text).toContain("基准：买入持有");
+  expect(text).toContain("次日开盘价加减滑点");
+  const body = posted as Record<string, unknown> | null;
+  expect((body?.bars as unknown[]).length).toBe(3);
+  expect((body?.params as Record<string, unknown>)?.strategy).toBe("ma_cross");
+  expect((body?.params as Record<string, unknown>)?.position_pct).toBe(1);
+});
+
+test("validates the stock code before running a backtest", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: backtestRoutes(),
+  });
+  await app.press("label:历史回测");
+  await app.waitFor("尚未运行参数回测");
+  await app.clear("label:回测股票代码");
+  await app.press("label:运行参数回测");
+  await app.waitFor("请输入股票代码");
+});
+
+test("shows the disabled-plugin state when backtest answers 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: backtestRoutes({
+      [`GET ${API}/api/v1/backtest/strategies`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "backtest-core plugin is disabled" },
+      },
+    }),
+  });
+  await app.press("label:历史回测");
+  await app.waitFor("回测不可用 · 该功能插件已禁用");
+});
+
+test("shows archived evaluation performance and expands a result", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: backtestRoutes(),
+  });
+  await app.press("label:历史回测");
+  await app.waitFor("参数回测");
+  await app.press("role:tab[建议后验]");
+  await app.waitFor("绩效汇总");
+  await app.waitFor("贵州茅台");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("66.7%");
+  expect(text).toContain("共 1 条后验记录");
+  await app.press("label:展开后验明细 101");
+  await app.waitFor("方向判断");
+  const detail = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(detail).toContain("窗口结束");
+  expect(detail).toContain("方向正确");
+  expect(detail).toContain("1605.00");
+});
+
+test("runs archived evaluation and reports processed counts", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: backtestRoutes({
+      [`POST ${API}/api/v1/backtest/run`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          body: {
+            processed: 4,
+            saved: 3,
+            completed: 3,
+            insufficient: 1,
+            errors: 0,
+            applied_eval_window_days: 10,
+            message: null,
+            diagnostics: {},
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:历史回测");
+  await app.waitFor("参数回测");
+  await app.press("role:tab[建议后验]");
+  await app.waitFor("绩效汇总");
+  await app.press("label:运行后验评估");
+  await app.waitFor("后验评估完成：处理 4 条，保存 3 条");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.eval_window_days).toBe(10);
+  expect(body?.limit).toBe(200);
+  expect(body?.force).toBe(false);
+});
+
+// ---------------------------------------------------------------------------
+// 组件画廊（设计系统验收页）
+// ---------------------------------------------------------------------------
+
+test("renders the component gallery tabs and semantic tokens", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  await app.press("label:组件画廊");
+  await app.waitFor("语义 token");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("红涨绿跌 + 符号");
+  expect(text).toContain("primary");
+  expect(text).toContain("主要操作");
+  await app.press("role:tab[表单]");
+  await app.waitFor("输入控件");
+  await app.press("role:tab[数据与反馈]");
+  await app.waitFor("提示条");
+  await app.press("role:tab[弹层]");
+  await app.waitFor("浮层与菜单");
+});
+
+test("operates gallery dialog and sheet with keyboard-reachable controls", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  await app.press("label:组件画廊");
+  await app.waitFor("语义 token");
+  await app.press("role:tab[弹层]");
+  await app.waitFor("打开对话框");
+  await app.press("label:打开左侧面板");
+  await app.waitFor("面板内容");
+  await app.press("关闭面板");
+  await app.waitFor("打开左侧面板");
+  await app.press("label:打开对话框");
+  await app.waitFor("对话框示例");
+  await app.type("label:对话框备注", "验收备注");
+  await app.press("label:确认对话框");
+  await app.waitFor("对话框已确认");
+});
+
+test("triggers gallery menu and toast feedback", async () => {
+  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  await app.press("label:组件画廊");
+  await app.waitFor("语义 token");
+  await app.press("role:tab[弹层]");
+  await app.waitFor("打开操作菜单");
+  await app.press("label:打开操作菜单");
+  await app.waitFor("组合操作");
+  await app.press("刷新估值");
+  await app.waitFor("已选择：刷新估值");
+  await app.press("label:触发轻提示");
+  await app.waitFor("示例提示已送达");
+});

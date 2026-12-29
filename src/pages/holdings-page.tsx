@@ -1,0 +1,1256 @@
+import { Scroll, Text, View, resource, signal } from "nsh";
+import { Icon } from "nsh-icon";
+import {
+  Briefcase,
+  ChevronLeft,
+  ChevronRight,
+  CircleAlert,
+  FileUp,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+  Wallet,
+} from "nsh-icon-lucide";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Field,
+  FieldDescription,
+  FieldError,
+  FieldLabel,
+  Input,
+  Select,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  Textarea,
+  toast,
+  type BadgeVariant,
+  type SelectItem,
+} from "nsh-ui";
+import {
+  commitCsvImport,
+  createPortfolioAccount,
+  createPortfolioTrade,
+  deletePortfolioTrade,
+  errorMessage,
+  fetchCsvBrokers,
+  fetchPortfolioAccounts,
+  fetchPortfolioRisk,
+  fetchPortfolioSnapshot,
+  fetchPortfolioTrades,
+  isServiceUnavailable,
+  parseCsvImport,
+  type AccountSnapshot,
+  type CsvCommitResult,
+  type CsvParseResult,
+  type PortfolioAccount,
+  type PortfolioPosition,
+  type PortfolioTrade,
+  type RiskReport,
+} from "../api";
+import {
+  DisabledAlert,
+  EmptyState,
+  ErrorAlert,
+  LoadingCard,
+  MetricCell,
+  PageHeader,
+  SectionHeading,
+  SignedNumber,
+  StatTile,
+} from "../components";
+import { fmtAmount, fmtDateTime, fmtPrice } from "../format";
+
+const PAGE_SIZE = 20;
+
+const COST_METHOD_ITEMS: SelectItem[] = [
+  { value: "fifo", title: "FIFO 先进先出" },
+  { value: "avg", title: "加权平均" },
+];
+const SIDE_ITEMS: SelectItem[] = [
+  { value: "buy", title: "买入" },
+  { value: "sell", title: "卖出" },
+];
+const MARKET_ITEMS: SelectItem[] = [
+  { value: "cn", title: "A 股" },
+  { value: "hk", title: "港股" },
+  { value: "us", title: "美股" },
+];
+const SIDE_LABEL: Record<string, string> = { buy: "买入", sell: "卖出" };
+const MARKET_LABEL: Record<string, string> = { cn: "A 股", hk: "港股", us: "美股" };
+
+/** Base64 of the UTF-8 bytes of `text`, for the CSV JSON import endpoints. */
+function toBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function todayText(): string {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${now.getFullYear()}-${month}-${day}`;
+}
+
+function accountLabel(accounts: PortfolioAccount[], id: number): string {
+  return accounts.find((item) => item.id === id)?.name ?? `账户 #${id}`;
+}
+
+// ---------------------------------------------------------------------------
+// Account dialog
+// ---------------------------------------------------------------------------
+
+function AccountDialog(props: { open: boolean; onClose: () => void; onCreated: () => void }) {
+  const name = signal("");
+  const broker = signal("");
+  const market = signal("cn");
+  const currency = signal("CNY");
+  const error = signal("");
+  const busy = signal(false);
+
+  const submit = async () => {
+    if (busy()) return;
+    if (!name().trim()) {
+      error.set("请输入账户名称");
+      return;
+    }
+    error.set("");
+    busy.set(true);
+    try {
+      await createPortfolioAccount({
+        name: name().trim(),
+        broker: broker().trim() || undefined,
+        market: market(),
+        base_currency: currency().trim() || undefined,
+      });
+      toast("账户已创建", { kind: "success" });
+      name.set("");
+      broker.set("");
+      props.onClose();
+      props.onCreated();
+    } catch (err) {
+      error.set(errorMessage(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  return (
+    <Dialog open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
+      <DialogContent class="sm:max-w-[480px]">
+        <DialogHeader>
+          <DialogTitle>新建组合账户</DialogTitle>
+          <DialogDescription>账户是交易、现金与公司行动的归属单位，持仓按账户计算。</DialogDescription>
+        </DialogHeader>
+        <View class="gap-3 py-2">
+          <Field>
+            <FieldLabel><Text>账户名称</Text></FieldLabel>
+            <Input
+              value={name()}
+              onChange={({ value }) => name.set(value)}
+              placeholder="例如 华泰主账户"
+              accessibilityLabel="账户名称"
+            />
+          </Field>
+          <Field>
+            <FieldLabel><Text>券商</Text></FieldLabel>
+            <Input
+              value={broker()}
+              onChange={({ value }) => broker.set(value)}
+              placeholder="可选，例如 huatai"
+              accessibilityLabel="券商"
+            />
+          </Field>
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[140px] flex-1">
+              <FieldLabel><Text>市场</Text></FieldLabel>
+              <Select
+                items={MARKET_ITEMS}
+                value={market()}
+                onChange={({ value }) => { if (value) market.set(value); }}
+                accessibilityLabel="账户市场"
+              />
+            </Field>
+            <Field class="min-w-[140px] flex-1">
+              <FieldLabel><Text>本位币</Text></FieldLabel>
+              <Input
+                value={currency()}
+                onChange={({ value }) => currency.set(value)}
+                placeholder="CNY"
+                accessibilityLabel="本位币"
+              />
+            </Field>
+          </View>
+          <If when={error()}>
+            <FieldError>{error()}</FieldError>
+          </If>
+        </View>
+        <DialogFooter>
+          <Button variant="outline" onPress={props.onClose} accessibilityLabel="取消新建账户">
+            <Text class="text-sm text-current">取消</Text>
+          </Button>
+          <Button onPress={submit} loading={busy()} accessibilityLabel="确认创建账户">
+            <Text class="text-sm text-current">创建账户</Text>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Trade dialog
+// ---------------------------------------------------------------------------
+
+function TradeDialog(props: {
+  open: boolean;
+  accounts: PortfolioAccount[];
+  defaultAccountId: number | null;
+  onClose: () => void;
+  onCreated: () => void;
+}) {
+  const accountId = signal<number | null>(props.defaultAccountId);
+  const symbol = signal("");
+  const side = signal("buy");
+  const tradeDate = signal(todayText());
+  const quantity = signal<number | null>(null);
+  const price = signal<number | null>(null);
+  const fee = signal<number | null>(null);
+  const tax = signal<number | null>(null);
+  const error = signal("");
+  const busy = signal(false);
+
+  const accountItems = (): SelectItem[] =>
+    props.accounts.map((item) => ({ value: String(item.id), title: item.name }));
+
+  const submit = async () => {
+    if (busy()) return;
+    if (accountId() === null) {
+      error.set("请选择账户");
+      return;
+    }
+    if (!symbol().trim()) {
+      error.set("请输入股票代码");
+      return;
+    }
+    if (!tradeDate().trim()) {
+      error.set("请输入交易日期（YYYY-MM-DD）");
+      return;
+    }
+    if (quantity() === null || quantity()! <= 0) {
+      error.set("数量必须大于 0");
+      return;
+    }
+    if (price() === null || price()! <= 0) {
+      error.set("价格必须大于 0");
+      return;
+    }
+    error.set("");
+    busy.set(true);
+    try {
+      await createPortfolioTrade({
+        account_id: accountId()!,
+        symbol: symbol().trim().toUpperCase(),
+        trade_date: tradeDate().trim(),
+        side: side(),
+        quantity: quantity()!,
+        price: price()!,
+        fee: fee() ?? 0,
+        tax: tax() ?? 0,
+      });
+      toast("交易已录入", { kind: "success" });
+      symbol.set("");
+      quantity.set(null);
+      price.set(null);
+      fee.set(null);
+      tax.set(null);
+      props.onClose();
+      props.onCreated();
+    } catch (err) {
+      error.set(errorMessage(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  return (
+    <Dialog open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
+      <DialogContent class="sm:max-w-[520px]">
+        <DialogHeader>
+          <DialogTitle>录入交易</DialogTitle>
+          <DialogDescription>买入/卖出会进入 FIFO 或加权平均成本重放。</DialogDescription>
+        </DialogHeader>
+        <View class="gap-3 py-2">
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[160px] flex-1">
+              <FieldLabel><Text>账户</Text></FieldLabel>
+              <Select
+                items={accountItems()}
+                value={accountId() === null ? null : String(accountId())}
+                onChange={({ value }) => accountId.set(value ? Number(value) : null)}
+                accessibilityLabel="交易账户"
+                placeholder="选择账户"
+              />
+            </Field>
+            <Field class="min-w-[150px] flex-1">
+              <FieldLabel><Text>方向</Text></FieldLabel>
+              <Select
+                items={SIDE_ITEMS}
+                value={side()}
+                onChange={({ value }) => { if (value) side.set(value); }}
+                accessibilityLabel="交易方向"
+              />
+            </Field>
+          </View>
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[160px] flex-1">
+              <FieldLabel><Text>股票代码</Text></FieldLabel>
+              <Input
+                value={symbol()}
+                onChange={({ value }) => symbol.set(value)}
+                placeholder="例如 600519"
+                accessibilityLabel="交易股票代码"
+              />
+            </Field>
+            <Field class="min-w-[160px] flex-1">
+              <FieldLabel><Text>交易日期</Text></FieldLabel>
+              <Input
+                value={tradeDate()}
+                onChange={({ value }) => tradeDate.set(value)}
+                placeholder="YYYY-MM-DD"
+                accessibilityLabel="交易日期"
+              />
+            </Field>
+          </View>
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[130px] flex-1">
+              <FieldLabel><Text>数量</Text></FieldLabel>
+              <Input
+                value={quantity() === null ? "" : String(quantity())}
+                onChange={({ value }) => quantity.set(value.trim() === "" ? null : Number(value))}
+                placeholder="股数"
+                accessibilityLabel="交易数量"
+              />
+            </Field>
+            <Field class="min-w-[130px] flex-1">
+              <FieldLabel><Text>成交价</Text></FieldLabel>
+              <Input
+                value={price() === null ? "" : String(price())}
+                onChange={({ value }) => price.set(value.trim() === "" ? null : Number(value))}
+                placeholder="每股价格"
+                accessibilityLabel="成交价格"
+              />
+            </Field>
+            <Field class="min-w-[110px] flex-1">
+              <FieldLabel><Text>费用</Text></FieldLabel>
+              <Input
+                value={fee() === null ? "" : String(fee())}
+                onChange={({ value }) => fee.set(value.trim() === "" ? null : Number(value))}
+                placeholder="0"
+                accessibilityLabel="交易费用"
+              />
+            </Field>
+          </View>
+          <If when={error()}>
+            <FieldError>{error()}</FieldError>
+          </If>
+        </View>
+        <DialogFooter>
+          <Button variant="outline" onPress={props.onClose} accessibilityLabel="取消录入交易">
+            <Text class="text-sm text-current">取消</Text>
+          </Button>
+          <Button onPress={submit} loading={busy()} accessibilityLabel="提交交易">
+            <Text class="text-sm text-current">保存交易</Text>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Positions tab
+// ---------------------------------------------------------------------------
+
+function RiskCounts(props: { report: RiskReport }) {
+  const report = () => props.report;
+  const section = (key: "concentration" | "drawdown" | "stop_loss") => {
+    const value = report()[key];
+    return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  };
+  const items = (key: "concentration" | "stop_loss"): Record<string, unknown>[] => {
+    const list = section(key).items;
+    return Array.isArray(list) ? (list as Record<string, unknown>[]) : [];
+  };
+  const triggered = (key: "concentration" | "drawdown" | "stop_loss"): boolean =>
+    section(key).triggered === true;
+  const drawdownValue = () => {
+    const raw = section("drawdown").max_drawdown_pct;
+    return typeof raw === "number" ? raw : null;
+  };
+  const tone = (key: "concentration" | "drawdown" | "stop_loss"): BadgeVariant =>
+    triggered(key) ? "destructive" : "success";
+  return (
+    <View class="gap-3">
+      <View class="flex-row flex-wrap gap-3">
+        <StatTile
+          label="集中度"
+          value={`${items("concentration").length} 项超限`}
+          hint={`阈值 ${section("concentration").alert_pct ?? "—"}%`}
+          icon={ShieldAlert}
+          tone={triggered("concentration") ? "destructive" : "success"}
+        />
+        <StatTile
+          label="回撤"
+          value={drawdownValue() === null ? "—" : `${drawdownValue()!.toFixed(2)}%`}
+          hint={`阈值 ${section("drawdown").alert_pct ?? "—"}%`}
+          icon={ShieldAlert}
+          tone={triggered("drawdown") ? "destructive" : "success"}
+        />
+        <StatTile
+          label="止损"
+          value={`${items("stop_loss").length} 项接近/跌破`}
+          hint={`阈值 ${section("stop_loss").alert_pct ?? "—"}%`}
+          icon={ShieldAlert}
+          tone={triggered("stop_loss") ? "destructive" : "success"}
+        />
+      </View>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Badge variant={tone("concentration")} presentation="dot">
+          集中度 {triggered("concentration") ? "已触发" : "正常"}
+        </Badge>
+        <Badge variant={tone("drawdown")} presentation="dot">
+          回撤 {triggered("drawdown") ? "已触发" : "正常"}
+        </Badge>
+        <Badge variant={tone("stop_loss")} presentation="dot">
+          止损 {triggered("stop_loss") ? "已触发" : "正常"}
+        </Badge>
+        <Text class="text-xs text-muted-foreground">成本法 {report().cost_method} · 截至 {report().as_of}</Text>
+      </View>
+      <If when={items("concentration").length > 0 || items("stop_loss").length > 0}>
+        <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+          <Each of={items("concentration")} key={(item) => `c-${item.symbol as string}`}>
+            {(item) => (
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <Text class="text-sm text-foreground">集中度高：{String(item().symbol)}</Text>
+                <Text class="font-mono text-sm tabular-nums text-destructive">
+                  {Number(item().pct ?? 0).toFixed(2)}%
+                </Text>
+              </View>
+            )}
+          </Each>
+          <Each of={items("stop_loss")} key={(item) => `s-${item.symbol as string}`}>
+            {(item) => (
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <Text class="text-sm text-foreground">
+                  止损{item().status === "breach" ? "跌破" : "接近"}：{String(item().symbol)}
+                </Text>
+                <Text class="font-mono text-sm tabular-nums text-warning">
+                  回撤 {Number(item().drawdown_pct ?? 0).toFixed(2)}%
+                </Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function PositionRow(props: { position: PortfolioPosition }) {
+  const position = () => props.position;
+  return (
+    <TableRow>
+      <TableCell class="w-[128px] flex-none px-3">
+        <View class="gap-0">
+          <Text class="truncate text-sm font-medium text-foreground">{position().symbol}</Text>
+          <Text class="truncate text-xs text-muted-foreground">{MARKET_LABEL[position().market] ?? position().market} · {position().currency}</Text>
+        </View>
+      </TableCell>
+      <TableCell class="w-[88px] flex-none items-end px-2">
+        <Text class="font-mono text-sm tabular-nums text-foreground">{position().quantity.toFixed(2)}</Text>
+      </TableCell>
+      <TableCell class="w-[92px] flex-none items-end px-2">
+        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(position().avg_cost)}</Text>
+      </TableCell>
+      <TableCell class="w-[92px] flex-none items-end px-2">
+        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(position().last_price)}</Text>
+      </TableCell>
+      <TableCell class="w-[104px] flex-none items-end px-2">
+        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtAmount(position().market_value_base)}</Text>
+      </TableCell>
+      <TableCell class="w-[112px] flex-none items-end px-2">
+        <SignedNumber
+          value={position().price_available ? position().unrealized_pnl_base : null}
+          size="sm"
+        />
+      </TableCell>
+      <TableCell class="w-[104px] flex-none items-end px-2">
+        <SignedNumber value={position().unrealized_pnl_pct} percent={true} size="sm" />
+      </TableCell>
+      <TableCell class="w-[76px] flex-none items-start px-2">
+        <Badge variant={position().price_available ? (position().price_stale ? "warning" : "success") : "secondary"}>
+          {position().price_available ? (position().price_stale ? "估值过期" : "已估值") : "无价格"}
+        </Badge>
+      </TableCell>
+    </TableRow>
+  );
+}
+
+function PositionsTab(props: {
+  snapshot: PortfolioSnapshotLike;
+  risk: RiskReport | null;
+  accounts: PortfolioAccount[];
+}) {
+  const snapshot = () => props.snapshot;
+  const positions = (): PortfolioPosition[] =>
+    snapshot().accounts.flatMap((account) => account.positions);
+  const currency = () => snapshot().currency || "CNY";
+  return (
+    <View class="gap-4">
+      <View class="flex-row flex-wrap gap-3">
+        <StatTile
+          label="总权益"
+          value={`${fmtAmount(snapshot().total_equity)} ${currency()}`}
+          hint={`现金 ${fmtAmount(snapshot().total_cash)}`}
+          icon={Wallet}
+        />
+        <StatTile
+          label="总市值"
+          value={fmtAmount(snapshot().total_market_value)}
+          hint={`${snapshot().account_count} 个账户`}
+          icon={Briefcase}
+        />
+        <StatTile
+          label="浮动盈亏"
+          value={fmtAmount(snapshot().unrealized_pnl)}
+          hint={`已实现 ${fmtAmount(snapshot().realized_pnl)}`}
+          icon={Briefcase}
+          tone={snapshot().unrealized_pnl >= 0 ? "success" : "destructive"}
+        />
+        <StatTile
+          label="成本法"
+          value={snapshot().cost_method}
+          hint={`截至 ${snapshot().as_of}`}
+          icon={RefreshCw}
+        />
+      </View>
+
+      <If when={snapshot().limitations.length > 0 || snapshot().fx_stale}>
+        <View class="flex-row items-start gap-2 rounded-(--radius-md) bg-warning-soft px-3 py-2">
+          <Icon icon={CircleAlert} size={14} class="shrink-0 text-warning" />
+          <Text class="min-w-0 flex-1 text-xs text-warning">
+            {snapshot().limitations.length > 0 ? snapshot().limitations.join("；") : "汇率数据可能过期"}
+          </Text>
+        </View>
+      </If>
+
+      <If when={props.risk}>
+        <SectionHeading title="风险报告" meta={`成本法 ${props.risk?.cost_method ?? "—"}`} />
+        <RiskCounts report={props.risk!} />
+      </If>
+
+      <SectionHeading title="持仓明细" meta={`${positions().length} 个持仓`} />
+      <If when={positions().length === 0}>
+        <EmptyState
+          icon={Briefcase}
+          title="当前没有持仓"
+          description="录入一笔买入交易后，这里会按 FIFO 或加权平均计算持仓与浮动盈亏。"
+        />
+      </If>
+      <If when={positions().length > 0}>
+        <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+          <Table size="sm" accessibilityLabel="持仓明细">
+            <TableHeader>
+              <TableRow>
+                <TableHead class="w-[128px] flex-none px-3">股票</TableHead>
+                <TableHead class="w-[88px] flex-none items-end px-2">数量</TableHead>
+                <TableHead class="w-[92px] flex-none items-end px-2">成本</TableHead>
+                <TableHead class="w-[92px] flex-none items-end px-2">现价</TableHead>
+                <TableHead class="w-[104px] flex-none items-end px-2">市值</TableHead>
+                <TableHead class="w-[112px] flex-none items-end px-2">浮盈</TableHead>
+                <TableHead class="w-[104px] flex-none items-end px-2">浮盈%</TableHead>
+                <TableHead class="w-[76px] flex-none items-start px-2">估值</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <Each of={positions()} key={(item) => `${item.market}-${item.symbol}-${item.currency}`}>
+                {(item) => <PositionRow position={item()} />}
+              </Each>
+            </TableBody>
+          </Table>
+        </View>
+      </If>
+
+      <SectionHeading title="账户汇总" meta={`${snapshot().accounts.length} 个账户`} />
+      <View class="flex-row flex-wrap gap-3">
+        <Each of={snapshot().accounts} key={(account) => account.account_id}>
+          {(account) => (
+            <View class="min-w-[260px] flex-1 gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <Text class="truncate text-sm font-semibold text-foreground">{account().account_name}</Text>
+                <Badge variant="secondary">{account().base_currency}</Badge>
+              </View>
+              <View class="flex-row flex-wrap gap-3">
+                <MetricCell label="总权益" value={fmtAmount(account().total_equity)} />
+                <MetricCell label="现金" value={fmtAmount(account().total_cash)} />
+                <MetricCell label="市值" value={fmtAmount(account().total_market_value)} />
+              </View>
+              <View class="flex-row flex-wrap gap-3">
+                <MetricCell label="已实现" value={fmtAmount(account().realized_pnl)} />
+                <MetricCell label="浮盈" value={fmtAmount(account().unrealized_pnl)} />
+                <MetricCell label="持仓数" value={String(account().positions.length)} />
+              </View>
+            </View>
+          )}
+        </Each>
+      </View>
+    </View>
+  );
+}
+
+type PortfolioSnapshotLike = {
+  as_of: string;
+  cost_method: string;
+  currency: string;
+  account_count: number;
+  total_cash: number;
+  total_market_value: number;
+  total_equity: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  fee_total: number;
+  tax_total: number;
+  fx_stale: boolean;
+  data_quality: string;
+  limitations: string[];
+  accounts: AccountSnapshot[];
+};
+
+// ---------------------------------------------------------------------------
+// Trades tab
+// ---------------------------------------------------------------------------
+
+function TradesTab(props: {
+  accounts: PortfolioAccount[];
+  accountId: number | null;
+  onAccount: (id: number | null) => void;
+  onCreate: () => void;
+  refreshTick: number;
+  onChanged: () => void;
+  onRefresh: () => void;
+}) {
+  const page = signal(1);
+  const pendingDelete = signal<PortfolioTrade | null>(null);
+  const deleting = signal(false);
+
+  const trades = resource(
+    () => `${props.accountId ?? "all"}|${page()}|${props.refreshTick}`,
+    async (_key, { signal: abort }) =>
+      fetchPortfolioTrades(
+        {
+          account_id: props.accountId ?? undefined,
+          page: page(),
+          page_size: PAGE_SIZE,
+        },
+        abort,
+      ),
+  );
+
+  const items = (): PortfolioTrade[] => trades()?.items ?? [];
+  const total = () => trades()?.total ?? 0;
+  const pages = () => Math.max(1, Math.ceil(total() / PAGE_SIZE));
+
+  const removeTrade = async () => {
+    const trade = pendingDelete();
+    if (!trade || deleting()) return;
+    deleting.set(true);
+    try {
+      await deletePortfolioTrade(trade.id);
+      toast("交易已删除", { kind: "success" });
+      pendingDelete.set(null);
+      props.onChanged();
+    } catch (err) {
+      toast("删除交易失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      deleting.set(false);
+    }
+  };
+
+  return (
+    <View class="gap-3">
+      <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+        <Field class="min-w-[176px] flex-1">
+          <FieldLabel><Text>账户筛选</Text></FieldLabel>
+          <Select
+            items={[{ value: "", title: "全部账户" }, ...props.accounts.map((item) => ({ value: String(item.id), title: item.name }))]}
+            value={props.accountId === null ? "" : String(props.accountId)}
+            onChange={({ value }) => {
+              props.onAccount(value ? Number(value) : null);
+              page.set(1);
+            }}
+            accessibilityLabel="筛选交易账户"
+          />
+        </Field>
+        <Button variant="outline" onPress={props.onRefresh} loading={trades.loading()} accessibilityLabel="刷新交易记录">
+          <Icon icon={RefreshCw} size={16} class="text-current" />
+          <Text class="text-sm text-current">刷新</Text>
+        </Button>
+        <Button onPress={props.onCreate} accessibilityLabel="录入交易">
+          <Icon icon={Plus} size={16} class="text-current" />
+          <Text class="text-sm text-current">录入交易</Text>
+        </Button>
+      </View>
+
+      <If when={trades.error()}>
+        <If when={isServiceUnavailable(trades.error())}>
+          <DisabledAlert title="组合不可用" onRetry={() => trades.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(trades.error())}>
+          <ErrorAlert title="无法加载交易记录" error={trades.error()} onRetry={() => trades.refetch()} />
+        </If>
+      </If>
+      <If when={trades.loading() && !trades()}>
+        <LoadingCard rows={4} label="正在加载交易记录" />
+      </If>
+      <If when={!trades.loading() && items().length === 0 && !trades.error()}>
+        <EmptyState
+          icon={Briefcase}
+          title="还没有交易记录"
+          description="录入买入或卖出交易，或从券商 CSV 导入。"
+        />
+      </If>
+      <If when={items().length > 0}>
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <Text class="text-sm text-muted-foreground">共 {total()} 条交易</Text>
+          <Text class="text-xs text-muted-foreground">第 {page()} / {pages()} 页</Text>
+        </View>
+        <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+          <Table size="sm" accessibilityLabel="交易记录">
+            <TableHeader>
+              <TableRow>
+                <TableHead class="w-[120px] flex-none px-3">日期</TableHead>
+                <TableHead class="w-[112px] flex-none px-2">股票</TableHead>
+                <TableHead class="w-[72px] flex-none px-2">方向</TableHead>
+                <TableHead class="w-[92px] flex-none items-end px-2">数量</TableHead>
+                <TableHead class="w-[92px] flex-none items-end px-2">价格</TableHead>
+                <TableHead class="w-[96px] flex-none items-end px-2">费用</TableHead>
+                <TableHead class="w-[120px] flex-none px-2">账户</TableHead>
+                <TableHead class="w-[56px] flex-none items-end px-1" />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <Each of={items()} key={(trade) => trade.id}>
+                {(trade) => (
+                  <TableRow>
+                    <TableCell class="w-[120px] flex-none px-3">
+                      <Text class="truncate font-mono text-xs text-muted-foreground">{trade().trade_date}</Text>
+                    </TableCell>
+                    <TableCell class="w-[112px] flex-none px-2">
+                      <Text class="truncate text-sm font-medium text-foreground">{trade().symbol}</Text>
+                    </TableCell>
+                    <TableCell class="w-[72px] flex-none px-2">
+                      <Badge variant={trade().side === "buy" ? "success" : "destructive"}>
+                        {SIDE_LABEL[trade().side] ?? trade().side}
+                      </Badge>
+                    </TableCell>
+                    <TableCell class="w-[92px] flex-none items-end px-2">
+                      <Text class="font-mono text-sm tabular-nums text-foreground">{trade().quantity.toFixed(0)}</Text>
+                    </TableCell>
+                    <TableCell class="w-[92px] flex-none items-end px-2">
+                      <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(trade().price)}</Text>
+                    </TableCell>
+                    <TableCell class="w-[96px] flex-none items-end px-2">
+                      <Text class="font-mono text-xs tabular-nums text-muted-foreground">
+                        {fmtPrice(trade().fee + trade().tax)}
+                      </Text>
+                    </TableCell>
+                    <TableCell class="w-[120px] flex-none px-2">
+                      <Text class="truncate text-xs text-muted-foreground">{accountLabel(props.accounts, trade().account_id)}</Text>
+                    </TableCell>
+                    <TableCell class="w-[56px] flex-none items-end px-1">
+                      <Button
+                        variant="ghost"
+                        iconOnly
+                        size="xs"
+                        onPress={() => pendingDelete.set(trade())}
+                        accessibilityLabel={`删除交易 ${trade().id}`}
+                      >
+                        <Icon icon={Trash2} size={14} class="text-current" />
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                )}
+              </Each>
+            </TableBody>
+          </Table>
+        </View>
+      </If>
+      <If when={total() > PAGE_SIZE}>
+        <View class="flex-row items-center justify-center gap-2">
+          <Button variant="outline" size="sm" disabled={page() <= 1} onPress={() => page.set(page() - 1)} accessibilityLabel="上一页">
+            <Icon icon={ChevronLeft} size={14} class="text-current" />
+            <Text class="text-sm text-current">上一页</Text>
+          </Button>
+          <Text class="font-mono text-xs tabular-nums text-muted-foreground">{page()} / {pages()}</Text>
+          <Button variant="outline" size="sm" disabled={page() >= pages()} onPress={() => page.set(page() + 1)} accessibilityLabel="下一页">
+            <Text class="text-sm text-current">下一页</Text>
+            <Icon icon={ChevronRight} size={14} class="text-current" />
+          </Button>
+        </View>
+      </If>
+
+      <AlertDialog
+        open={pendingDelete() !== null}
+        onOpenChange={({ open, reason }) => {
+          if (!open && reason !== "select") pendingDelete.set(null);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除这笔交易？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将从账户 {pendingDelete()?.account_id} 删除 {pendingDelete()?.symbol} 的
+              {SIDE_LABEL[pendingDelete()?.side ?? ""] ?? pendingDelete()?.side} 记录，持仓会重新计算。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消删除交易">
+              <Text class="text-sm text-current">取消</Text>
+            </AlertDialogCancel>
+            <AlertDialogAction accessibilityLabel="确认删除交易" onPress={removeTrade} loading={deleting()}>
+              <Text class="text-sm text-current">删除</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// CSV import tab
+// ---------------------------------------------------------------------------
+
+function ImportTab(props: {
+  accounts: PortfolioAccount[];
+  accountId: number | null;
+  onImportDone: () => void;
+}) {
+  const brokers = resource(async ({ signal: abort }) => fetchCsvBrokers(abort));
+  const broker = signal("");
+  const accountId = signal<number | null>(props.accountId);
+  const content = signal("");
+  const parsed = signal<CsvParseResult | null>(null);
+  const committed = signal<CsvCommitResult | null>(null);
+  const error = signal("");
+  const busy = signal(false);
+
+  const brokerItems = (): SelectItem[] =>
+    (brokers()?.brokers ?? []).map((item) => ({
+      value: item.broker,
+      title: item.display_name || item.broker,
+    }));
+  const brokerLabels = () => {
+    const map: Record<string, string> = {};
+    for (const item of brokers()?.brokers ?? []) map[item.broker] = item.display_name || item.broker;
+    return map;
+  };
+
+  const doParse = async () => {
+    if (busy()) return;
+    if (!broker()) {
+      error.set("请选择券商标识");
+      return;
+    }
+    if (!content().trim()) {
+      error.set("请粘贴 CSV 内容");
+      return;
+    }
+    error.set("");
+    committed.set(null);
+    busy.set(true);
+    try {
+      const response = await parseCsvImport({ broker: broker(), content_base64: toBase64(content()) });
+      parsed.set(response);
+      toast(`解析完成：${response.record_count} 条记录`, { kind: "success" });
+    } catch (err) {
+      parsed.set(null);
+      error.set(errorMessage(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const doCommit = async () => {
+    if (busy()) return;
+    if (accountId() === null) {
+      error.set("请选择要导入的账户");
+      return;
+    }
+    error.set("");
+    busy.set(true);
+    try {
+      const response = await commitCsvImport({
+        broker: broker(),
+        content_base64: toBase64(content()),
+        account_id: accountId()!,
+        dry_run: false,
+      });
+      committed.set(response);
+      toast(`已导入 ${response.inserted_count} 条交易`, { kind: "success" });
+      props.onImportDone();
+    } catch (err) {
+      error.set(errorMessage(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  return (
+    <View class="gap-4">
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
+        <If when={brokers.error()}>
+          <ErrorAlert title="无法加载券商列表" error={brokers.error()} onRetry={() => brokers.refetch()} />
+        </If>
+        <View class="flex-row flex-wrap items-end gap-2">
+          <Field class="min-w-[180px] flex-1">
+            <FieldLabel><Text>券商</Text></FieldLabel>
+            <Select
+              items={brokerItems()}
+              value={broker() || null}
+              onChange={({ value }) => { if (value) broker.set(value); }}
+              placeholder="选择券商"
+              accessibilityLabel="CSV 券商"
+            />
+          </Field>
+          <Field class="min-w-[180px] flex-1">
+            <FieldLabel><Text>导入账户</Text></FieldLabel>
+            <Select
+              items={props.accounts.map((item) => ({ value: String(item.id), title: item.name }))}
+              value={accountId() === null ? null : String(accountId())}
+              onChange={({ value }) => accountId.set(value ? Number(value) : null)}
+              placeholder="选择账户"
+              accessibilityLabel="CSV 导入账户"
+            />
+          </Field>
+        </View>
+        <Field>
+          <FieldLabel><Text>CSV 内容</Text></FieldLabel>
+          <Textarea
+            value={content()}
+            onChange={({ value }) => content.set(value)}
+            placeholder="粘贴券商导出的 CSV 文本（含表头）"
+            accessibilityLabel="CSV 内容"
+            size="sm"
+            autoCapitalize="none"
+            autoCorrect={false}
+            class="max-h-48"
+          />
+          <FieldDescription>
+            解析与提交都在内存中完成；提交后按 dedup_hash 去重，同一条导入两次不会重复入账。
+          </FieldDescription>
+        </Field>
+        <If when={error()}>
+          <FieldError>{error()}</FieldError>
+        </If>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button variant="outline" onPress={doParse} loading={busy()} accessibilityLabel="解析 CSV">
+            <Icon icon={FileUp} size={16} class="text-current" />
+            <Text class="text-sm text-current">解析 CSV</Text>
+          </Button>
+          <Button onPress={doCommit} loading={busy()} disabled={!parsed()} accessibilityLabel="导入 CSV 到账户">
+            <Text class="text-sm text-current">导入到账户</Text>
+          </Button>
+          <Button variant="ghost" onPress={() => { content.set(""); parsed.set(null); committed.set(null); }} accessibilityLabel="清空导入">
+            <Text class="text-sm text-current">清空</Text>
+          </Button>
+        </View>
+      </View>
+
+      <If when={parsed()}>
+        <View class="gap-2">
+          <View class="flex-row flex-wrap gap-3">
+            <StatTile label="记录数" value={String(parsed()!.record_count)} icon={FileUp} />
+            <StatTile label="跳过" value={String(parsed()!.skipped_count)} tone="warning" icon={CircleAlert} />
+            <StatTile label="错误" value={String(parsed()!.error_count)} tone="destructive" icon={CircleAlert} />
+            <StatTile
+              label="券商"
+              value={brokerLabels()[parsed()!.broker] ?? parsed()!.broker}
+              icon={Briefcase}
+            />
+          </View>
+          <If when={parsed()!.errors.length > 0}>
+            <View class="gap-1 rounded-(--radius-md) bg-destructive-soft px-3 py-2">
+              <Each of={parsed()!.errors} key={(item, index) => `${index}-${item}`}>
+                {(item) => <Text class="text-xs text-destructive">{item()}</Text>}
+              </Each>
+            </View>
+          </If>
+          <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+            <Table size="sm" accessibilityLabel="CSV 解析结果">
+              <TableHeader>
+                <TableRow>
+                  <TableHead class="w-[110px] flex-none px-3">日期</TableHead>
+                  <TableHead class="w-[110px] flex-none px-2">股票</TableHead>
+                  <TableHead class="w-[70px] flex-none px-2">方向</TableHead>
+                  <TableHead class="w-[90px] flex-none items-end px-2">数量</TableHead>
+                  <TableHead class="w-[90px] flex-none items-end px-2">价格</TableHead>
+                  <TableHead class="w-[96px] flex-none items-end px-2">费用</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <Each of={parsed()!.records} key={(record) => record.dedup_hash}>
+                  {(record) => (
+                    <TableRow>
+                      <TableCell class="w-[110px] flex-none px-3">
+                        <Text class="font-mono text-xs text-muted-foreground">{record().trade_date}</Text>
+                      </TableCell>
+                      <TableCell class="w-[110px] flex-none px-2">
+                        <Text class="truncate text-sm text-foreground">{record().symbol}</Text>
+                      </TableCell>
+                      <TableCell class="w-[70px] flex-none px-2">
+                        <Badge variant={record().side === "buy" ? "success" : "destructive"}>
+                          {SIDE_LABEL[record().side] ?? record().side}
+                        </Badge>
+                      </TableCell>
+                      <TableCell class="w-[90px] flex-none items-end px-2">
+                        <Text class="font-mono text-sm tabular-nums text-foreground">{record().quantity.toFixed(0)}</Text>
+                      </TableCell>
+                      <TableCell class="w-[90px] flex-none items-end px-2">
+                        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(record().price)}</Text>
+                      </TableCell>
+                      <TableCell class="w-[96px] flex-none items-end px-2">
+                        <Text class="font-mono text-xs tabular-nums text-muted-foreground">
+                          {fmtPrice(record().fee + record().tax)}
+                        </Text>
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </Each>
+              </TableBody>
+            </Table>
+          </View>
+        </View>
+      </If>
+
+      <If when={committed()}>
+        <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+          <Badge variant="success" presentation="dot">导入完成</Badge>
+          <Text class="text-sm text-foreground">
+            新增 {committed()!.inserted_count} 条，重复 {committed()!.duplicate_count} 条，失败 {committed()!.failed_count} 条
+          </Text>
+        </View>
+      </If>
+
+      <If when={!parsed() && !error()}>
+        <EmptyState
+          icon={FileUp}
+          title="尚未解析 CSV"
+          description="选择券商并粘贴导出的 CSV 文本，先解析预览，再导入到目标账户。"
+        />
+      </If>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Page
+// ---------------------------------------------------------------------------
+
+export function HoldingsPage() {
+  const tab = signal("positions");
+  const accountId = signal<number | null>(null);
+  const costMethod = signal("fifo");
+  const refreshTick = signal(0);
+  const accountDialog = signal(false);
+  const tradeDialog = signal(false);
+  const lastUpdated = signal("");
+
+  const accounts = resource(
+    () => `accounts|${refreshTick()}`,
+    async (_key, { signal: abort }) => fetchPortfolioAccounts(abort),
+  );
+  const snapshot = resource(
+    () => `${accountId() ?? "all"}|${costMethod()}|${refreshTick()}`,
+    async (_key, { signal: abort }) =>
+      fetchPortfolioSnapshot(
+        { account_id: accountId() ?? undefined, cost_method: costMethod() as "fifo" | "avg" },
+        abort,
+      ),
+  );
+  const risk = resource(
+    () => `${accountId() ?? "all"}|${costMethod()}|${refreshTick()}`,
+    async (_key, { signal: abort }) =>
+      fetchPortfolioRisk(
+        { account_id: accountId() ?? undefined, cost_method: costMethod() as "fifo" | "avg" },
+        abort,
+      ),
+  );
+
+  const accountList = (): PortfolioAccount[] => accounts()?.accounts ?? [];
+  const refresh = () => {
+    refreshTick.set(refreshTick() + 1);
+    lastUpdated.set(new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }));
+  };
+
+  const serviceError = () => {
+    if (snapshot.error() && isServiceUnavailable(snapshot.error())) return snapshot.error();
+    if (accounts.error() && isServiceUnavailable(accounts.error())) return accounts.error();
+    if (risk.error() && isServiceUnavailable(risk.error())) return risk.error();
+    return null;
+  };
+
+  return (
+    <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
+      <PageHeader
+        title="真实持仓"
+        description="账户、交易流水、FIFO 成本、风险与券商 CSV 导入。"
+        badge={<Badge variant="secondary" presentation="dot">portfolio-core</Badge>}
+        action={
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button variant="outline" onPress={() => accountDialog.set(true)} accessibilityLabel="新建账户">
+              <Icon icon={Plus} size={16} class="text-current" />
+              <Text class="text-sm text-current">新建账户</Text>
+            </Button>
+            <Button
+              variant="outline"
+              onPress={refresh}
+              loading={snapshot.state() === "pending" || snapshot.state() === "refreshing"}
+              accessibilityLabel="刷新持仓"
+            >
+              <Icon icon={RefreshCw} size={16} class="text-current" />
+              <Text class="text-sm text-current">刷新</Text>
+            </Button>
+          </View>
+        }
+      />
+
+      <If when={serviceError()}>
+        <DisabledAlert title="组合不可用" onRetry={() => refresh()} />
+      </If>
+      <If when={accounts.error() && !isServiceUnavailable(accounts.error())}>
+        <ErrorAlert title="无法加载账户" error={accounts.error()} onRetry={() => accounts.refetch()} />
+      </If>
+
+      <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+        <Field class="min-w-[176px] flex-1">
+          <FieldLabel><Text>账户</Text></FieldLabel>
+          <Select
+            items={[{ value: "", title: "全部账户" }, ...accountList().map((item) => ({ value: String(item.id), title: item.name }))]}
+            value={accountId() === null ? "" : String(accountId())}
+            onChange={({ value }) => accountId.set(value ? Number(value) : null)}
+            accessibilityLabel="持仓账户"
+          />
+        </Field>
+        <Field class="min-w-[150px] flex-1">
+          <FieldLabel><Text>成本法</Text></FieldLabel>
+          <Select
+            items={COST_METHOD_ITEMS}
+            value={costMethod()}
+            onChange={({ value }) => { if (value) costMethod.set(value); }}
+            accessibilityLabel="成本法"
+          />
+        </Field>
+        <If when={lastUpdated()}>
+          <Text class="text-xs text-muted-foreground">更新于 {lastUpdated()}</Text>
+        </If>
+      </View>
+
+      <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
+        <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
+          <TabsList variant="line" size="sm" accessibilityLabel="持仓视图">
+            <TabsTrigger value="positions">持仓与风险</TabsTrigger>
+            <TabsTrigger value="trades">交易流水</TabsTrigger>
+            <TabsTrigger value="import">CSV 导入</TabsTrigger>
+          </TabsList>
+          <If when={tab() === "positions"}>
+            <Button variant="outline" size="sm" onPress={() => tradeDialog.set(true)} accessibilityLabel="快捷录入交易">
+              <Icon icon={Plus} size={14} class="text-current" />
+              <Text class="text-sm text-current">录入交易</Text>
+            </Button>
+          </If>
+        </View>
+
+        <TabsContent value="positions" class="min-w-0 pt-3">
+          <If when={snapshot.error() && !isServiceUnavailable(snapshot.error())}>
+            <ErrorAlert title="无法加载持仓快照" error={snapshot.error()} onRetry={() => snapshot.refetch()} />
+          </If>
+          <If when={snapshot.loading() && !snapshot()}>
+            <LoadingCard rows={4} label="正在加载持仓" />
+          </If>
+          <If when={snapshot() && !snapshot.error()}>
+            <PositionsTab snapshot={snapshot()!} risk={risk() ?? null} accounts={accountList()} />
+          </If>
+          <If when={!snapshot() && !snapshot.loading() && !snapshot.error()}>
+            <EmptyState
+              icon={Briefcase}
+              title="还没有持仓数据"
+              description="新建账户并录入交易后，这里会展示持仓、市值与风险。"
+              action={
+                <Button variant="outline" size="sm" onPress={() => accountDialog.set(true)}>
+                  <Icon icon={Plus} size={14} class="text-current" />
+                  <Text class="text-sm text-current">新建账户</Text>
+                </Button>
+              }
+            />
+          </If>
+        </TabsContent>
+
+        <TabsContent value="trades" class="min-w-0 pt-3">
+          <TradesTab
+            accounts={accountList()}
+            accountId={accountId()}
+            onAccount={accountId.set}
+            onCreate={() => tradeDialog.set(true)}
+            refreshTick={refreshTick()}
+            onChanged={refresh}
+            onRefresh={refresh}
+          />
+        </TabsContent>
+
+        <TabsContent value="import" class="min-w-0 pt-3">
+          <ImportTab accounts={accountList()} accountId={accountId()} onImportDone={refresh} />
+        </TabsContent>
+      </Tabs>
+
+      <AccountDialog
+        open={accountDialog()}
+        onClose={() => accountDialog.set(false)}
+        onCreated={refresh}
+      />
+      <TradeDialog
+        open={tradeDialog()}
+        accounts={accountList()}
+        defaultAccountId={accountId()}
+        onClose={() => tradeDialog.set(false)}
+        onCreated={refresh}
+      />
+    </Scroll>
+  );
+}

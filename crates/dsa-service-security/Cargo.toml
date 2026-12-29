@@ -1,0 +1,15 @@
+[package]
+name = "dsa-service-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+hmac.workspace = true
+pbkdf2.workspace = true
+rand.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+

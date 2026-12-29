@@ -1,0 +1,4501 @@
+{
+  "upstream_commit": "8f94b807d926e3dad33c87e2d8608a53c8243ac1",
+  "engine": "src/core/backtest_engine.py",
+  "inference": [
+    {
+      "advice": "买入",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "加仓",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "强烈买入",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "增持",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "建仓",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "strong buy",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "buy",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "add",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "卖出",
+      "position": "cash",
+      "direction": "down"
+    },
+    {
+      "advice": "减仓",
+      "position": "cash",
+      "direction": "down"
+    },
+    {
+      "advice": "强烈卖出",
+      "position": "cash",
+      "direction": "down"
+    },
+    {
+      "advice": "清仓",
+      "position": "cash",
+      "direction": "down"
+    },
+    {
+      "advice": "strong sell",
+      "position": "cash",
+      "direction": "down"
+    },
+    {
+      "advice": "sell",
+      "position": "cash",
+      "direction": "down"
+    },
+    {
+      "advice": "reduce",
+      "position": "cash",
+      "direction": "down"
+    },
+    {
+      "advice": "持有",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "震荡观望",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "洗盘观察",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "持有观察",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "hold",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "Range-bound watch",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "Shakeout watch",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "Hold and watch",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "观望",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "等待",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "wait",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "建议买入",
+      "position": "long",
+      "direction": "up"
+    },
+    {
+      "advice": "继续持有",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "建议持有",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "建议洗盘观察",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "先观望再买入",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "观望后买入",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "do not sell",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "不要卖出",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "不跌破支撑继续持有",
+      "position": "long",
+      "direction": "not_down"
+    },
+    {
+      "advice": "wait for a dip then buy",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "some gibberish text",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": "",
+      "position": "cash",
+      "direction": "flat"
+    },
+    {
+      "advice": null,
+      "position": "cash",
+      "direction": "flat"
+    }
+  ],
+  "single_cases": [
+    {
+      "name": "buy_win_up",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 103,
+            "low": 101,
+            "close": 102
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 105,
+            "low": 103,
+            "close": 104
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 106,
+            "low": 104,
+            "close": 105
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100,
+        "end_close": 105,
+        "max_high": 106,
+        "min_low": 101,
+        "stock_return_pct": 5.0,
+        "direction_expected": "up",
+        "direction_correct": true,
+        "outcome": "win",
+        "stop_loss": 95,
+        "take_profit": 110,
+        "hit_stop_loss": false,
+        "hit_take_profit": false,
+        "first_hit": "neither",
+        "first_hit_date": null,
+        "first_hit_trading_days": null,
+        "simulated_entry_price": 100,
+        "simulated_exit_price": 105,
+        "simulated_exit_reason": "window_end",
+        "simulated_return_pct": 5.0
+      }
+    },
+    {
+      "name": "sell_win_down_cash",
+      "input": {
+        "operation_advice": "卖出",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 99,
+            "low": 97,
+            "close": 98
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 98,
+            "low": 96,
+            "close": 97
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 97,
+            "low": 95,
+            "close": 96
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "卖出",
+        "position_recommendation": "cash",
+        "start_price": 100,
+        "end_close": 96,
+        "max_high": 99,
+        "min_low": 95,
+        "stock_return_pct": -4.0,
+        "direction_expected": "down",
+        "direction_correct": true,
+        "outcome": "win",
+        "stop_loss": 95,
+        "take_profit": 110,
+        "hit_stop_loss": null,
+        "hit_take_profit": null,
+        "first_hit": "not_applicable",
+        "first_hit_date": null,
+        "first_hit_trading_days": null,
+        "simulated_entry_price": null,
+        "simulated_exit_price": null,
+        "simulated_exit_reason": "cash",
+        "simulated_return_pct": 0.0
+      }
+    },
+    {
+      "name": "wait_flat_loss",
+      "input": {
+        "operation_advice": "观望",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 99,
+            "low": 97,
+            "close": 98
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 97,
+            "low": 95,
+            "close": 96
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 96,
+            "low": 94,
+            "close": 95
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "观望",
+        "position_recommendation": "cash",
+        "start_price": 100,
+        "end_close": 95,
+        "max_high": 99,
+        "min_low": 94,
+        "stock_return_pct": -5.0,
+        "direction_expected": "flat",
+        "direction_correct": false,
+        "outcome": "loss",
+        "stop_loss": 95,
+        "take_profit": 110,
+        "hit_stop_loss": null,
+        "hit_take_profit": null,
+        "first_hit": "not_applicable",
+        "first_hit_date": null,
+        "first_hit_trading_days": null,
+        "simulated_entry_price": null,
+        "simulated_exit_price": null,
+        "simulated_exit_reason": "cash",
+        "simulated_return_pct": 0.0
+      }
+    },
+    {
+      "name": "hold_flat_win",
+      "input": {
+        "operation_advice": "持有",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": null,
+        "take_profit": null,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 101,
+            "low": 99.8,
+            "close": 100.5
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 101,
+            "low": 99.9,
+            "close": 100.2
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 101,
+            "low": 100,
+            "close": 101
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "持有",
+        "position_recommendation": "long",
+        "start_price": 100,
+        "end_close": 101,
+        "max_high": 101,
+        "min_low": 99.8,
+        "stock_return_pct": 1.0,
+        "direction_expected": "not_down",
+        "direction_correct": true,
+        "outcome": "win",
+        "stop_loss": null,
+        "take_profit": null,
+        "hit_stop_loss": null,
+        "hit_take_profit": null,
+        "first_hit": "neither",
+        "first_hit_date": null,
+        "first_hit_trading_days": null,
+        "simulated_entry_price": 100,
+        "simulated_exit_price": 101,
+        "simulated_exit_reason": "window_end",
+        "simulated_return_pct": 1.0
+      }
+    },
+    {
+      "name": "stop_first",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 101,
+            "low": 94,
+            "close": 99
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 100,
+            "low": 97,
+            "close": 98
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 99,
+            "low": 96,
+            "close": 97
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100,
+        "end_close": 97,
+        "max_high": 101,
+        "min_low": 94,
+        "stock_return_pct": -3.0,
+        "direction_expected": "up",
+        "direction_correct": false,
+        "outcome": "loss",
+        "stop_loss": 95,
+        "take_profit": 110,
+        "hit_stop_loss": true,
+        "hit_take_profit": false,
+        "first_hit": "stop_loss",
+        "first_hit_date": "2024-01-02",
+        "first_hit_trading_days": 1,
+        "simulated_entry_price": 100,
+        "simulated_exit_price": 95,
+        "simulated_exit_reason": "stop_loss",
+        "simulated_return_pct": -5.0
+      }
+    },
+    {
+      "name": "target_first",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 111,
+            "low": 103,
+            "close": 105
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 107,
+            "low": 105,
+            "close": 106
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 108,
+            "low": 106,
+            "close": 107
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100,
+        "end_close": 107,
+        "max_high": 111,
+        "min_low": 103,
+        "stock_return_pct": 7.000000000000001,
+        "direction_expected": "up",
+        "direction_correct": true,
+        "outcome": "win",
+        "stop_loss": 95,
+        "take_profit": 110,
+        "hit_stop_loss": false,
+        "hit_take_profit": true,
+        "first_hit": "take_profit",
+        "first_hit_date": "2024-01-02",
+        "first_hit_trading_days": 1,
+        "simulated_entry_price": 100,
+        "simulated_exit_price": 110,
+        "simulated_exit_reason": "take_profit",
+        "simulated_return_pct": 10.0
+      }
+    },
+    {
+      "name": "same_day_ambiguous",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 111,
+            "low": 94,
+            "close": 100
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 100,
+            "low": 99,
+            "close": 100
+          }
+        ],
+        "config": {
+          "eval_window_days": 2,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 2,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100,
+        "end_close": 100,
+        "max_high": 111,
+        "min_low": 94,
+        "stock_return_pct": 0.0,
+        "direction_expected": "up",
+        "direction_correct": null,
+        "outcome": "neutral",
+        "stop_loss": 95,
+        "take_profit": 110,
+        "hit_stop_loss": true,
+        "hit_take_profit": true,
+        "first_hit": "ambiguous",
+        "first_hit_date": "2024-01-02",
+        "first_hit_trading_days": 1,
+        "simulated_entry_price": 100,
+        "simulated_exit_price": 95,
+        "simulated_exit_reason": "ambiguous_stop_loss",
+        "simulated_return_pct": -5.0
+      }
+    },
+    {
+      "name": "neutral_band",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": null,
+        "take_profit": null,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 101,
+            "low": 100,
+            "close": 100.5
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 101,
+            "low": 100,
+            "close": 100.2
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 101,
+            "low": 100,
+            "close": 100.8
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100,
+        "end_close": 100.8,
+        "max_high": 101,
+        "min_low": 100,
+        "stock_return_pct": 0.7999999999999973,
+        "direction_expected": "up",
+        "direction_correct": null,
+        "outcome": "neutral",
+        "stop_loss": null,
+        "take_profit": null,
+        "hit_stop_loss": null,
+        "hit_take_profit": null,
+        "first_hit": "neither",
+        "first_hit_date": null,
+        "first_hit_trading_days": null,
+        "simulated_entry_price": 100,
+        "simulated_exit_price": 100.8,
+        "simulated_exit_reason": "window_end",
+        "simulated_return_pct": 0.7999999999999973
+      }
+    },
+    {
+      "name": "insufficient",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": null,
+        "take_profit": null,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 100,
+            "low": 100,
+            "close": 100
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 101,
+            "low": 101,
+            "close": 101
+          }
+        ],
+        "config": {
+          "eval_window_days": 5,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "direction_expected": "up",
+        "eval_status": "insufficient_data",
+        "eval_window_days": 5
+      }
+    },
+    {
+      "name": "invalid_targets",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 110,
+        "stop_loss": 110,
+        "take_profit": 120,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 112,
+            "low": 109,
+            "close": 111
+          }
+        ],
+        "config": {
+          "eval_window_days": 1,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 1,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 110,
+        "end_close": 111,
+        "max_high": 112,
+        "min_low": 109,
+        "stock_return_pct": 0.9090909090909091,
+        "direction_expected": "up",
+        "direction_correct": null,
+        "outcome": "neutral",
+        "stop_loss": 110,
+        "take_profit": 120,
+        "hit_stop_loss": null,
+        "hit_take_profit": null,
+        "first_hit": "not_applicable",
+        "first_hit_date": null,
+        "first_hit_trading_days": null,
+        "simulated_entry_price": 110,
+        "simulated_exit_price": null,
+        "simulated_exit_reason": "invalid_targets",
+        "simulated_return_pct": null
+      }
+    },
+    {
+      "name": "gap_down_stop",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100.0,
+        "stop_loss": 95.0,
+        "take_profit": 110.0,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": 88.0,
+            "high": 91.0,
+            "low": 87.0,
+            "close": 89.0
+          },
+          {
+            "date": "2024-01-03",
+            "open": 89.0,
+            "high": 92.0,
+            "low": 88.0,
+            "close": 90.0
+          }
+        ],
+        "config": {
+          "eval_window_days": 2,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 2,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100.0,
+        "end_close": 90.0,
+        "max_high": 92.0,
+        "min_low": 87.0,
+        "stock_return_pct": -10.0,
+        "direction_expected": "up",
+        "direction_correct": false,
+        "outcome": "loss",
+        "stop_loss": 95.0,
+        "take_profit": 110.0,
+        "hit_stop_loss": true,
+        "hit_take_profit": false,
+        "first_hit": "stop_loss",
+        "first_hit_date": "2024-01-02",
+        "first_hit_trading_days": 1,
+        "simulated_entry_price": 100.0,
+        "simulated_exit_price": 88.0,
+        "simulated_exit_reason": "stop_loss",
+        "simulated_return_pct": -12.0
+      }
+    },
+    {
+      "name": "gap_up_target_wins",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100.0,
+        "stop_loss": 95.0,
+        "take_profit": 110.0,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": 115.0,
+            "high": 116.0,
+            "low": 90.0,
+            "close": 92.0
+          },
+          {
+            "date": "2024-01-03",
+            "open": 92.0,
+            "high": 93.0,
+            "low": 91.0,
+            "close": 92.0
+          }
+        ],
+        "config": {
+          "eval_window_days": 2,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 2,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100.0,
+        "end_close": 92.0,
+        "max_high": 116.0,
+        "min_low": 90.0,
+        "stock_return_pct": -8.0,
+        "direction_expected": "up",
+        "direction_correct": false,
+        "outcome": "loss",
+        "stop_loss": 95.0,
+        "take_profit": 110.0,
+        "hit_stop_loss": true,
+        "hit_take_profit": true,
+        "first_hit": "take_profit",
+        "first_hit_date": "2024-01-02",
+        "first_hit_trading_days": 1,
+        "simulated_entry_price": 100.0,
+        "simulated_exit_price": 110.0,
+        "simulated_exit_reason": "take_profit",
+        "simulated_return_pct": 10.0
+      }
+    },
+    {
+      "name": "legacy_no_gap_fill",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100.0,
+        "stop_loss": 95.0,
+        "take_profit": 110.0,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": 88.0,
+            "high": 91.0,
+            "low": 87.0,
+            "close": 89.0
+          }
+        ],
+        "config": {
+          "eval_window_days": 1,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.1"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 1,
+        "engine_version": "v1.1",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100.0,
+        "end_close": 89.0,
+        "max_high": 91.0,
+        "min_low": 87.0,
+        "stock_return_pct": -11.0,
+        "direction_expected": "up",
+        "direction_correct": false,
+        "outcome": "loss",
+        "stop_loss": 95.0,
+        "take_profit": 110.0,
+        "hit_stop_loss": true,
+        "hit_take_profit": false,
+        "first_hit": "stop_loss",
+        "first_hit_date": "2024-01-02",
+        "first_hit_trading_days": 1,
+        "simulated_entry_price": 100.0,
+        "simulated_exit_price": 95.0,
+        "simulated_exit_reason": "stop_loss",
+        "simulated_return_pct": -5.0
+      }
+    },
+    {
+      "name": "error_zero_start",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 0,
+        "stop_loss": null,
+        "take_profit": null,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 100,
+            "low": 100,
+            "close": 100
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "direction_expected": "up",
+        "eval_status": "error"
+      }
+    },
+    {
+      "name": "none_end_close",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": null,
+        "take_profit": null,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 101,
+            "low": 99,
+            "close": null
+          }
+        ],
+        "config": {
+          "eval_window_days": 1,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 1,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100,
+        "end_close": null,
+        "max_high": 101,
+        "min_low": 99,
+        "stock_return_pct": null,
+        "direction_expected": "up",
+        "direction_correct": null,
+        "outcome": null,
+        "stop_loss": null,
+        "take_profit": null,
+        "hit_stop_loss": null,
+        "hit_take_profit": null,
+        "first_hit": "neither",
+        "first_hit_date": null,
+        "first_hit_trading_days": null,
+        "simulated_entry_price": 100,
+        "simulated_exit_price": null,
+        "simulated_exit_reason": "window_end",
+        "simulated_return_pct": null
+      }
+    },
+    {
+      "name": "missing_bounds",
+      "input": {
+        "operation_advice": "买入",
+        "analysis_date": "2024-01-01",
+        "start_price": 100,
+        "stop_loss": null,
+        "take_profit": null,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": null,
+            "low": null,
+            "close": 103
+          }
+        ],
+        "config": {
+          "eval_window_days": 1,
+          "neutral_band_pct": 2.0,
+          "engine_version": "v1.2"
+        }
+      },
+      "expected": {
+        "analysis_date": "2024-01-01",
+        "eval_window_days": 1,
+        "engine_version": "v1.2",
+        "eval_status": "completed",
+        "operation_advice": "买入",
+        "position_recommendation": "long",
+        "start_price": 100,
+        "end_close": 103,
+        "max_high": null,
+        "min_low": null,
+        "stock_return_pct": 3.0,
+        "direction_expected": "up",
+        "direction_correct": true,
+        "outcome": "win",
+        "stop_loss": null,
+        "take_profit": null,
+        "hit_stop_loss": null,
+        "hit_take_profit": null,
+        "first_hit": "neither",
+        "first_hit_date": null,
+        "first_hit_trading_days": null,
+        "simulated_entry_price": 100,
+        "simulated_exit_price": 103,
+        "simulated_exit_reason": "window_end",
+        "simulated_return_pct": 3.0
+      }
+    }
+  ],
+  "decision_cases": [
+    {
+      "name": "up_hit",
+      "input": {
+        "direction_expected": "up",
+        "anchor_date": "2024-01-01",
+        "start_price": 100,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 101,
+            "low": 101,
+            "close": 101
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 102,
+            "low": 102,
+            "close": 102
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 103,
+            "low": 103,
+            "close": 103
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "decision-signal-v1"
+        }
+      },
+      "expected": {
+        "anchor_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "decision-signal-v1",
+        "eval_status": "completed",
+        "direction_expected": "up",
+        "direction_correct": true,
+        "outcome": "hit",
+        "start_price": 100.0,
+        "end_close": 103.0,
+        "max_high": 103.0,
+        "min_low": 101.0,
+        "stock_return_pct": 3.0
+      }
+    },
+    {
+      "name": "not_down_neutral",
+      "input": {
+        "direction_expected": "not_down",
+        "anchor_date": "2024-01-01",
+        "start_price": 100,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 99.5,
+            "low": 99.5,
+            "close": 99.5
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 99,
+            "low": 99,
+            "close": 99
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 99,
+            "low": 99,
+            "close": 99
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "decision-signal-v1"
+        }
+      },
+      "expected": {
+        "anchor_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "decision-signal-v1",
+        "eval_status": "completed",
+        "direction_expected": "not_down",
+        "direction_correct": null,
+        "outcome": "neutral",
+        "start_price": 100.0,
+        "end_close": 99.0,
+        "max_high": 99.5,
+        "min_low": 99.0,
+        "stock_return_pct": -1.0
+      }
+    },
+    {
+      "name": "not_up_hit",
+      "input": {
+        "direction_expected": "not_up",
+        "anchor_date": "2024-01-01",
+        "start_price": 100,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 100.5,
+            "low": 100.5,
+            "close": 100.5
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 101,
+            "low": 101,
+            "close": 101
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 101.5,
+            "low": 101.5,
+            "close": 101.5
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "decision-signal-v1"
+        }
+      },
+      "expected": {
+        "anchor_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "decision-signal-v1",
+        "eval_status": "completed",
+        "direction_expected": "not_up",
+        "direction_correct": true,
+        "outcome": "hit",
+        "start_price": 100.0,
+        "end_close": 101.5,
+        "max_high": 101.5,
+        "min_low": 100.5,
+        "stock_return_pct": 1.5
+      }
+    },
+    {
+      "name": "not_up_miss",
+      "input": {
+        "direction_expected": "not_up",
+        "anchor_date": "2024-01-01",
+        "start_price": 100,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 101,
+            "low": 101,
+            "close": 101
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 102,
+            "low": 102,
+            "close": 102
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 103,
+            "low": 103,
+            "close": 103
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "decision-signal-v1"
+        }
+      },
+      "expected": {
+        "anchor_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "decision-signal-v1",
+        "eval_status": "completed",
+        "direction_expected": "not_up",
+        "direction_correct": false,
+        "outcome": "miss",
+        "start_price": 100.0,
+        "end_close": 103.0,
+        "max_high": 103.0,
+        "min_low": 101.0,
+        "stock_return_pct": 3.0
+      }
+    },
+    {
+      "name": "unknown_direction",
+      "input": {
+        "direction_expected": "sideways",
+        "anchor_date": "2024-01-01",
+        "start_price": 100,
+        "bars": [
+          {
+            "date": "2024-01-02",
+            "open": null,
+            "high": 101,
+            "low": 101,
+            "close": 101
+          },
+          {
+            "date": "2024-01-03",
+            "open": null,
+            "high": 102,
+            "low": 102,
+            "close": 102
+          },
+          {
+            "date": "2024-01-04",
+            "open": null,
+            "high": 103,
+            "low": 103,
+            "close": 103
+          }
+        ],
+        "config": {
+          "eval_window_days": 3,
+          "neutral_band_pct": 2.0,
+          "engine_version": "decision-signal-v1"
+        }
+      },
+      "expected": {
+        "anchor_date": "2024-01-01",
+        "eval_window_days": 3,
+        "engine_version": "decision-signal-v1",
+        "eval_status": "completed",
+        "direction_expected": "sideways",
+        "direction_correct": null,
+        "outcome": null,
+        "start_price": 100.0,
+        "end_close": 103.0,
+        "max_high": 103.0,
+        "min_low": 101.0,
+        "stock_return_pct": 3.0
+      }
+    }
+  ],
+  "summary_cases": [
+    {
+      "name": "empty",
+      "rows": [],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.2",
+        "total_evaluations": 0,
+        "completed_count": 0,
+        "insufficient_count": 0,
+        "long_count": 0,
+        "cash_count": 0,
+        "win_count": 0,
+        "loss_count": 0,
+        "neutral_count": 0,
+        "direction_accuracy_pct": null,
+        "win_rate_pct": null,
+        "neutral_rate_pct": null,
+        "avg_stock_return_pct": null,
+        "avg_simulated_return_pct": null,
+        "stop_loss_trigger_rate": null,
+        "take_profit_trigger_rate": null,
+        "ambiguous_rate": null,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {},
+        "diagnostics": {
+          "eval_status": {},
+          "first_hit": {},
+          "quant_metrics": {
+            "sample_count": 0,
+            "active_trade_count": 0,
+            "profit_factor": null,
+            "expectancy_pct": null,
+            "payoff_ratio": null,
+            "avg_win_pct": null,
+            "avg_loss_pct": null,
+            "cumulative_return_pct": null,
+            "max_drawdown_pct": null,
+            "sharpe_ratio": null,
+            "sortino_ratio": null,
+            "calmar_ratio": null,
+            "best_trade_pct": null,
+            "worst_trade_pct": null,
+            "max_consecutive_wins": 0,
+            "max_consecutive_losses": 0,
+            "exit_reason_breakdown": {},
+            "equity_curve": []
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 0,
+          "active_trade_count": 0,
+          "profit_factor": null,
+          "expectancy_pct": null,
+          "payoff_ratio": null,
+          "avg_win_pct": null,
+          "avg_loss_pct": null,
+          "cumulative_return_pct": null,
+          "max_drawdown_pct": null,
+          "sharpe_ratio": null,
+          "sortino_ratio": null,
+          "calmar_ratio": null,
+          "best_trade_pct": null,
+          "worst_trade_pct": null,
+          "max_consecutive_wins": 0,
+          "max_consecutive_losses": 0,
+          "exit_reason_breakdown": {},
+          "equity_curve": []
+        }
+      }
+    },
+    {
+      "name": "same_day_equal_weight",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": 10.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-10",
+          "analysis_history_id": 1,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": 20.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-10",
+          "analysis_history_id": 2,
+          "code": "AAPL"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": 0.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-10",
+          "analysis_history_id": 3,
+          "code": "00700"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "cash",
+          "outcome": "neutral",
+          "direction_correct": true,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": 0.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "观望",
+          "simulated_exit_reason": "cash",
+          "analysis_date": "2026-02-10",
+          "analysis_history_id": 4,
+          "code": "TSLA"
+        }
+      ],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.2",
+        "total_evaluations": 4,
+        "completed_count": 4,
+        "insufficient_count": 0,
+        "long_count": 3,
+        "cash_count": 1,
+        "win_count": 3,
+        "loss_count": 0,
+        "neutral_count": 1,
+        "direction_accuracy_pct": 100.0,
+        "win_rate_pct": 100.0,
+        "neutral_rate_pct": 25.0,
+        "avg_stock_return_pct": 0.0,
+        "avg_simulated_return_pct": 7.5,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 3,
+            "win": 3,
+            "loss": 0,
+            "neutral": 0,
+            "win_rate_pct": 100.0
+          },
+          "观望": {
+            "total": 1,
+            "win": 0,
+            "loss": 0,
+            "neutral": 1,
+            "win_rate_pct": null
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 4
+          },
+          "first_hit": {
+            "neither": 4
+          },
+          "quant_metrics": {
+            "sample_count": 4,
+            "active_trade_count": 3,
+            "profit_factor": null,
+            "expectancy_pct": 10.0,
+            "payoff_ratio": null,
+            "avg_win_pct": 15.0,
+            "avg_loss_pct": null,
+            "cumulative_return_pct": 10.0,
+            "max_drawdown_pct": 0.0,
+            "sharpe_ratio": null,
+            "sortino_ratio": null,
+            "calmar_ratio": null,
+            "best_trade_pct": 20.0,
+            "worst_trade_pct": 0.0,
+            "max_consecutive_wins": 2,
+            "max_consecutive_losses": 0,
+            "exit_reason_breakdown": {
+              "cash": 1,
+              "window_end": 3
+            },
+            "equity_curve": [
+              {
+                "index": 1,
+                "date": "2026-02-10",
+                "code": "600519+2",
+                "return_pct": 10.0,
+                "equity_pct": 10.0,
+                "outcome": "win"
+              }
+            ]
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 4,
+          "active_trade_count": 3,
+          "profit_factor": null,
+          "expectancy_pct": 10.0,
+          "payoff_ratio": null,
+          "avg_win_pct": 15.0,
+          "avg_loss_pct": null,
+          "cumulative_return_pct": 10.0,
+          "max_drawdown_pct": 0.0,
+          "sharpe_ratio": null,
+          "sortino_ratio": null,
+          "calmar_ratio": null,
+          "best_trade_pct": 20.0,
+          "worst_trade_pct": 0.0,
+          "max_consecutive_wins": 2,
+          "max_consecutive_losses": 0,
+          "exit_reason_breakdown": {
+            "cash": 1,
+            "window_end": 3
+          },
+          "equity_curve": [
+            {
+              "index": 1,
+              "date": "2026-02-10",
+              "code": "600519+2",
+              "return_pct": 10.0,
+              "equity_pct": 10.0,
+              "outcome": "win"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "profit_factor_drawdown_ratios",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 15.0,
+          "simulated_return_pct": 15.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "take_profit",
+          "analysis_date": "2026-02-10",
+          "analysis_history_id": 3,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 10.0,
+          "simulated_return_pct": 10.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "take_profit",
+          "analysis_date": "2025-11-02",
+          "analysis_history_id": 1,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "loss",
+          "direction_correct": false,
+          "stock_return_pct": -5.0,
+          "simulated_return_pct": -5.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "加仓",
+          "simulated_exit_reason": "stop_loss",
+          "analysis_date": "2025-12-05",
+          "analysis_history_id": 2,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "cash",
+          "outcome": "neutral",
+          "direction_correct": null,
+          "stock_return_pct": -1.0,
+          "simulated_return_pct": 0.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "观望",
+          "simulated_exit_reason": "cash",
+          "analysis_date": "2026-03-12",
+          "analysis_history_id": 4,
+          "code": "600519"
+        }
+      ],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.2",
+        "total_evaluations": 4,
+        "completed_count": 4,
+        "insufficient_count": 0,
+        "long_count": 3,
+        "cash_count": 1,
+        "win_count": 2,
+        "loss_count": 1,
+        "neutral_count": 1,
+        "direction_accuracy_pct": 66.67,
+        "win_rate_pct": 66.67,
+        "neutral_rate_pct": 25.0,
+        "avg_stock_return_pct": 4.75,
+        "avg_simulated_return_pct": 5.0,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 2,
+            "win": 2,
+            "loss": 0,
+            "neutral": 0,
+            "win_rate_pct": 100.0
+          },
+          "加仓": {
+            "total": 1,
+            "win": 0,
+            "loss": 1,
+            "neutral": 0,
+            "win_rate_pct": 0.0
+          },
+          "观望": {
+            "total": 1,
+            "win": 0,
+            "loss": 0,
+            "neutral": 1,
+            "win_rate_pct": null
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 4
+          },
+          "first_hit": {
+            "neither": 4
+          },
+          "quant_metrics": {
+            "sample_count": 4,
+            "active_trade_count": 3,
+            "profit_factor": 5.0,
+            "expectancy_pct": 6.67,
+            "payoff_ratio": 2.5,
+            "avg_win_pct": 12.5,
+            "avg_loss_pct": -5.0,
+            "cumulative_return_pct": 20.17,
+            "max_drawdown_pct": 5.0,
+            "sharpe_ratio": 3.22,
+            "sortino_ratio": 11.59,
+            "calmar_ratio": 13.52,
+            "best_trade_pct": 15.0,
+            "worst_trade_pct": -5.0,
+            "max_consecutive_wins": 1,
+            "max_consecutive_losses": 1,
+            "exit_reason_breakdown": {
+              "cash": 1,
+              "stop_loss": 1,
+              "take_profit": 2
+            },
+            "equity_curve": [
+              {
+                "index": 1,
+                "date": "2025-11-02",
+                "code": "600519",
+                "return_pct": 10.0,
+                "equity_pct": 10.0,
+                "outcome": "win"
+              },
+              {
+                "index": 2,
+                "date": "2025-12-05",
+                "code": "600519",
+                "return_pct": -5.0,
+                "equity_pct": 4.5,
+                "outcome": "loss"
+              },
+              {
+                "index": 3,
+                "date": "2026-02-10",
+                "code": "600519",
+                "return_pct": 15.0,
+                "equity_pct": 20.17,
+                "outcome": "win"
+              },
+              {
+                "index": 4,
+                "date": "2026-03-12",
+                "code": "600519",
+                "return_pct": 0.0,
+                "equity_pct": 20.17,
+                "outcome": "neutral"
+              }
+            ]
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 4,
+          "active_trade_count": 3,
+          "profit_factor": 5.0,
+          "expectancy_pct": 6.67,
+          "payoff_ratio": 2.5,
+          "avg_win_pct": 12.5,
+          "avg_loss_pct": -5.0,
+          "cumulative_return_pct": 20.17,
+          "max_drawdown_pct": 5.0,
+          "sharpe_ratio": 3.22,
+          "sortino_ratio": 11.59,
+          "calmar_ratio": 13.52,
+          "best_trade_pct": 15.0,
+          "worst_trade_pct": -5.0,
+          "max_consecutive_wins": 1,
+          "max_consecutive_losses": 1,
+          "exit_reason_breakdown": {
+            "cash": 1,
+            "stop_loss": 1,
+            "take_profit": 2
+          },
+          "equity_curve": [
+            {
+              "index": 1,
+              "date": "2025-11-02",
+              "code": "600519",
+              "return_pct": 10.0,
+              "equity_pct": 10.0,
+              "outcome": "win"
+            },
+            {
+              "index": 2,
+              "date": "2025-12-05",
+              "code": "600519",
+              "return_pct": -5.0,
+              "equity_pct": 4.5,
+              "outcome": "loss"
+            },
+            {
+              "index": 3,
+              "date": "2026-02-10",
+              "code": "600519",
+              "return_pct": 15.0,
+              "equity_pct": 20.17,
+              "outcome": "win"
+            },
+            {
+              "index": 4,
+              "date": "2026-03-12",
+              "code": "600519",
+              "return_pct": 0.0,
+              "equity_pct": 20.17,
+              "outcome": "neutral"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "curve_cap_50",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-01",
+          "analysis_history_id": 1,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-02",
+          "analysis_history_id": 2,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-03",
+          "analysis_history_id": 3,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-04",
+          "analysis_history_id": 4,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-05",
+          "analysis_history_id": 5,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-06",
+          "analysis_history_id": 6,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-07",
+          "analysis_history_id": 7,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-08",
+          "analysis_history_id": 8,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-09",
+          "analysis_history_id": 9,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-10",
+          "analysis_history_id": 10,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-11",
+          "analysis_history_id": 11,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-12",
+          "analysis_history_id": 12,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-13",
+          "analysis_history_id": 13,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-14",
+          "analysis_history_id": 14,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-15",
+          "analysis_history_id": 15,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-16",
+          "analysis_history_id": 16,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-17",
+          "analysis_history_id": 17,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-18",
+          "analysis_history_id": 18,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-19",
+          "analysis_history_id": 19,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-20",
+          "analysis_history_id": 20,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-21",
+          "analysis_history_id": 21,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-22",
+          "analysis_history_id": 22,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-23",
+          "analysis_history_id": 23,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-24",
+          "analysis_history_id": 24,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-25",
+          "analysis_history_id": 25,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-26",
+          "analysis_history_id": 26,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-27",
+          "analysis_history_id": 27,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-28",
+          "analysis_history_id": 28,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-29",
+          "analysis_history_id": 29,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-30",
+          "analysis_history_id": 30,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-31",
+          "analysis_history_id": 31,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-01",
+          "analysis_history_id": 32,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-02",
+          "analysis_history_id": 33,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-03",
+          "analysis_history_id": 34,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-04",
+          "analysis_history_id": 35,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-05",
+          "analysis_history_id": 36,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-06",
+          "analysis_history_id": 37,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-07",
+          "analysis_history_id": 38,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-08",
+          "analysis_history_id": 39,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-09",
+          "analysis_history_id": 40,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-10",
+          "analysis_history_id": 41,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-11",
+          "analysis_history_id": 42,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-12",
+          "analysis_history_id": 43,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-13",
+          "analysis_history_id": 44,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-14",
+          "analysis_history_id": 45,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-15",
+          "analysis_history_id": 46,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-16",
+          "analysis_history_id": 47,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-17",
+          "analysis_history_id": 48,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-18",
+          "analysis_history_id": 49,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 2.0,
+          "simulated_return_pct": 2.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-02-19",
+          "analysis_history_id": 50,
+          "code": "600519"
+        }
+      ],
+      "params": {
+        "scope": "stock",
+        "code": "AAPL",
+        "eval_window_days": 5,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "stock",
+        "code": "AAPL",
+        "eval_window_days": 5,
+        "engine_version": "v1.2",
+        "total_evaluations": 50,
+        "completed_count": 50,
+        "insufficient_count": 0,
+        "long_count": 50,
+        "cash_count": 0,
+        "win_count": 50,
+        "loss_count": 0,
+        "neutral_count": 0,
+        "direction_accuracy_pct": 100.0,
+        "win_rate_pct": 100.0,
+        "neutral_rate_pct": 0.0,
+        "avg_stock_return_pct": 2.0,
+        "avg_simulated_return_pct": 2.0,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 50,
+            "win": 50,
+            "loss": 0,
+            "neutral": 0,
+            "win_rate_pct": 100.0
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 50
+          },
+          "first_hit": {
+            "neither": 50
+          },
+          "quant_metrics": {
+            "sample_count": 50,
+            "active_trade_count": 50,
+            "profit_factor": null,
+            "expectancy_pct": 2.0,
+            "payoff_ratio": null,
+            "avg_win_pct": 2.0,
+            "avg_loss_pct": null,
+            "cumulative_return_pct": 169.16,
+            "max_drawdown_pct": 0.0,
+            "sharpe_ratio": null,
+            "sortino_ratio": null,
+            "calmar_ratio": null,
+            "best_trade_pct": 2.0,
+            "worst_trade_pct": 2.0,
+            "max_consecutive_wins": 50,
+            "max_consecutive_losses": 0,
+            "exit_reason_breakdown": {
+              "window_end": 50
+            },
+            "equity_curve": [
+              {
+                "index": 11,
+                "date": "2026-01-11",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 24.34,
+                "outcome": "win"
+              },
+              {
+                "index": 12,
+                "date": "2026-01-12",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 26.82,
+                "outcome": "win"
+              },
+              {
+                "index": 13,
+                "date": "2026-01-13",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 29.36,
+                "outcome": "win"
+              },
+              {
+                "index": 14,
+                "date": "2026-01-14",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 31.95,
+                "outcome": "win"
+              },
+              {
+                "index": 15,
+                "date": "2026-01-15",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 34.59,
+                "outcome": "win"
+              },
+              {
+                "index": 16,
+                "date": "2026-01-16",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 37.28,
+                "outcome": "win"
+              },
+              {
+                "index": 17,
+                "date": "2026-01-17",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 40.02,
+                "outcome": "win"
+              },
+              {
+                "index": 18,
+                "date": "2026-01-18",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 42.82,
+                "outcome": "win"
+              },
+              {
+                "index": 19,
+                "date": "2026-01-19",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 45.68,
+                "outcome": "win"
+              },
+              {
+                "index": 20,
+                "date": "2026-01-20",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 48.59,
+                "outcome": "win"
+              },
+              {
+                "index": 21,
+                "date": "2026-01-21",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 51.57,
+                "outcome": "win"
+              },
+              {
+                "index": 22,
+                "date": "2026-01-22",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 54.6,
+                "outcome": "win"
+              },
+              {
+                "index": 23,
+                "date": "2026-01-23",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 57.69,
+                "outcome": "win"
+              },
+              {
+                "index": 24,
+                "date": "2026-01-24",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 60.84,
+                "outcome": "win"
+              },
+              {
+                "index": 25,
+                "date": "2026-01-25",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 64.06,
+                "outcome": "win"
+              },
+              {
+                "index": 26,
+                "date": "2026-01-26",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 67.34,
+                "outcome": "win"
+              },
+              {
+                "index": 27,
+                "date": "2026-01-27",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 70.69,
+                "outcome": "win"
+              },
+              {
+                "index": 28,
+                "date": "2026-01-28",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 74.1,
+                "outcome": "win"
+              },
+              {
+                "index": 29,
+                "date": "2026-01-29",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 77.58,
+                "outcome": "win"
+              },
+              {
+                "index": 30,
+                "date": "2026-01-30",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 81.14,
+                "outcome": "win"
+              },
+              {
+                "index": 31,
+                "date": "2026-01-31",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 84.76,
+                "outcome": "win"
+              },
+              {
+                "index": 32,
+                "date": "2026-02-01",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 88.45,
+                "outcome": "win"
+              },
+              {
+                "index": 33,
+                "date": "2026-02-02",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 92.22,
+                "outcome": "win"
+              },
+              {
+                "index": 34,
+                "date": "2026-02-03",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 96.07,
+                "outcome": "win"
+              },
+              {
+                "index": 35,
+                "date": "2026-02-04",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 99.99,
+                "outcome": "win"
+              },
+              {
+                "index": 36,
+                "date": "2026-02-05",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 103.99,
+                "outcome": "win"
+              },
+              {
+                "index": 37,
+                "date": "2026-02-06",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 108.07,
+                "outcome": "win"
+              },
+              {
+                "index": 38,
+                "date": "2026-02-07",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 112.23,
+                "outcome": "win"
+              },
+              {
+                "index": 39,
+                "date": "2026-02-08",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 116.47,
+                "outcome": "win"
+              },
+              {
+                "index": 40,
+                "date": "2026-02-09",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 120.8,
+                "outcome": "win"
+              },
+              {
+                "index": 41,
+                "date": "2026-02-10",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 125.22,
+                "outcome": "win"
+              },
+              {
+                "index": 42,
+                "date": "2026-02-11",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 129.72,
+                "outcome": "win"
+              },
+              {
+                "index": 43,
+                "date": "2026-02-12",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 134.32,
+                "outcome": "win"
+              },
+              {
+                "index": 44,
+                "date": "2026-02-13",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 139.01,
+                "outcome": "win"
+              },
+              {
+                "index": 45,
+                "date": "2026-02-14",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 143.79,
+                "outcome": "win"
+              },
+              {
+                "index": 46,
+                "date": "2026-02-15",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 148.66,
+                "outcome": "win"
+              },
+              {
+                "index": 47,
+                "date": "2026-02-16",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 153.63,
+                "outcome": "win"
+              },
+              {
+                "index": 48,
+                "date": "2026-02-17",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 158.71,
+                "outcome": "win"
+              },
+              {
+                "index": 49,
+                "date": "2026-02-18",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 163.88,
+                "outcome": "win"
+              },
+              {
+                "index": 50,
+                "date": "2026-02-19",
+                "code": "600519",
+                "return_pct": 2.0,
+                "equity_pct": 169.16,
+                "outcome": "win"
+              }
+            ]
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 50,
+          "active_trade_count": 50,
+          "profit_factor": null,
+          "expectancy_pct": 2.0,
+          "payoff_ratio": null,
+          "avg_win_pct": 2.0,
+          "avg_loss_pct": null,
+          "cumulative_return_pct": 169.16,
+          "max_drawdown_pct": 0.0,
+          "sharpe_ratio": null,
+          "sortino_ratio": null,
+          "calmar_ratio": null,
+          "best_trade_pct": 2.0,
+          "worst_trade_pct": 2.0,
+          "max_consecutive_wins": 50,
+          "max_consecutive_losses": 0,
+          "exit_reason_breakdown": {
+            "window_end": 50
+          },
+          "equity_curve": [
+            {
+              "index": 11,
+              "date": "2026-01-11",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 24.34,
+              "outcome": "win"
+            },
+            {
+              "index": 12,
+              "date": "2026-01-12",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 26.82,
+              "outcome": "win"
+            },
+            {
+              "index": 13,
+              "date": "2026-01-13",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 29.36,
+              "outcome": "win"
+            },
+            {
+              "index": 14,
+              "date": "2026-01-14",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 31.95,
+              "outcome": "win"
+            },
+            {
+              "index": 15,
+              "date": "2026-01-15",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 34.59,
+              "outcome": "win"
+            },
+            {
+              "index": 16,
+              "date": "2026-01-16",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 37.28,
+              "outcome": "win"
+            },
+            {
+              "index": 17,
+              "date": "2026-01-17",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 40.02,
+              "outcome": "win"
+            },
+            {
+              "index": 18,
+              "date": "2026-01-18",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 42.82,
+              "outcome": "win"
+            },
+            {
+              "index": 19,
+              "date": "2026-01-19",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 45.68,
+              "outcome": "win"
+            },
+            {
+              "index": 20,
+              "date": "2026-01-20",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 48.59,
+              "outcome": "win"
+            },
+            {
+              "index": 21,
+              "date": "2026-01-21",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 51.57,
+              "outcome": "win"
+            },
+            {
+              "index": 22,
+              "date": "2026-01-22",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 54.6,
+              "outcome": "win"
+            },
+            {
+              "index": 23,
+              "date": "2026-01-23",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 57.69,
+              "outcome": "win"
+            },
+            {
+              "index": 24,
+              "date": "2026-01-24",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 60.84,
+              "outcome": "win"
+            },
+            {
+              "index": 25,
+              "date": "2026-01-25",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 64.06,
+              "outcome": "win"
+            },
+            {
+              "index": 26,
+              "date": "2026-01-26",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 67.34,
+              "outcome": "win"
+            },
+            {
+              "index": 27,
+              "date": "2026-01-27",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 70.69,
+              "outcome": "win"
+            },
+            {
+              "index": 28,
+              "date": "2026-01-28",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 74.1,
+              "outcome": "win"
+            },
+            {
+              "index": 29,
+              "date": "2026-01-29",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 77.58,
+              "outcome": "win"
+            },
+            {
+              "index": 30,
+              "date": "2026-01-30",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 81.14,
+              "outcome": "win"
+            },
+            {
+              "index": 31,
+              "date": "2026-01-31",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 84.76,
+              "outcome": "win"
+            },
+            {
+              "index": 32,
+              "date": "2026-02-01",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 88.45,
+              "outcome": "win"
+            },
+            {
+              "index": 33,
+              "date": "2026-02-02",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 92.22,
+              "outcome": "win"
+            },
+            {
+              "index": 34,
+              "date": "2026-02-03",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 96.07,
+              "outcome": "win"
+            },
+            {
+              "index": 35,
+              "date": "2026-02-04",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 99.99,
+              "outcome": "win"
+            },
+            {
+              "index": 36,
+              "date": "2026-02-05",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 103.99,
+              "outcome": "win"
+            },
+            {
+              "index": 37,
+              "date": "2026-02-06",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 108.07,
+              "outcome": "win"
+            },
+            {
+              "index": 38,
+              "date": "2026-02-07",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 112.23,
+              "outcome": "win"
+            },
+            {
+              "index": 39,
+              "date": "2026-02-08",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 116.47,
+              "outcome": "win"
+            },
+            {
+              "index": 40,
+              "date": "2026-02-09",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 120.8,
+              "outcome": "win"
+            },
+            {
+              "index": 41,
+              "date": "2026-02-10",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 125.22,
+              "outcome": "win"
+            },
+            {
+              "index": 42,
+              "date": "2026-02-11",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 129.72,
+              "outcome": "win"
+            },
+            {
+              "index": 43,
+              "date": "2026-02-12",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 134.32,
+              "outcome": "win"
+            },
+            {
+              "index": 44,
+              "date": "2026-02-13",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 139.01,
+              "outcome": "win"
+            },
+            {
+              "index": 45,
+              "date": "2026-02-14",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 143.79,
+              "outcome": "win"
+            },
+            {
+              "index": 46,
+              "date": "2026-02-15",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 148.66,
+              "outcome": "win"
+            },
+            {
+              "index": 47,
+              "date": "2026-02-16",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 153.63,
+              "outcome": "win"
+            },
+            {
+              "index": 48,
+              "date": "2026-02-17",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 158.71,
+              "outcome": "win"
+            },
+            {
+              "index": 49,
+              "date": "2026-02-18",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 163.88,
+              "outcome": "win"
+            },
+            {
+              "index": 50,
+              "date": "2026-02-19",
+              "code": "600519",
+              "return_pct": 2.0,
+              "equity_pct": 169.16,
+              "outcome": "win"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "micro_drawdown_guards_calmar",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 10.0,
+          "simulated_return_pct": 10.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "take_profit",
+          "analysis_date": "2025-12-01",
+          "analysis_history_id": 1,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "loss",
+          "direction_correct": false,
+          "stock_return_pct": -0.006,
+          "simulated_return_pct": -0.006,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-15",
+          "analysis_history_id": 2,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 5.0,
+          "simulated_return_pct": 5.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "take_profit",
+          "analysis_date": "2026-03-10",
+          "analysis_history_id": 3,
+          "code": "600519"
+        }
+      ],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.2",
+        "total_evaluations": 3,
+        "completed_count": 3,
+        "insufficient_count": 0,
+        "long_count": 3,
+        "cash_count": 0,
+        "win_count": 2,
+        "loss_count": 1,
+        "neutral_count": 0,
+        "direction_accuracy_pct": 66.67,
+        "win_rate_pct": 66.67,
+        "neutral_rate_pct": 0.0,
+        "avg_stock_return_pct": 4.998,
+        "avg_simulated_return_pct": 4.998,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 3,
+            "win": 2,
+            "loss": 1,
+            "neutral": 0,
+            "win_rate_pct": 66.67
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 3
+          },
+          "first_hit": {
+            "neither": 3
+          },
+          "quant_metrics": {
+            "sample_count": 3,
+            "active_trade_count": 3,
+            "profit_factor": 2500.0,
+            "expectancy_pct": 5.0,
+            "payoff_ratio": 750.0,
+            "avg_win_pct": 7.5,
+            "avg_loss_pct": -0.01,
+            "cumulative_return_pct": 15.49,
+            "max_drawdown_pct": 0.01,
+            "sharpe_ratio": 5.01,
+            "sortino_ratio": 7242.79,
+            "calmar_ratio": null,
+            "best_trade_pct": 10.0,
+            "worst_trade_pct": -0.01,
+            "max_consecutive_wins": 1,
+            "max_consecutive_losses": 1,
+            "exit_reason_breakdown": {
+              "take_profit": 2,
+              "window_end": 1
+            },
+            "equity_curve": [
+              {
+                "index": 1,
+                "date": "2025-12-01",
+                "code": "600519",
+                "return_pct": 10.0,
+                "equity_pct": 10.0,
+                "outcome": "win"
+              },
+              {
+                "index": 2,
+                "date": "2026-01-15",
+                "code": "600519",
+                "return_pct": -0.01,
+                "equity_pct": 9.99,
+                "outcome": "loss"
+              },
+              {
+                "index": 3,
+                "date": "2026-03-10",
+                "code": "600519",
+                "return_pct": 5.0,
+                "equity_pct": 15.49,
+                "outcome": "win"
+              }
+            ]
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 3,
+          "active_trade_count": 3,
+          "profit_factor": 2500.0,
+          "expectancy_pct": 5.0,
+          "payoff_ratio": 750.0,
+          "avg_win_pct": 7.5,
+          "avg_loss_pct": -0.01,
+          "cumulative_return_pct": 15.49,
+          "max_drawdown_pct": 0.01,
+          "sharpe_ratio": 5.01,
+          "sortino_ratio": 7242.79,
+          "calmar_ratio": null,
+          "best_trade_pct": 10.0,
+          "worst_trade_pct": -0.01,
+          "max_consecutive_wins": 1,
+          "max_consecutive_losses": 1,
+          "exit_reason_breakdown": {
+            "take_profit": 2,
+            "window_end": 1
+          },
+          "equity_curve": [
+            {
+              "index": 1,
+              "date": "2025-12-01",
+              "code": "600519",
+              "return_pct": 10.0,
+              "equity_pct": 10.0,
+              "outcome": "win"
+            },
+            {
+              "index": 2,
+              "date": "2026-01-15",
+              "code": "600519",
+              "return_pct": -0.01,
+              "equity_pct": 9.99,
+              "outcome": "loss"
+            },
+            {
+              "index": 3,
+              "date": "2026-03-10",
+              "code": "600519",
+              "return_pct": 5.0,
+              "equity_pct": 15.49,
+              "outcome": "win"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "invalid_targets_only",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 10.0,
+          "simulated_return_pct": null,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "invalid_targets",
+          "analysis_date": "2026-03-02",
+          "analysis_history_id": 1,
+          "code": "600519"
+        }
+      ],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.2",
+        "total_evaluations": 1,
+        "completed_count": 1,
+        "insufficient_count": 0,
+        "long_count": 1,
+        "cash_count": 0,
+        "win_count": 1,
+        "loss_count": 0,
+        "neutral_count": 0,
+        "direction_accuracy_pct": 100.0,
+        "win_rate_pct": 100.0,
+        "neutral_rate_pct": 0.0,
+        "avg_stock_return_pct": 10.0,
+        "avg_simulated_return_pct": null,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 1,
+            "win": 1,
+            "loss": 0,
+            "neutral": 0,
+            "win_rate_pct": 100.0
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 1
+          },
+          "first_hit": {
+            "neither": 1
+          },
+          "quant_metrics": {
+            "sample_count": 0,
+            "active_trade_count": 0,
+            "profit_factor": null,
+            "expectancy_pct": null,
+            "payoff_ratio": null,
+            "avg_win_pct": null,
+            "avg_loss_pct": null,
+            "cumulative_return_pct": null,
+            "max_drawdown_pct": null,
+            "sharpe_ratio": null,
+            "sortino_ratio": null,
+            "calmar_ratio": null,
+            "best_trade_pct": null,
+            "worst_trade_pct": null,
+            "max_consecutive_wins": 0,
+            "max_consecutive_losses": 0,
+            "exit_reason_breakdown": {
+              "invalid_targets": 1
+            },
+            "equity_curve": []
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 0,
+          "active_trade_count": 0,
+          "profit_factor": null,
+          "expectancy_pct": null,
+          "payoff_ratio": null,
+          "avg_win_pct": null,
+          "avg_loss_pct": null,
+          "cumulative_return_pct": null,
+          "max_drawdown_pct": null,
+          "sharpe_ratio": null,
+          "sortino_ratio": null,
+          "calmar_ratio": null,
+          "best_trade_pct": null,
+          "worst_trade_pct": null,
+          "max_consecutive_wins": 0,
+          "max_consecutive_losses": 0,
+          "exit_reason_breakdown": {
+            "invalid_targets": 1
+          },
+          "equity_curve": []
+        }
+      }
+    },
+    {
+      "name": "same_day_rerun",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 25.0,
+          "simulated_return_pct": 25.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "take_profit",
+          "analysis_date": "2026-03-10",
+          "analysis_history_id": 1,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 25.0,
+          "simulated_return_pct": 25.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "take_profit",
+          "analysis_date": "2026-03-10",
+          "analysis_history_id": 2,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "loss",
+          "direction_correct": true,
+          "stock_return_pct": -20.0,
+          "simulated_return_pct": -20.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-03-11",
+          "analysis_history_id": 3,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "loss",
+          "direction_correct": true,
+          "stock_return_pct": -20.0,
+          "simulated_return_pct": -20.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-03-11",
+          "analysis_history_id": 4,
+          "code": "600519"
+        }
+      ],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.2",
+        "total_evaluations": 4,
+        "completed_count": 4,
+        "insufficient_count": 0,
+        "long_count": 4,
+        "cash_count": 0,
+        "win_count": 2,
+        "loss_count": 2,
+        "neutral_count": 0,
+        "direction_accuracy_pct": 100.0,
+        "win_rate_pct": 50.0,
+        "neutral_rate_pct": 0.0,
+        "avg_stock_return_pct": 2.5,
+        "avg_simulated_return_pct": 2.5,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 4,
+            "win": 2,
+            "loss": 2,
+            "neutral": 0,
+            "win_rate_pct": 50.0
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 4
+          },
+          "first_hit": {
+            "neither": 4
+          },
+          "quant_metrics": {
+            "sample_count": 4,
+            "active_trade_count": 4,
+            "profit_factor": 1.25,
+            "expectancy_pct": 2.5,
+            "payoff_ratio": 1.25,
+            "avg_win_pct": 25.0,
+            "avg_loss_pct": -20.0,
+            "cumulative_return_pct": 0.0,
+            "max_drawdown_pct": 20.0,
+            "sharpe_ratio": 0.39,
+            "sortino_ratio": 0.89,
+            "calmar_ratio": null,
+            "best_trade_pct": 25.0,
+            "worst_trade_pct": -20.0,
+            "max_consecutive_wins": 2,
+            "max_consecutive_losses": 2,
+            "exit_reason_breakdown": {
+              "take_profit": 2,
+              "window_end": 2
+            },
+            "equity_curve": [
+              {
+                "index": 1,
+                "date": "2026-03-10",
+                "code": "600519",
+                "return_pct": 25.0,
+                "equity_pct": 25.0,
+                "outcome": "win"
+              },
+              {
+                "index": 2,
+                "date": "2026-03-11",
+                "code": "600519",
+                "return_pct": -20.0,
+                "equity_pct": 0.0,
+                "outcome": "loss"
+              }
+            ]
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 4,
+          "active_trade_count": 4,
+          "profit_factor": 1.25,
+          "expectancy_pct": 2.5,
+          "payoff_ratio": 1.25,
+          "avg_win_pct": 25.0,
+          "avg_loss_pct": -20.0,
+          "cumulative_return_pct": 0.0,
+          "max_drawdown_pct": 20.0,
+          "sharpe_ratio": 0.39,
+          "sortino_ratio": 0.89,
+          "calmar_ratio": null,
+          "best_trade_pct": 25.0,
+          "worst_trade_pct": -20.0,
+          "max_consecutive_wins": 2,
+          "max_consecutive_losses": 2,
+          "exit_reason_breakdown": {
+            "take_profit": 2,
+            "window_end": 2
+          },
+          "equity_curve": [
+            {
+              "index": 1,
+              "date": "2026-03-10",
+              "code": "600519",
+              "return_pct": 25.0,
+              "equity_pct": 25.0,
+              "outcome": "win"
+            },
+            {
+              "index": 2,
+              "date": "2026-03-11",
+              "code": "600519",
+              "return_pct": -20.0,
+              "equity_pct": 0.0,
+              "outcome": "loss"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "calmar_6m",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": 20.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "take_profit",
+          "analysis_date": "2025-01-01",
+          "analysis_history_id": 1,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "loss",
+          "direction_correct": false,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": -10.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "stop_loss",
+          "analysis_date": "2025-07-03",
+          "analysis_history_id": 2,
+          "code": "600519"
+        }
+      ],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.2",
+        "total_evaluations": 2,
+        "completed_count": 2,
+        "insufficient_count": 0,
+        "long_count": 2,
+        "cash_count": 0,
+        "win_count": 1,
+        "loss_count": 1,
+        "neutral_count": 0,
+        "direction_accuracy_pct": 50.0,
+        "win_rate_pct": 50.0,
+        "neutral_rate_pct": 0.0,
+        "avg_stock_return_pct": 0.0,
+        "avg_simulated_return_pct": 5.0,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 2,
+            "win": 1,
+            "loss": 1,
+            "neutral": 0,
+            "win_rate_pct": 50.0
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 2
+          },
+          "first_hit": {
+            "neither": 2
+          },
+          "quant_metrics": {
+            "sample_count": 2,
+            "active_trade_count": 2,
+            "profit_factor": 2.0,
+            "expectancy_pct": 5.0,
+            "payoff_ratio": 2.0,
+            "avg_win_pct": 20.0,
+            "avg_loss_pct": -10.0,
+            "cumulative_return_pct": 8.0,
+            "max_drawdown_pct": 10.0,
+            "sharpe_ratio": 1.18,
+            "sortino_ratio": 3.55,
+            "calmar_ratio": 1.66,
+            "best_trade_pct": 20.0,
+            "worst_trade_pct": -10.0,
+            "max_consecutive_wins": 1,
+            "max_consecutive_losses": 1,
+            "exit_reason_breakdown": {
+              "stop_loss": 1,
+              "take_profit": 1
+            },
+            "equity_curve": [
+              {
+                "index": 1,
+                "date": "2025-01-01",
+                "code": "600519",
+                "return_pct": 20.0,
+                "equity_pct": 20.0,
+                "outcome": "win"
+              },
+              {
+                "index": 2,
+                "date": "2025-07-03",
+                "code": "600519",
+                "return_pct": -10.0,
+                "equity_pct": 8.0,
+                "outcome": "loss"
+              }
+            ]
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 2,
+          "active_trade_count": 2,
+          "profit_factor": 2.0,
+          "expectancy_pct": 5.0,
+          "payoff_ratio": 2.0,
+          "avg_win_pct": 20.0,
+          "avg_loss_pct": -10.0,
+          "cumulative_return_pct": 8.0,
+          "max_drawdown_pct": 10.0,
+          "sharpe_ratio": 1.18,
+          "sortino_ratio": 3.55,
+          "calmar_ratio": 1.66,
+          "best_trade_pct": 20.0,
+          "worst_trade_pct": -10.0,
+          "max_consecutive_wins": 1,
+          "max_consecutive_losses": 1,
+          "exit_reason_breakdown": {
+            "stop_loss": 1,
+            "take_profit": 1
+          },
+          "equity_curve": [
+            {
+              "index": 1,
+              "date": "2025-01-01",
+              "code": "600519",
+              "return_pct": 20.0,
+              "equity_pct": 20.0,
+              "outcome": "win"
+            },
+            {
+              "index": 2,
+              "date": "2025-07-03",
+              "code": "600519",
+              "return_pct": -10.0,
+              "equity_pct": 8.0,
+              "outcome": "loss"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "calmar_2y",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": 20.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "take_profit",
+          "analysis_date": "2024-01-01",
+          "analysis_history_id": 1,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "loss",
+          "direction_correct": false,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": -10.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "stop_loss",
+          "analysis_date": "2026-01-01",
+          "analysis_history_id": 2,
+          "code": "600519"
+        }
+      ],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.2"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.2",
+        "total_evaluations": 2,
+        "completed_count": 2,
+        "insufficient_count": 0,
+        "long_count": 2,
+        "cash_count": 0,
+        "win_count": 1,
+        "loss_count": 1,
+        "neutral_count": 0,
+        "direction_accuracy_pct": 50.0,
+        "win_rate_pct": 50.0,
+        "neutral_rate_pct": 0.0,
+        "avg_stock_return_pct": 0.0,
+        "avg_simulated_return_pct": 5.0,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 2,
+            "win": 1,
+            "loss": 1,
+            "neutral": 0,
+            "win_rate_pct": 50.0
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 2
+          },
+          "first_hit": {
+            "neither": 2
+          },
+          "quant_metrics": {
+            "sample_count": 2,
+            "active_trade_count": 2,
+            "profit_factor": 2.0,
+            "expectancy_pct": 5.0,
+            "payoff_ratio": 2.0,
+            "avg_win_pct": 20.0,
+            "avg_loss_pct": -10.0,
+            "cumulative_return_pct": 8.0,
+            "max_drawdown_pct": 10.0,
+            "sharpe_ratio": 1.18,
+            "sortino_ratio": 3.55,
+            "calmar_ratio": 0.39,
+            "best_trade_pct": 20.0,
+            "worst_trade_pct": -10.0,
+            "max_consecutive_wins": 1,
+            "max_consecutive_losses": 1,
+            "exit_reason_breakdown": {
+              "stop_loss": 1,
+              "take_profit": 1
+            },
+            "equity_curve": [
+              {
+                "index": 1,
+                "date": "2024-01-01",
+                "code": "600519",
+                "return_pct": 20.0,
+                "equity_pct": 20.0,
+                "outcome": "win"
+              },
+              {
+                "index": 2,
+                "date": "2026-01-01",
+                "code": "600519",
+                "return_pct": -10.0,
+                "equity_pct": 8.0,
+                "outcome": "loss"
+              }
+            ]
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 2,
+          "active_trade_count": 2,
+          "profit_factor": 2.0,
+          "expectancy_pct": 5.0,
+          "payoff_ratio": 2.0,
+          "avg_win_pct": 20.0,
+          "avg_loss_pct": -10.0,
+          "cumulative_return_pct": 8.0,
+          "max_drawdown_pct": 10.0,
+          "sharpe_ratio": 1.18,
+          "sortino_ratio": 3.55,
+          "calmar_ratio": 0.39,
+          "best_trade_pct": 20.0,
+          "worst_trade_pct": -10.0,
+          "max_consecutive_wins": 1,
+          "max_consecutive_losses": 1,
+          "exit_reason_breakdown": {
+            "stop_loss": 1,
+            "take_profit": 1
+          },
+          "equity_curve": [
+            {
+              "index": 1,
+              "date": "2024-01-01",
+              "code": "600519",
+              "return_pct": 20.0,
+              "equity_pct": 20.0,
+              "outcome": "win"
+            },
+            {
+              "index": 2,
+              "date": "2026-01-01",
+              "code": "600519",
+              "return_pct": -10.0,
+              "equity_pct": 8.0,
+              "outcome": "loss"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "legacy_v1_sequential",
+      "rows": [
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "win",
+          "direction_correct": true,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": 10.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "window_end",
+          "analysis_date": "2026-01-05",
+          "analysis_history_id": 1,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "cash",
+          "outcome": "neutral",
+          "direction_correct": true,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": 0.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "cash",
+          "analysis_date": "2026-01-06",
+          "analysis_history_id": 2,
+          "code": "600519"
+        },
+        {
+          "eval_status": "completed",
+          "position_recommendation": "long",
+          "outcome": "loss",
+          "direction_correct": false,
+          "stock_return_pct": 0.0,
+          "simulated_return_pct": -4.0,
+          "hit_stop_loss": false,
+          "hit_take_profit": false,
+          "first_hit": "neither",
+          "first_hit_trading_days": null,
+          "operation_advice": "买入",
+          "simulated_exit_reason": "stop_loss",
+          "analysis_date": "2026-01-07",
+          "analysis_history_id": 3,
+          "code": "600519"
+        }
+      ],
+      "params": {
+        "scope": "overall",
+        "code": null,
+        "eval_window_days": 10,
+        "engine_version": "v1.1"
+      },
+      "expected": {
+        "scope": "overall",
+        "code": "__overall__",
+        "eval_window_days": 10,
+        "engine_version": "v1.1",
+        "total_evaluations": 3,
+        "completed_count": 3,
+        "insufficient_count": 0,
+        "long_count": 2,
+        "cash_count": 1,
+        "win_count": 1,
+        "loss_count": 1,
+        "neutral_count": 1,
+        "direction_accuracy_pct": 66.67,
+        "win_rate_pct": 50.0,
+        "neutral_rate_pct": 33.33,
+        "avg_stock_return_pct": 0.0,
+        "avg_simulated_return_pct": 2.0,
+        "stop_loss_trigger_rate": 0.0,
+        "take_profit_trigger_rate": 0.0,
+        "ambiguous_rate": 0.0,
+        "avg_days_to_first_hit": null,
+        "advice_breakdown": {
+          "买入": {
+            "total": 3,
+            "win": 1,
+            "loss": 1,
+            "neutral": 1,
+            "win_rate_pct": 50.0
+          }
+        },
+        "diagnostics": {
+          "eval_status": {
+            "completed": 3
+          },
+          "first_hit": {
+            "neither": 3
+          },
+          "quant_metrics": {
+            "sample_count": 3,
+            "active_trade_count": 2,
+            "profit_factor": 2.5,
+            "expectancy_pct": 2.0,
+            "payoff_ratio": 2.5,
+            "avg_win_pct": 10.0,
+            "avg_loss_pct": -4.0,
+            "cumulative_return_pct": 5.6,
+            "max_drawdown_pct": 4.0,
+            "sharpe_ratio": 1.39,
+            "sortino_ratio": 4.35,
+            "calmar_ratio": null,
+            "best_trade_pct": 10.0,
+            "worst_trade_pct": -4.0,
+            "max_consecutive_wins": 1,
+            "max_consecutive_losses": 1,
+            "exit_reason_breakdown": {
+              "cash": 1,
+              "stop_loss": 1,
+              "window_end": 1
+            },
+            "equity_curve": [
+              {
+                "index": 1,
+                "date": "2026-01-05",
+                "code": "600519",
+                "return_pct": 10.0,
+                "equity_pct": 10.0,
+                "outcome": "win"
+              },
+              {
+                "index": 2,
+                "date": "2026-01-06",
+                "code": "600519",
+                "return_pct": 0.0,
+                "equity_pct": 10.0,
+                "outcome": "neutral"
+              },
+              {
+                "index": 3,
+                "date": "2026-01-07",
+                "code": "600519",
+                "return_pct": -4.0,
+                "equity_pct": 5.6,
+                "outcome": "loss"
+              }
+            ]
+          }
+        },
+        "quant_metrics": {
+          "sample_count": 3,
+          "active_trade_count": 2,
+          "profit_factor": 2.5,
+          "expectancy_pct": 2.0,
+          "payoff_ratio": 2.5,
+          "avg_win_pct": 10.0,
+          "avg_loss_pct": -4.0,
+          "cumulative_return_pct": 5.6,
+          "max_drawdown_pct": 4.0,
+          "sharpe_ratio": 1.39,
+          "sortino_ratio": 4.35,
+          "calmar_ratio": null,
+          "best_trade_pct": 10.0,
+          "worst_trade_pct": -4.0,
+          "max_consecutive_wins": 1,
+          "max_consecutive_losses": 1,
+          "exit_reason_breakdown": {
+            "cash": 1,
+            "stop_loss": 1,
+            "window_end": 1
+          },
+          "equity_curve": [
+            {
+              "index": 1,
+              "date": "2026-01-05",
+              "code": "600519",
+              "return_pct": 10.0,
+              "equity_pct": 10.0,
+              "outcome": "win"
+            },
+            {
+              "index": 2,
+              "date": "2026-01-06",
+              "code": "600519",
+              "return_pct": 0.0,
+              "equity_pct": 10.0,
+              "outcome": "neutral"
+            },
+            {
+              "index": 3,
+              "date": "2026-01-07",
+              "code": "600519",
+              "return_pct": -4.0,
+              "equity_pct": 5.6,
+              "outcome": "loss"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

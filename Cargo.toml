@@ -1,0 +1,134 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/dsa-plugin-api",
+  "crates/dsa-plugin-host",
+  "crates/dsa-service-config",
+  "crates/dsa-service-storage",
+  "crates/dsa-service-jobs",
+  "crates/dsa-service-events",
+  "crates/dsa-service-http",
+  "crates/dsa-service-security",
+  "crates/dsa-service-api",
+  "crates/dsa-service-market-api",
+  "crates/dsa-service-backtest-api",
+  "crates/dsa-service-alert-api",
+  "crates/dsa-service-portfolio-api",
+  "crates/dsa-ui-api",
+  "plugins/market-core",
+  "plugins/market-tencent",
+  "plugins/market-sina",
+  "plugins/market-eastmoney",
+  "plugins/market-stooq",
+  "plugins/market-finnhub",
+  "plugins/market-alphavantage",
+  "plugins/market-tickplus",
+  "plugins/market-tushare",
+  "plugins/market-hithink",
+  "plugins/market-miaoxiang",
+  "plugins/market-tw-institutional",
+  "plugins/market-akshare",
+  "plugins/market-efinance",
+  "plugins/market-yfinance",
+  "plugins/market-longbridge",
+  "plugins/market-tickflow",
+  "plugins/market-baostock",
+  "plugins/market-pytdx",
+  "plugins/market-futu",
+  "plugins/backtest-core",
+  "plugins/alert-core",
+  "plugins/portfolio-core",
+  "plugins/decision-signals",
+  "plugins/analysis-core",
+  "plugins/notify-core",
+  "plugins/llm-core",
+  "plugins/usage-core",
+  "plugins/llm-aihubmix",
+  "plugins/llm-anspire",
+  "plugins/llm-anthropic",
+  "plugins/llm-azure",
+  "plugins/llm-bedrock",
+  "plugins/llm-custom",
+  "plugins/llm-dashscope",
+  "plugins/llm-deepseek",
+  "plugins/llm-gemini",
+  "plugins/llm-local-cli",
+  "plugins/llm-minimax",
+  "plugins/llm-modelflare",
+  "plugins/llm-moonshot",
+  "plugins/llm-ollama",
+  "plugins/llm-openai",
+  "plugins/llm-openrouter",
+  "plugins/llm-requesty",
+  "plugins/llm-siliconflow",
+  "plugins/llm-vertex",
+  "plugins/llm-volcengine",
+  "plugins/llm-x6ai",
+  "plugins/llm-zhipu",
+  "plugins/notify-wecom",
+  "plugins/notify-wechat",
+  "plugins/notify-feishu",
+  "plugins/notify-dingtalk",
+  "plugins/notify-telegram",
+  "plugins/notify-discord",
+  "plugins/notify-slack",
+  "plugins/notify-email",
+  "plugins/notify-custom-webhook",
+  "plugins/notify-astrbot",
+  "plugins/notify-gotify",
+  "plugins/notify-ntfy",
+  "plugins/notify-pushover",
+  "plugins/notify-pushplus",
+  "plugins/notify-serverchan3",
+  "plugins/screening-core",
+  "crates/dsa-service-decision-signals-api",
+  "crates/dsa-service-analysis-api",
+  "crates/dsa-service-notify-api",
+  "crates/dsa-service-llm-api",
+  "crates/dsa-service-usage-api",
+  "crates/dsa-service-screening-api",
+  "server",
+  "xtask",
+]
+exclude = ["ext/dsa-native"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+async-trait = "0.1.92"
+axum = { version = "0.8.9", features = ["json", "query", "multipart"] }
+base64 = "0.22.1"
+chrono = { version = "0.4.46", features = ["serde"] }
+encoding_rs = "0.8.44"
+flate2 = "1.1.11"
+hmac = "0.13.0"
+http-body-util = "0.1.5"
+pbkdf2 = "0.13.0"
+rand = "0.8.8"
+regex = "1.13.2"
+rust_decimal = "1.37.2"
+rusqlite = { version = "0.42.0", features = ["backup", "bundled"] }
+semver = "1.0.28"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.1"
+tempfile = "3.27.0"
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7.20"
+toml = "0.8.23"
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+

@@ -1,0 +1,16 @@
+[package]
+name = "notify-serverchan3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dsa-plugin-api = { path = "../../crates/dsa-plugin-api" }
+dsa-service-http = { path = "../../crates/dsa-service-http" }
+notify-core = { path = "../notify-core" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

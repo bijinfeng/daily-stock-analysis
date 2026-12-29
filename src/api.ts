@@ -1,0 +1,1257 @@
+import { host } from "nsh";
+
+const DEFAULT_API_BASE = "http://127.0.0.1:8000";
+
+export interface ApiErrorBody {
+  error?: string;
+  message?: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface StockQuote {
+  stock_code: string;
+  stock_name: string;
+  current_price: number;
+  change: number;
+  change_percent: number;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  prev_close: number;
+  volume: number;
+  amount: number | null;
+  update_time: string;
+}
+
+export interface KLineBar {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  amount: number | null;
+  change_percent: number | null;
+}
+
+export interface StockHistory {
+  stock_code: string;
+  stock_name: string | null;
+  period: string;
+  data: KLineBar[];
+  price_adjustment: string;
+  ohlc_synthesized: boolean;
+}
+
+export interface MarketSnapshot {
+  quote: StockQuote;
+  history: StockHistory;
+}
+
+function configuredBase(): string {
+  const fromHost = host.available() ? host.params.apiBase : undefined;
+  const fromProcess = typeof process !== "undefined" ? process.env.DSA_API_BASE : undefined;
+  const value = fromHost ?? fromProcess ?? DEFAULT_API_BASE;
+  return String(value).replace(/\/+$/, "");
+}
+
+export function apiBase(): string {
+  return configuredBase();
+}
+
+async function parseError(response: Response): Promise<ApiError> {
+  let body: ApiErrorBody = {};
+  try {
+    body = (await response.json()) as ApiErrorBody;
+  } catch {
+    body = {};
+  }
+  const code = body.error || `http_${response.status}`;
+  const message =
+    body.message ||
+    (response.status === 503
+      ? "行情服务暂时不可用，请确认服务端已启动并配置了可用数据源。"
+      : `请求失败（HTTP ${response.status}）`);
+  return new ApiError(response.status, code, message);
+}
+
+export type HttpMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+
+export interface RequestOptions {
+  method?: HttpMethod;
+  body?: unknown;
+  signal?: AbortSignal;
+}
+
+export async function request<T>(
+  path: string,
+  options: RequestOptions | AbortSignal = {},
+): Promise<T> {
+  const opts: RequestOptions =
+    options instanceof AbortSignal ? { signal: options } : (options as RequestOptions);
+  const method = opts.method ?? "GET";
+  const headers: Record<string, string> = { Accept: "application/json" };
+  let body: string | undefined;
+  if (opts.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(opts.body);
+  }
+  const response = await fetch(`${apiBase()}${path}`, {
+    method,
+    headers,
+    body,
+    signal: opts.signal,
+    credentials: "include",
+  });
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+export const getJson = <T>(path: string, signal?: AbortSignal): Promise<T> =>
+  request<T>(path, signal ? { signal } : {});
+
+export const postJson = <T>(path: string, body?: unknown): Promise<T> =>
+  request<T>(path, { method: "POST", body });
+
+export const patchJson = <T>(path: string, body?: unknown): Promise<T> =>
+  request<T>(path, { method: "PATCH", body });
+
+export const putJson = <T>(path: string, body?: unknown): Promise<T> =>
+  request<T>(path, { method: "PUT", body });
+
+export const deleteJson = <T>(path: string): Promise<T> =>
+  request<T>(path, { method: "DELETE" });
+
+export function fetchQuote(code: string, signal?: AbortSignal): Promise<StockQuote> {
+  return request<StockQuote>(
+    `/api/v1/stocks/${encodeURIComponent(code.trim())}/quote`,
+    signal,
+  );
+}
+
+export function fetchHistory(
+  code: string,
+  days: number,
+  signal?: AbortSignal,
+): Promise<StockHistory> {
+  return request<StockHistory>(
+    `/api/v1/stocks/${encodeURIComponent(code.trim())}/history?period=daily&days=${days}`,
+    signal,
+  );
+}
+
+export async function fetchMarketSnapshot(
+  code: string,
+  days: number,
+  signal?: AbortSignal,
+): Promise<MarketSnapshot> {
+  const [quote, history] = await Promise.all([
+    fetchQuote(code, signal),
+    fetchHistory(code, days, signal),
+  ]);
+  return { quote, history };
+}
+
+// ---------------------------------------------------------------------------
+// 通用分页
+// ---------------------------------------------------------------------------
+
+export interface Page<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+function query(params: Record<string, string | number | boolean | undefined | null>): string {
+  const parts: string[] = [];
+  for (const key of Object.keys(params)) {
+    const value = params[key];
+    if (value === undefined || value === null || value === "") continue;
+    parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+  }
+  return parts.length ? `?${parts.join("&")}` : "";
+}
+
+// ---------------------------------------------------------------------------
+// 认证 / 宿主
+// ---------------------------------------------------------------------------
+
+export interface AuthStatus {
+  authEnabled: boolean;
+  loggedIn: boolean;
+  passwordSet: boolean;
+  passwordChangeable: boolean;
+  setupState: string;
+}
+
+export function fetchAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
+  return getJson<AuthStatus>("/api/auth/status", signal);
+}
+
+export function login(password: string): Promise<{ ok: boolean; authEnabled: boolean }> {
+  return postJson("/api/auth/login", { password });
+}
+
+export function logout(): Promise<{ ok: boolean }> {
+  return postJson("/api/auth/logout");
+}
+
+export interface PluginStatus {
+  id: string;
+  name: string;
+  version: string;
+  state: "registered" | "disabled" | "initialized" | "running" | "stopped" | "failed" | { failed: string };
+  enabled: boolean;
+  capabilities: string[];
+  requires: string[];
+  provides: string[];
+}
+
+export interface HostReport {
+  statuses: PluginStatus[];
+  startup_order: string[];
+}
+
+export function fetchPlugins(signal?: AbortSignal): Promise<HostReport> {
+  return getJson<HostReport>("/api/v1/plugins", signal);
+}
+
+export interface Health {
+  status: string;
+  timestamp: string;
+  version: string;
+  uptime_seconds: number;
+}
+
+export function fetchHealth(signal?: AbortSignal): Promise<Health> {
+  return getJson<Health>("/api/health", signal);
+}
+
+// ---------------------------------------------------------------------------
+// 提醒
+// ---------------------------------------------------------------------------
+
+export interface AlertRule {
+  id: number;
+  name: string;
+  target_scope: string;
+  target: string;
+  alert_type: string;
+  parameters: Record<string, unknown>;
+  severity: string;
+  enabled: boolean;
+  source: string;
+  cooldown_policy: Record<string, unknown> | null;
+  notification_policy: Record<string, unknown> | null;
+  last_triggered_at: string | null;
+  cooldown_until: string | null;
+  cooldown_active: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AlertRuleInput {
+  name?: string;
+  target_scope?: string;
+  target?: string;
+  alert_type?: string;
+  parameters?: Record<string, unknown>;
+  severity?: string;
+  enabled?: boolean;
+  cooldown_policy?: Record<string, unknown> | null;
+  notification_policy?: Record<string, unknown> | null;
+}
+
+export interface AlertTrigger {
+  id: number;
+  rule_id: number | null;
+  target: string;
+  observed_value: number | null;
+  threshold: number | null;
+  reason: string | null;
+  data_source: string | null;
+  data_timestamp: string | null;
+  triggered_at: string | null;
+  status: string;
+  diagnostics: string | null;
+}
+
+export interface AlertNotification {
+  id: number;
+  trigger_id: number | null;
+  channel: string;
+  attempt: number;
+  success: boolean;
+  error_code: string | null;
+  retryable: boolean;
+  latency_ms: number | null;
+  diagnostics: string | null;
+  created_at: string | null;
+}
+
+export function fetchAlertRules(
+  params: { enabled?: boolean; alert_type?: string; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+): Promise<Page<AlertRule>> {
+  return getJson<Page<AlertRule>>(`/api/v1/alerts/rules${query(params)}`, signal);
+}
+
+export function createAlertRule(input: AlertRuleInput): Promise<AlertRule> {
+  return postJson<AlertRule>("/api/v1/alerts/rules", input);
+}
+
+export function updateAlertRule(ruleId: number, patch: AlertRuleInput): Promise<AlertRule> {
+  return patchJson<AlertRule>(`/api/v1/alerts/rules/${ruleId}`, patch);
+}
+
+export function deleteAlertRule(ruleId: number): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(`/api/v1/alerts/rules/${ruleId}`);
+}
+
+export function setAlertRuleEnabled(ruleId: number, enabled: boolean): Promise<AlertRule> {
+  return postJson<AlertRule>(
+    `/api/v1/alerts/rules/${ruleId}/${enabled ? "enable" : "disable"}`,
+  );
+}
+
+export function testAlertRule(ruleId: number, context?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return postJson<Record<string, unknown>>(
+    `/api/v1/alerts/rules/${ruleId}/test`,
+    context,
+  );
+}
+
+export function fetchAlertTriggers(
+  params: { rule_id?: number; target?: string; status?: string; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+): Promise<Page<AlertTrigger>> {
+  return getJson<Page<AlertTrigger>>(`/api/v1/alerts/triggers${query(params)}`, signal);
+}
+
+export function fetchAlertNotifications(
+  params: { trigger_id?: number; channel?: string; success?: boolean; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+): Promise<Page<AlertNotification>> {
+  return getJson<Page<AlertNotification>>(`/api/v1/alerts/notifications${query(params)}`, signal);
+}
+
+// ---------------------------------------------------------------------------
+// 组合
+// ---------------------------------------------------------------------------
+
+export interface PortfolioAccount {
+  id: number;
+  owner_id: string | null;
+  name: string;
+  broker: string | null;
+  market: string;
+  base_currency: string;
+  is_active: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface PortfolioPosition {
+  symbol: string;
+  market: string;
+  currency: string;
+  quantity: number;
+  avg_cost: number;
+  total_cost: number;
+  last_price: number;
+  market_value_base: number;
+  unrealized_pnl_base: number;
+  unrealized_pnl_pct: number | null;
+  valuation_currency: string;
+  price_source: string;
+  price_date: string | null;
+  price_stale: boolean;
+  price_available: boolean;
+}
+
+export interface AccountSnapshot {
+  account_id: number;
+  account_name: string;
+  owner_id: string | null;
+  broker: string | null;
+  market: string;
+  base_currency: string;
+  as_of: string;
+  cost_method: string;
+  total_cash: number;
+  total_market_value: number;
+  total_equity: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  fee_total: number;
+  tax_total: number;
+  fx_stale: boolean;
+  positions: PortfolioPosition[];
+}
+
+export interface PortfolioSnapshot {
+  as_of: string;
+  cost_method: string;
+  currency: string;
+  account_count: number;
+  total_cash: number;
+  total_market_value: number;
+  total_equity: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  fee_total: number;
+  tax_total: number;
+  fx_stale: boolean;
+  data_quality: string;
+  limitations: string[];
+  accounts: AccountSnapshot[];
+}
+
+export interface RiskReport {
+  as_of: string;
+  account_id: number | null;
+  cost_method: string;
+  currency: string;
+  thresholds: Record<string, number>;
+  concentration: Record<string, unknown>;
+  drawdown: Record<string, unknown>;
+  stop_loss: Record<string, unknown>;
+}
+
+export interface PortfolioTrade {
+  id: number;
+  account_id: number;
+  trade_uid: string | null;
+  symbol: string;
+  market: string;
+  currency: string;
+  trade_date: string;
+  side: string;
+  quantity: number;
+  price: number;
+  fee: number;
+  tax: number;
+  note: string | null;
+  created_at: string | null;
+}
+
+export interface PortfolioTradeInput {
+  account_id: number;
+  symbol: string;
+  trade_date: string;
+  side: string;
+  quantity: number;
+  price: number;
+  fee?: number;
+  tax?: number;
+  market?: string;
+  currency?: string;
+  trade_uid?: string;
+  note?: string;
+}
+
+export interface CashEntry {
+  id: number;
+  account_id: number;
+  event_date: string;
+  direction: string;
+  amount: number;
+  currency: string;
+  note: string | null;
+  source_uid: string | null;
+  created_at: string | null;
+}
+
+export interface CorporateAction {
+  id: number;
+  account_id: number;
+  symbol: string;
+  market: string;
+  currency: string;
+  effective_date: string;
+  action_type: string;
+  cash_dividend_per_share: number | null;
+  split_ratio: number | null;
+  note: string | null;
+  created_at: string | null;
+}
+
+export interface CsvBroker {
+  broker: string;
+  aliases: string[];
+  display_name: string | null;
+}
+
+export interface CsvImportRecord {
+  trade_date: string;
+  symbol: string;
+  side: string;
+  quantity: number;
+  price: number;
+  fee: number;
+  tax: number;
+  trade_uid: string | null;
+  dedup_hash: string;
+  currency: string | null;
+}
+
+export interface CsvParseResult {
+  broker: string;
+  record_count: number;
+  skipped_count: number;
+  error_count: number;
+  records: CsvImportRecord[];
+  errors: string[];
+}
+
+export interface CsvCommitResult {
+  account_id: number;
+  record_count: number;
+  inserted_count: number;
+  duplicate_count: number;
+  failed_count: number;
+  dry_run: boolean;
+  errors: string[];
+}
+
+export function fetchPortfolioAccounts(signal?: AbortSignal): Promise<{ accounts: PortfolioAccount[] }> {
+  return getJson<{ accounts: PortfolioAccount[] }>("/api/v1/portfolio/accounts", signal);
+}
+
+export function createPortfolioAccount(input: {
+  name?: string;
+  broker?: string;
+  market?: string;
+  base_currency?: string;
+  owner_id?: string;
+}): Promise<PortfolioAccount> {
+  return postJson<PortfolioAccount>("/api/v1/portfolio/accounts", input);
+}
+
+export function fetchPortfolioSnapshot(
+  params: { account_id?: number; as_of?: string; cost_method?: "fifo" | "avg" } = {},
+  signal?: AbortSignal,
+): Promise<PortfolioSnapshot> {
+  return getJson<PortfolioSnapshot>(`/api/v1/portfolio/snapshot${query(params)}`, signal);
+}
+
+export function fetchPortfolioRisk(
+  params: { account_id?: number; as_of?: string; cost_method?: "fifo" | "avg" } = {},
+  signal?: AbortSignal,
+): Promise<RiskReport> {
+  return getJson<RiskReport>(`/api/v1/portfolio/risk${query(params)}`, signal);
+}
+
+export function fetchPortfolioTrades(
+  params: { account_id?: number; side?: string; symbol?: string; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+): Promise<Page<PortfolioTrade>> {
+  return getJson<Page<PortfolioTrade>>(`/api/v1/portfolio/trades${query(params)}`, signal);
+}
+
+export function createPortfolioTrade(input: PortfolioTradeInput): Promise<{ id: number }> {
+  return postJson<{ id: number }>("/api/v1/portfolio/trades", input);
+}
+
+export function deletePortfolioTrade(tradeId: number): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(`/api/v1/portfolio/trades/${tradeId}`);
+}
+
+export function fetchCashLedger(
+  params: { account_id?: number; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+): Promise<Page<CashEntry>> {
+  return getJson<Page<CashEntry>>(`/api/v1/portfolio/cash-ledger${query(params)}`, signal);
+}
+
+export function fetchCorporateActions(
+  params: { account_id?: number; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+): Promise<Page<CorporateAction>> {
+  return getJson<Page<CorporateAction>>(`/api/v1/portfolio/corporate-actions${query(params)}`, signal);
+}
+
+export function createCashEntry(input: {
+  account_id: number;
+  event_date: string;
+  direction: string;
+  amount: number;
+  currency?: string;
+  note?: string;
+}): Promise<{ id: number }> {
+  return postJson<{ id: number }>("/api/v1/portfolio/cash-ledger", input);
+}
+
+export function deleteCashEntry(entryId: number): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(`/api/v1/portfolio/cash-ledger/${entryId}`);
+}
+
+export function createCorporateAction(input: {
+  account_id: number;
+  symbol: string;
+  effective_date: string;
+  action_type: string;
+  market?: string;
+  currency?: string;
+  cash_dividend_per_share?: number;
+  split_ratio?: number;
+  note?: string;
+}): Promise<{ id: number }> {
+  return postJson<{ id: number }>("/api/v1/portfolio/corporate-actions", input);
+}
+
+export function deleteCorporateAction(actionId: number): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(`/api/v1/portfolio/corporate-actions/${actionId}`);
+}
+
+export function fetchCsvBrokers(signal?: AbortSignal): Promise<{ brokers: CsvBroker[] }> {
+  return getJson<{ brokers: CsvBroker[] }>("/api/v1/portfolio/imports/csv/brokers", signal);
+}
+
+export function parseCsvImport(input: {
+  broker: string;
+  content_base64: string;
+}): Promise<CsvParseResult> {
+  return postJson<CsvParseResult>("/api/v1/portfolio/imports/csv/parse-json", input);
+}
+
+export function commitCsvImport(input: {
+  broker: string;
+  content_base64: string;
+  account_id: number;
+  dry_run: boolean;
+}): Promise<CsvCommitResult> {
+  return postJson<CsvCommitResult>("/api/v1/portfolio/imports/csv/commit-json", input);
+}
+
+// ---------------------------------------------------------------------------
+// 回测
+// ---------------------------------------------------------------------------
+
+export interface BacktestSummary {
+  scope: string;
+  code: string | null;
+  eval_window_days: number;
+  engine_version: string;
+  total_evaluations: number;
+  completed_count: number;
+  insufficient_count: number;
+  long_count: number;
+  cash_count: number;
+  win_count: number;
+  loss_count: number;
+  neutral_count: number;
+  direction_accuracy_pct: number | null;
+  win_rate_pct: number | null;
+  neutral_rate_pct: number | null;
+  avg_stock_return_pct: number | null;
+  avg_simulated_return_pct: number | null;
+  stop_loss_trigger_rate: number | null;
+  take_profit_trigger_rate: number | null;
+  ambiguous_rate?: number | null;
+}
+
+export interface BacktestResultItem {
+  analysis_history_id: number;
+  analysis_query_id: string | null;
+  analysis_created_at: string | null;
+  code: string;
+  stock_name: string | null;
+  analysis_date: string | null;
+  eval_window_days: number;
+  engine_version: string;
+  eval_status: string;
+  evaluated_at: string | null;
+  operation_advice: string | null;
+  position_recommendation: string | null;
+  start_price: number | null;
+  end_close: number | null;
+  max_high: number | null;
+  min_low: number | null;
+  stock_return_pct: number | null;
+  actual_return_pct: number | null;
+  actual_movement: string | null;
+  direction_expected: string | null;
+  direction_correct: boolean | null;
+  outcome: string | null;
+  stop_loss: number | null;
+  take_profit: number | null;
+  hit_stop_loss: boolean | null;
+  hit_take_profit: boolean | null;
+  first_hit: string | null;
+  first_hit_date: string | null;
+  first_hit_trading_days: number | null;
+  simulated_entry_price: number | null;
+  simulated_exit_price: number | null;
+  simulated_exit_reason: string | null;
+  simulated_return_pct: number | null;
+}
+
+export interface BacktestResultPage {
+  total: number;
+  page: number;
+  limit: number;
+  items: BacktestResultItem[];
+}
+
+export interface BacktestRunStats {
+  processed: number;
+  saved: number;
+  completed: number;
+  insufficient: number;
+  errors: number;
+  applied_eval_window_days: number;
+  message: string | null;
+  diagnostics: Record<string, unknown>;
+}
+
+export interface BacktestStrategy {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface ParameterizedBacktestParams {
+  strategy: string;
+  fast_period: number;
+  slow_period: number;
+  rsi_period: number;
+  rsi_buy_below: number;
+  rsi_sell_above: number;
+  initial_cash: number;
+  commission_bps: number;
+  slippage_bps: number;
+  position_pct: number;
+  risk_free_rate_pct: number;
+  symbol: string;
+}
+
+export interface ParameterizedBar {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface ParameterizedTrade {
+  entry_date: string;
+  exit_date: string;
+  entry_price: number;
+  exit_price: number;
+  quantity: number;
+  pnl: number;
+  return_pct: number;
+  holding_days: number;
+  exit_reason: string;
+}
+
+export interface EquityPoint {
+  date: string;
+  equity: number;
+  benchmark: number;
+  drawdown_pct: number;
+}
+
+export interface BacktestAssumption {
+  key: string;
+  value: string;
+}
+
+export interface ParameterizedResult {
+  symbol: string;
+  strategy: string;
+  start_date: string | null;
+  end_date: string | null;
+  params: ParameterizedBacktestParams;
+  initial_cash: number;
+  final_equity: number;
+  total_return_pct: number;
+  annualized_return_pct: number;
+  benchmark_return_pct: number;
+  excess_return_pct: number;
+  max_drawdown_pct: number;
+  sharpe_ratio: number | null;
+  sortino_ratio: number | null;
+  calmar_ratio: number | null;
+  volatility_pct: number;
+  win_rate_pct: number | null;
+  profit_factor: number | null;
+  trade_count: number;
+  trades: ParameterizedTrade[];
+  equity_curve: EquityPoint[];
+  monthly_returns: Record<string, number>;
+  assumptions: BacktestAssumption[];
+  warnings: string[];
+}
+
+export function fetchBacktestResults(
+  params: {
+    code?: string;
+    eval_window_days?: number;
+    analysis_date_from?: string;
+    analysis_date_to?: string;
+    page?: number;
+    limit?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<BacktestResultPage> {
+  return getJson<BacktestResultPage>(`/api/v1/backtest/results${query(params)}`, signal);
+}
+
+export function runBacktest(input: Record<string, unknown>): Promise<BacktestRunStats> {
+  return postJson<BacktestRunStats>("/api/v1/backtest/run", input);
+}
+
+export function fetchBacktestPerformance(
+  params: { eval_window_days?: number; engine_version?: string } = {},
+  signal?: AbortSignal,
+): Promise<BacktestSummary> {
+  return getJson<BacktestSummary>(`/api/v1/backtest/performance${query(params)}`, signal);
+}
+
+export function fetchBacktestStrategies(signal?: AbortSignal): Promise<{ strategies: BacktestStrategy[] }> {
+  return getJson<{ strategies: BacktestStrategy[] }>("/api/v1/backtest/strategies", signal);
+}
+
+export function fetchBacktestStockPerformance(
+  code: string,
+  params: { eval_window_days?: number; engine_version?: string } = {},
+  signal?: AbortSignal,
+): Promise<BacktestSummary> {
+  return getJson<BacktestSummary>(
+    `/api/v1/backtest/performance/${encodeURIComponent(code.trim())}${query(params)}`,
+    signal,
+  );
+}
+
+export function runParameterizedBacktest(input: {
+  bars: ParameterizedBar[];
+  params: Partial<ParameterizedBacktestParams>;
+}): Promise<ParameterizedResult> {
+  return postJson<ParameterizedResult>("/api/v1/backtest/parameterized", input);
+}
+
+// ---------------------------------------------------------------------------
+// 决策信号
+// ---------------------------------------------------------------------------
+
+export interface DecisionSignal {
+  id: number;
+  stock_code: string;
+  stock_name: string | null;
+  market: string;
+  source_type: string;
+  source_agent: string | null;
+  source_report_id: number | null;
+  trace_id: string | null;
+  decision_profile: string | null;
+  market_phase: string | null;
+  trigger_source: string;
+  action: string;
+  action_label: string | null;
+  confidence: number | null;
+  score: number | null;
+  horizon: string | null;
+  entry_low: number | null;
+  entry_high: number | null;
+  stop_loss: number | null;
+  target_price: number | null;
+  invalidation: string | null;
+  watch_conditions: string | null;
+  reason: string | null;
+  risk_summary: string | null;
+  catalyst_summary: string | null;
+  evidence: Record<string, unknown> | null;
+  data_quality_summary: Record<string, unknown> | null;
+  plan_quality: string;
+  status: string;
+  expires_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  metadata: Record<string, unknown> | null;
+}
+
+export interface SignalOutcome {
+  id: number;
+  signal_id: number;
+  horizon: string;
+  engine_version: string;
+  eval_status: string;
+  outcome: string | null;
+  direction_expected: string | null;
+  direction_correct: boolean | null;
+  unable_reason: string | null;
+  anchor_date: string | null;
+  eval_window_days: number | null;
+  start_price: number | null;
+  end_close: number | null;
+  max_high: number | null;
+  min_low: number | null;
+  stock_return_pct: number | null;
+  action: string | null;
+  market: string | null;
+  market_phase: string | null;
+  source_type: string | null;
+  source_agent: string | null;
+  plan_quality: string | null;
+}
+
+export interface SignalFeedback {
+  signal_id: number;
+  feedback_value: string | null;
+  reason_code: string | null;
+  note: string | null;
+  source: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface SignalReview {
+  stock_code: string;
+  scope: string;
+  sample_size: number;
+  completed: number;
+  hit_rate_pct: number | null;
+  avg_return_pct: number | null;
+  common_miss_reasons: string[];
+  confidence_adjustment: string;
+  notes: string;
+}
+
+export function fetchDecisionSignals(
+  params: {
+    stock_code?: string;
+    market?: string;
+    action?: string;
+    status?: string;
+    page?: number;
+    page_size?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<Page<DecisionSignal>> {
+  return getJson<Page<DecisionSignal>>(`/api/v1/decision-signals${query(params)}`, signal);
+}
+
+export function fetchDecisionSignal(signalId: number, signal?: AbortSignal): Promise<DecisionSignal> {
+  return getJson<DecisionSignal>(`/api/v1/decision-signals/${signalId}`, signal);
+}
+
+export function createDecisionSignal(input: Record<string, unknown>): Promise<{ item: DecisionSignal; created: boolean }> {
+  return postJson("/api/v1/decision-signals", input);
+}
+
+export function updateDecisionSignalStatus(signalId: number, status: string): Promise<DecisionSignal> {
+  return patchJson<DecisionSignal>(`/api/v1/decision-signals/${signalId}/status`, { status });
+}
+
+export function fetchSignalFeedback(signalId: number, signal?: AbortSignal): Promise<SignalFeedback> {
+  return getJson<SignalFeedback>(`/api/v1/decision-signals/${signalId}/feedback`, signal);
+}
+
+export function putSignalFeedback(
+  signalId: number,
+  input: { feedback_value?: string; reason_code?: string; note?: string },
+): Promise<SignalFeedback> {
+  return putJson<SignalFeedback>(`/api/v1/decision-signals/${signalId}/feedback`, input);
+}
+
+export function fetchSignalOutcomes(
+  params: { signal_id?: number; horizon?: string; outcome?: string; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+): Promise<Page<SignalOutcome>> {
+  return getJson<Page<SignalOutcome>>(`/api/v1/decision-signals/outcomes${query(params)}`, signal);
+}
+
+export function fetchOutcomeStats(
+  params: { horizons?: string; engine_version?: string; statuses?: string } = {},
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  return getJson<Record<string, unknown>>(`/api/v1/decision-signals/outcomes/stats${query(params)}`, signal);
+}
+
+export function fetchStockReview(stockCode: string, signal?: AbortSignal): Promise<SignalReview> {
+  return getJson<SignalReview>(
+    `/api/v1/decision-signals/stocks/${encodeURIComponent(stockCode)}/review`,
+    signal,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 分析历史 / 市场情绪（analysis-core）
+// ---------------------------------------------------------------------------
+
+export interface HistoryItem {
+  id: number | null;
+  query_id: string;
+  stock_code: string;
+  stock_name: string | null;
+  report_type: string | null;
+  region: string | null;
+  trend_prediction: string | null;
+  analysis_summary: string | null;
+  sentiment_score: number | null;
+  operation_advice: string | null;
+  action: string | null;
+  action_label: string | null;
+  current_price: number | null;
+  change_pct: number | null;
+  volume_ratio: number | null;
+  turnover_rate: number | null;
+  model_used: string | null;
+  created_at: string | null;
+  asset_type: string | null;
+}
+
+export interface HistoryList {
+  total: number;
+  page: number;
+  limit: number;
+  items: HistoryItem[];
+}
+
+export function fetchAnalysisHistory(
+  params: {
+    stock_code?: string;
+    report_type?: string;
+    start_date?: string;
+    end_date?: string;
+    page?: number;
+    limit?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<HistoryList> {
+  return getJson<HistoryList>(`/api/v1/history${query(params)}`, signal);
+}
+
+export function fetchHistoryMarkdown(recordId: number | string, signal?: AbortSignal): Promise<{ content: string }> {
+  return getJson<{ content: string }>(`/api/v1/history/${recordId}/markdown`, signal);
+}
+
+export function deleteAnalysisHistory(recordId: number | string): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(`/api/v1/history/${recordId}`);
+}
+
+// ---------------------------------------------------------------------------
+// 智能选股（screening-core）
+// ---------------------------------------------------------------------------
+
+export interface ScreeningStrategyStyle {
+  risk_profile: string;
+  holding_period: string;
+  execution_style: string;
+  market_regime: string;
+  capital_profile: string;
+  ui_badge: string;
+}
+
+export interface ScreeningStrategyInfo {
+  name: string;
+  display_name: string;
+  description: string;
+  version: string;
+  category: string;
+  tags: string[];
+  market_scope: string[];
+  analysis_skills: string[];
+  requires_daily_features: boolean;
+  data_requirements: string[];
+  required_snapshot_fields: string[];
+  required_daily_fields: string[];
+  active_filters: string[];
+  factor_weights: [string, number][];
+  profile_keys: Record<string, string[]>;
+  style: ScreeningStrategyStyle;
+}
+
+export interface ScreeningFactorScores {
+  [factor: string]: number;
+}
+
+export interface ScreeningPick {
+  rank: number;
+  code: string;
+  name: string;
+  final_score: number;
+  screen_score: number;
+  llm_score: number | null;
+  ranking_reason: string;
+  risk_summary: string;
+  price: number;
+  change_pct: number;
+  amount: number;
+  total_mv: number | null;
+  turnover_rate: number | null;
+  volume_ratio: number | null;
+  pe_ratio: number | null;
+  pb_ratio: number | null;
+  industry: string;
+  concepts: string;
+  risk_score: number | null;
+  risk_level: string;
+  risk_penalty: number;
+  risk_flags: string[];
+  excluded_by_risk: boolean;
+  portfolio_penalty: number;
+  portfolio_flags: string[];
+  post_analysis_status: Record<string, string>;
+  post_analysis_summaries: Record<string, string>;
+  post_analysis_score_deltas: Record<string, number>;
+  post_analysis_tags: string[];
+  factor_scores: ScreeningFactorScores;
+  industry_heat_score: number | null;
+  concept_heat_score: number | null;
+  board_heat_state: string;
+  board_heat_summary: string;
+  macd_status: string;
+  rsi_status: string;
+  volume_ratio_20d: number | null;
+  daily_quality_score: number | null;
+  daily_quality_flags: string;
+  daily_source: string;
+  llm_confidence: number | null;
+  llm_sector: string;
+  llm_theme: string;
+  llm_thesis: string;
+  llm_risks: string[];
+  llm_catalysts: string[];
+}
+
+export interface ScreeningResult {
+  strategy: string;
+  market: string;
+  strategy_version: string;
+  strategy_category: string;
+  analysis_skills: string[];
+  effective_factor_weights: [string, number][];
+  snapshot_count: number;
+  after_filter_count: number;
+  picks: ScreeningPick[];
+  run_id: string;
+  llm_ranked: boolean;
+  ranking_mode: string;
+  degradation: string[];
+  snapshot_source: string;
+  source_errors: string[];
+  post_analyzers: string[];
+  daily_enriched: boolean;
+  daily_enrich_count: number;
+  risk_enabled: boolean;
+  portfolio_diversity_enabled: boolean;
+  portfolio_concentration_notes: string[];
+  result_variant_applied: boolean;
+  result_variant_pool_size: number;
+  result_variant_rotated_slots: number;
+}
+
+export interface ScreeningCheckItem {
+  filter: string;
+  field: string;
+  source_field: string | null;
+  threshold: unknown;
+  current_value: unknown;
+  status: string;
+  passed: boolean | null;
+  missing_reason: string | null;
+}
+
+export interface ScreeningCheckResult {
+  strategy: string;
+  strategy_version: string;
+  market: string;
+  provenance: string;
+  passed: boolean;
+  checks: ScreeningCheckItem[];
+}
+
+export interface ScreeningRunSummary {
+  run_id: string;
+  strategy: string;
+  market: string;
+  snapshot_count: number | null;
+  after_filter_count: number | null;
+  candidate_count: number;
+  created_at: string;
+}
+
+export interface ScreeningRunDetail {
+  run_id: string;
+  strategy: string;
+  market: string;
+  snapshot_source: string | null;
+  snapshot_count: number | null;
+  after_filter_count: number | null;
+  candidate_count: number;
+  llm_ranked: boolean | null;
+  daily_enriched: boolean | null;
+  created_at: string;
+  result: ScreeningResult | null;
+}
+
+export function fetchScreeningStrategies(signal?: AbortSignal): Promise<{ strategies: ScreeningStrategyInfo[] }> {
+  return getJson<{ strategies: ScreeningStrategyInfo[] }>("/api/v1/screening/strategies", signal);
+}
+
+export function checkScreeningHardFilters(input: {
+  strategy?: string;
+  market: string;
+  snapshot: Record<string, unknown>;
+}): Promise<ScreeningCheckResult> {
+  return postJson<ScreeningCheckResult>("/api/v1/screening/screen/check", input);
+}
+
+export function runScreening(input: {
+  strategy: string;
+  market: string;
+  max_results?: number;
+  variant_seed?: string;
+  rows: Record<string, unknown>[];
+  post_analyzers?: string[];
+  risk_enabled?: boolean;
+  portfolio_diversity_enabled?: boolean;
+}): Promise<ScreeningResult> {
+  return postJson<ScreeningResult>("/api/v1/screening/screen", input);
+}
+
+export function fetchScreeningHistory(
+  params: { limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<{ runs: ScreeningRunSummary[] }> {
+  return getJson<{ runs: ScreeningRunSummary[] }>(`/api/v1/screening/history${query(params)}`, signal);
+}
+
+export function fetchScreeningRun(runId: string, signal?: AbortSignal): Promise<ScreeningRunDetail> {
+  return getJson<ScreeningRunDetail>(`/api/v1/screening/history/${encodeURIComponent(runId)}`, signal);
+}
+
+// ---------------------------------------------------------------------------
+// 错误工具
+// ---------------------------------------------------------------------------
+
+export function isServiceUnavailable(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 503 || error.code === "service_unavailable");
+}
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof ApiError) return error.message;
+  if (error instanceof Error) return error.message;
+  return "请求失败";
+}

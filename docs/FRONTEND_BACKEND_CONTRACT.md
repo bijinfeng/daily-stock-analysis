@@ -1,0 +1,179 @@
+# 前后端接口契约（TSX ⇄ Rust Axum）
+
+本文件是界面插件与 Rust 插件并行开发的唯一接口依据。界面只通过
+`src/api.ts` 里的统一 `request()` 访问服务端，不直接 `fetch`，不读写本地
+SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数为
+`snake_case`；`/api/auth/status` 与 `/api/plugins` 为 `camelCase`）。
+
+## 通用约定
+
+- Base URL：`DSA_API_BASE`（或 `host.params.apiBase`），默认 `http://127.0.0.1:8000`。
+- 认证：cookie `dsa_session`；浏览器端 `fetch` 使用 `credentials: "same-origin"`
+  （同源）或 `"include"`（跨端口开发）。
+- 成功响应：`200`/`201` + JSON。
+- 错误响应：统一 `{ "error": "<code>", "message": "<可读信息>" }`；
+  `validation_error`、`unsupported_alert_type`、`service_unavailable`、
+  `unauthorized`、`not_found`、`unprocessable` 为常见 code。
+- 插件禁用语义：服务端返回 `503` + `{"error":"service_unavailable"}`。
+  页面必须把 503 渲染为「该功能插件已禁用」降级态，而不是崩溃或空表。
+- 分页：`page` (>=1), `page_size`/`limit` (1..=100)，响应包含
+  `{ items, total, page, page_size }`。
+- `Alert` 接口的字段为 snake_case；`plugins` 上报为 camelCase。
+
+## 系统 / 宿主
+
+| 方法 | 路径 | 说明 | 响应要点 |
+| --- | --- | --- | --- |
+| GET | `/api/health` | 健康检查，公开 | `{status,timestamp,version,uptime_seconds}` |
+| GET | `/api/auth/status` | 登录状态，公开 | `{authEnabled,loggedIn,passwordSet,passwordChangeable,setupState}` |
+| POST | `/api/auth/login` | `{password}`，公开 | `{ok,authEnabled}` + `Set-Cookie` |
+| POST | `/api/auth/logout` | 退出，公开 | `{ok}` |
+| GET | `/api/v1/plugins` | 插件宿主报告 | `{statuses:[PluginStatus],startup_order}` |
+| GET | `/api/v1/ui/manifest` | 页面/导航贡献 | `{navigation:[...],pages:[...]}` |
+
+`PluginStatus`：`{id,name,version,state,enabled,capabilities,requires,provides}`。
+`state` 为 `registered|disabled|initialized|running|stopped|failed`（失败带信息）。
+插件中心启用/禁用目前只读展示；写操作接口尚未提供（阶段 5 接入）。
+
+## 行情（阶段 2 已通）
+
+| 方法 | 路径 | 响应要点 |
+| --- | --- | --- |
+| GET | `/api/v1/stocks/{code}/quote` | `StockQuote`（`stock_code,stock_name,current_price,change,change_percent,open,high,low,prev_close,volume,amount,update_time`） |
+| GET | `/api/v1/stocks/{code}/history?period=daily&days=N` | `StockHistory`（`stock_code,stock_name,period,price_adjustment,ohlc_synthesized,data:[KLineBar]`） |
+
+## 分析 / 历史 / 市场情绪（`analysis-core`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/history` | 分页历史报告：`?stock_code&report_type&start_date&end_date&page&limit` |
+| GET | `/api/v1/history/{record_id}` | 报告详情（`AnalysisReport`） |
+| GET | `/api/v1/history/{record_id}/markdown` | `{content}` Markdown |
+| GET | `/api/v1/history/{record_id}/diagnostics` | 诊断数据 |
+| GET | `/api/v1/history/comparison/{stock_code}` | 历史对比 |
+| GET | `/api/v1/history/stocks` | 某股票历史列表 |
+| GET | `/api/v1/history/daily` | 日报历史 |
+| DELETE | `/api/v1/history/{record_id}` | 删除单条 |
+| DELETE | `/api/v1/history/by-code/{stock_code}` | 按股票删除 |
+| GET | `/api/v1/market-sentiment/snapshots` | 情绪快照列表 |
+| POST | `/api/v1/market-sentiment/snapshots` | 创建快照 |
+| GET | `/api/v1/market-sentiment/snapshots/{trade_date}` | 指定日快照 |
+| GET | `/api/v1/market-sentiment/trend` | 情绪趋势 |
+| POST | `/api/v1/market-sentiment/narratives` | 创建叙事 |
+| POST | `/api/v1/analysis/analyze` | 尚未接入 LLM，返回 503 |
+| GET | `/api/v1/analysis/tasks` | 尚未接入，返回 503 |
+
+## 决策信号（`decision-signals-core`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET/POST | `/api/v1/decision-signals` | 列表（`stock_code,market,action,market_phase,decision_profile,source_type,status,...`）/ 创建 |
+| GET | `/api/v1/decision-signals/{signal_id}` | 详情 |
+| PATCH | `/api/v1/decision-signals/{signal_id}/status` | `{status,metadata?}` |
+| GET | `/api/v1/decision-signals/latest/{stock_code}` | 最新有效信号 |
+| GET | `/api/v1/decision-signals/stocks/{stock_code}/review` | 复盘记忆 |
+| GET | `/api/v1/decision-signals/{signal_id}/outcomes` | 该信号的后验结果 |
+| GET/PUT | `/api/v1/decision-signals/{signal_id}/feedback` | 反馈读取/写入 |
+| GET | `/api/v1/decision-signals/outcomes` | 后验列表 |
+| POST | `/api/v1/decision-signals/outcomes/run` | 运行后验评估 |
+| GET | `/api/v1/decision-signals/outcomes/stats` | 统计汇总 |
+| POST | `/api/v1/decision-signals/reassess` | 重评估 |
+
+`SignalItem` 字段：`id, stock_code, stock_name, market, source_type, action,
+action_label, confidence, score, horizon, entry_low, entry_high, stop_loss,
+target_price, invalidation, reason, risk_summary, catalyst_summary, plan_quality,
+status, expires_at, created_at, updated_at`。
+
+## 智能选股（`screening-core`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/screening/strategies` | `{strategies:[StrategyInfo]}`；当前内置 12 个策略（10 个 A 股、2 个美股） |
+| POST | `/api/v1/screening/screen/check` | `{strategy?,market,snapshot}` → `ScreeningCheckResult`（逐条硬过滤） |
+| POST | `/api/v1/screening/screen` | `{strategy,market,max_results?,variant_seed?,rows:[...],post_analyzers?,risk_enabled?,portfolio_diversity_enabled?}` → `ScreeningResult` 并落库 |
+| GET | `/api/v1/screening/history?limit=N` | `{runs:[{run_id,strategy,market,snapshot_count,after_filter_count,candidate_count,created_at}]}` |
+| GET | `/api/v1/screening/history/{run_id}` | `ScreeningRunDetail`（含 `result`） |
+
+`StrategyInfo`：`name,display_name,description,version,category,tags,market_scope,
+analysis_skills,requires_daily_features,data_requirements,required_snapshot_fields,
+required_daily_fields,active_filters,factor_weights,profile_keys,style`。
+`ScreeningResult`：`strategy,market,strategy_version,strategy_category,
+effective_factor_weights,snapshot_count,after_filter_count,picks,run_id,llm_ranked,
+ranking_mode,degradation,snapshot_source,source_errors,...`。
+`Pick`：`rank,code,name,final_score,screen_score,llm_score,ranking_reason,
+risk_summary,price,change_pct,amount,industry,factor_scores,risk_level,risk_flags,
+portfolio_flags,...`。
+错误码：`screening_invalid_strategy`、`screening_invalid_market`、
+`screening_invalid_snapshot`、`screening_invalid_request`、`screening_not_found`；
+插件禁用返回 `503 service_unavailable`。
+界面封装在 `src/api.ts`：`fetchScreeningStrategies`、`checkScreeningHardFilters`、
+`runScreening`、`fetchScreeningHistory`、`fetchScreeningRun`。
+
+## 组合（`portfolio-core`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET/POST | `/api/v1/portfolio/accounts` | 账户列表（`{accounts}`）/ 创建 |
+| PUT/DELETE | `/api/v1/portfolio/accounts/{id}` | 修改 / 停用 |
+| GET/POST | `/api/v1/portfolio/trades` | 流水分页（`account_id,side,symbol,date_from,date_to,page,page_size`）/ 录入 |
+| DELETE | `/api/v1/portfolio/trades/{id}` | 删除 |
+| GET/POST | `/api/v1/portfolio/cash-ledger` | 现金流水 |
+| DELETE | `/api/v1/portfolio/cash-ledger/{id}` | 删除 |
+| GET/POST | `/api/v1/portfolio/corporate-actions` | 公司行动 |
+| DELETE | `/api/v1/portfolio/corporate-actions/{id}` | 删除 |
+| GET | `/api/v1/portfolio/snapshot?account_id&as_of&cost_method=fifo|avg` | `PortfolioSnapshot`：`total_equity,total_cash,total_market_value,realized_pnl,unrealized_pnl,positions:[Position],accounts:[AccountSnapshot]` |
+| GET | `/api/v1/portfolio/risk?account_id&as_of&...` | `RiskReport`：`thresholds,concentration,drawdown,stop_loss` |
+| GET | `/api/v1/portfolio/imports/csv/brokers` | 可导入券商列表 |
+| POST | `/api/v1/portfolio/imports/csv/parse` | multipart：`broker,file,account_id,dry_run` |
+| POST | `/api/v1/portfolio/imports/csv/commit` | multipart 提交导入 |
+| POST | `/api/v1/portfolio/imports/csv/parse-json` | `{broker,content_base64}`：UTF-8 CSV 的 Base64，返回 `CsvParseResult` |
+| POST | `/api/v1/portfolio/imports/csv/commit-json` | `{broker,content_base64,account_id,dry_run}`：提交导入，返回 `CsvCommitResult`（按 `dedup_hash` 去重） |
+
+`Account`：`id,name,broker,market,base_currency,is_active,...`。
+`Position`：`symbol,market,currency,quantity,avg_cost,total_cost,last_price,
+market_value_base,unrealized_pnl_base,unrealized_pnl_pct,price_stale,price_available`。
+`Trade`：`id,account_id,symbol,market,currency,trade_date,side,quantity,price,fee,tax,note`。
+
+## 回测（`backtest-core`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/v1/backtest/run` | `RunRequest`，返回 `{processed,saved,completed,insufficient,errors,message,diagnostics}` |
+| GET | `/api/v1/backtest/results?code&eval_window_days&analysis_date_from&analysis_date_to&page&limit` | `{total,page,limit,items:[ResultItem]}` |
+| GET | `/api/v1/backtest/performance?eval_window_days&engine_version` | 整体汇总（`Summary` 字段平铺） |
+| GET | `/api/v1/backtest/performance/{code}` | 个股汇总 |
+| GET | `/api/v1/backtest/strategies` | `{strategies:[{id,label,description}]}` |
+| POST | `/api/v1/backtest/parameterized` | `{bars:[...],params}` 参数回测 |
+
+`Summary`：`scope,eval_window_days,engine_version,total_evaluations,completed_count,
+insufficient_count,long_count,cash_count,win_count,loss_count,neutral_count,
+direction_accuracy_pct,win_rate_pct,avg_stock_return_pct,avg_simulated_return_pct,
+stop_loss_trigger_rate,take_profit_trigger_rate`。
+`ResultItem` 含 `code,stock_name,analysis_date,outcome,actual_return_pct,
+simulated_return_pct,hit_stop_loss,hit_take_profit` 等。
+
+## 提醒（`alert-core`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET/POST | `/api/v1/alerts/rules` | 规则分页 / 创建 |
+| GET/PATCH/DELETE | `/api/v1/alerts/rules/{id}` | 详情 / 修改 / 删除 |
+| POST | `/api/v1/alerts/rules/{id}/enable` \| `/disable` | 启停（返回完整规则，`enabled` 字段） |
+| POST | `/api/v1/alerts/rules/{id}/test` | 试算；空 body 时走行情，或接受 `TestContext` |
+| GET | `/api/v1/alerts/triggers` | 触发历史分页 |
+| GET | `/api/v1/alerts/notifications` | 通知尝试分页 |
+
+`AlertRule`：`id,name,target_scope,target,alert_type,parameters,severity,enabled,
+source,cooldown_policy,notification_policy,last_triggered_at,cooldown_active,created_at,updated_at`。
+`AlertTrigger`：`id,rule_id,target,observed_value,threshold,reason,data_source,
+data_timestamp,triggered_at,status,diagnostics`。
+`AlertNotification`：`id,trigger_id,channel,attempt,success,error_code,retryable,latency_ms,created_at`。
+
+## 尚未实现（阶段 4/5，接口见 `docs/baseline/api-routes.json`）
+
+- `/api/v1/llm/*`、`/api/v1/agent/*`、`/api/v1/usage/*`
+- `/api/v1/system/config*`、`/api/v1/system/doctor`、`/api/v1/system/scheduler/*`
+- `/api/v1/intelligence/*`、`/api/v1/data/*`
+- 登录改密 `/api/v1/auth/change-password`、认证设置 `/api/v1/auth/settings`
+
+界面在这些接口可用前，使用明确的静态/占位态，并用 `503`/`501` 降级渲染。

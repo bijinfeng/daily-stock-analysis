@@ -1,0 +1,894 @@
+{
+  "upstream_commit": "8f94b807d926e3dad33c87e2d8608a53c8243ac1",
+  "route_count": 148,
+  "api_routes": [
+    {
+      "method": "GET",
+      "path": "/",
+      "module": "app",
+      "handler": "root"
+    },
+    {
+      "method": "GET",
+      "path": "/api/health",
+      "module": "app",
+      "handler": "health_check"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/agent/chat",
+      "module": "agent",
+      "handler": "agent_chat"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/agent/chat/send",
+      "module": "agent",
+      "handler": "send_chat_to_notification"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/agent/chat/sessions",
+      "module": "agent",
+      "handler": "list_chat_sessions"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/agent/chat/sessions/{session_id}",
+      "module": "agent",
+      "handler": "delete_chat_session"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/agent/chat/sessions/{session_id}",
+      "module": "agent",
+      "handler": "get_chat_session_messages"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/agent/chat/stream",
+      "module": "agent",
+      "handler": "agent_chat_stream"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/agent/models",
+      "module": "agent",
+      "handler": "get_agent_models"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/agent/research",
+      "module": "agent",
+      "handler": "agent_research"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/agent/skills",
+      "module": "agent",
+      "handler": "get_skills"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/agent/status",
+      "module": "agent",
+      "handler": "get_agent_status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/agent/strategies",
+      "module": "agent",
+      "handler": "get_strategies"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/alerts/notifications",
+      "module": "alerts",
+      "handler": "list_notifications"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/alerts/rules",
+      "module": "alerts",
+      "handler": "list_rules"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/alerts/rules",
+      "module": "alerts",
+      "handler": "create_rule"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/alerts/rules/{rule_id}",
+      "module": "alerts",
+      "handler": "delete_rule"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/alerts/rules/{rule_id}",
+      "module": "alerts",
+      "handler": "get_rule"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/alerts/rules/{rule_id}",
+      "module": "alerts",
+      "handler": "update_rule"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/alerts/rules/{rule_id}/disable",
+      "module": "alerts",
+      "handler": "disable_rule"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/alerts/rules/{rule_id}/enable",
+      "module": "alerts",
+      "handler": "enable_rule"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/alerts/rules/{rule_id}/test",
+      "module": "alerts",
+      "handler": "test_rule"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/alerts/triggers",
+      "module": "alerts",
+      "handler": "list_triggers"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/analysis/analyze",
+      "module": "analysis",
+      "handler": "trigger_analysis"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/analysis/market-review",
+      "module": "analysis",
+      "handler": "trigger_market_review"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/analysis/status/{task_id}",
+      "module": "analysis",
+      "handler": "get_analysis_status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/analysis/tasks",
+      "module": "analysis",
+      "handler": "get_task_list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/analysis/tasks/stream",
+      "module": "analysis",
+      "handler": "task_stream"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/analysis/tasks/{task_id}/flow",
+      "module": "analysis",
+      "handler": "get_task_run_flow"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/change-password",
+      "module": "auth",
+      "handler": "auth_change_password"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/login",
+      "module": "auth",
+      "handler": "auth_login"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/logout",
+      "module": "auth",
+      "handler": "auth_logout"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/settings",
+      "module": "auth",
+      "handler": "auth_update_settings"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/auth/status",
+      "module": "auth",
+      "handler": "auth_status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/backtest/performance",
+      "module": "backtest",
+      "handler": "get_overall_performance"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/backtest/performance/{code}",
+      "module": "backtest",
+      "handler": "get_stock_performance"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/backtest/results",
+      "module": "backtest",
+      "handler": "get_backtest_results"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/backtest/run",
+      "module": "backtest",
+      "handler": "run_backtest"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/data/capabilities",
+      "module": "data",
+      "handler": "get_data_capabilities"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/data/overview",
+      "module": "data",
+      "handler": "get_data_overview"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decision-signals",
+      "module": "decision_signals",
+      "handler": "list_signals"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/decision-signals",
+      "module": "decision_signals",
+      "handler": "create_signal"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decision-signals/latest/{stock_code}",
+      "module": "decision_signals",
+      "handler": "get_latest_active"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decision-signals/outcomes",
+      "module": "decision_signals",
+      "handler": "list_outcomes"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/decision-signals/outcomes/run",
+      "module": "decision_signals",
+      "handler": "run_outcomes"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decision-signals/outcomes/stats",
+      "module": "decision_signals",
+      "handler": "get_outcome_stats"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/decision-signals/reassess",
+      "module": "decision_signals",
+      "handler": "reassess_signal"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decision-signals/stocks/{stock_code}/review",
+      "module": "decision_signals",
+      "handler": "get_stock_review"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decision-signals/{signal_id}",
+      "module": "decision_signals",
+      "handler": "get_signal"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decision-signals/{signal_id}/feedback",
+      "module": "decision_signals",
+      "handler": "get_feedback"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/decision-signals/{signal_id}/feedback",
+      "module": "decision_signals",
+      "handler": "put_feedback"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decision-signals/{signal_id}/outcomes",
+      "module": "decision_signals",
+      "handler": "list_signal_outcomes"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/decision-signals/{signal_id}/status",
+      "module": "decision_signals",
+      "handler": "update_status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/health",
+      "module": "health",
+      "handler": "health_check"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/history",
+      "module": "history",
+      "handler": "delete_history_records"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history",
+      "module": "history",
+      "handler": "get_history_list"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/history/by-code/{stock_code}",
+      "module": "history",
+      "handler": "delete_history_by_code"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/daily",
+      "module": "history",
+      "handler": "get_daily_history"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/stocks",
+      "module": "history",
+      "handler": "get_stock_bar"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/{record_id}",
+      "module": "history",
+      "handler": "get_history_detail"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/{record_id}/diagnostics",
+      "module": "history",
+      "handler": "get_history_diagnostics"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/{record_id}/flow",
+      "module": "history",
+      "handler": "get_history_run_flow"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/{record_id}/markdown",
+      "module": "history",
+      "handler": "get_history_markdown"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/{record_id}/news",
+      "module": "history",
+      "handler": "get_history_news"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/{record_id}/share-image",
+      "module": "history",
+      "handler": "get_history_share_image"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/history/{record_id}/share-image-html",
+      "module": "history",
+      "handler": "get_history_share_image_html"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/intelligence/items",
+      "module": "intelligence",
+      "handler": "list_items"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/intelligence/sources",
+      "module": "intelligence",
+      "handler": "list_sources"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/intelligence/sources",
+      "module": "intelligence",
+      "handler": "create_source"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/intelligence/sources/defaults",
+      "module": "intelligence",
+      "handler": "create_default_sources"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/intelligence/sources/fetch-enabled",
+      "module": "intelligence",
+      "handler": "fetch_enabled_sources"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/intelligence/sources/templates",
+      "module": "intelligence",
+      "handler": "list_source_templates"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/intelligence/sources/templates/{template_id}",
+      "module": "intelligence",
+      "handler": "create_source_from_template"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/intelligence/sources/test",
+      "module": "intelligence",
+      "handler": "test_source_payload"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/intelligence/sources/{source_id}/fetch",
+      "module": "intelligence",
+      "handler": "fetch_source"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/market-sentiment/narratives",
+      "module": "market_sentiment",
+      "handler": "trigger_narrative"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-sentiment/snapshots",
+      "module": "market_sentiment",
+      "handler": "get_snapshots"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/market-sentiment/snapshots",
+      "module": "market_sentiment",
+      "handler": "trigger_snapshot"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-sentiment/snapshots/{trade_date}",
+      "module": "market_sentiment",
+      "handler": "get_snapshot"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-sentiment/tasks/{task_id}",
+      "module": "market_sentiment",
+      "handler": "get_snapshot_task"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-sentiment/trend",
+      "module": "market_sentiment",
+      "handler": "get_trend"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/portfolio/accounts",
+      "module": "portfolio",
+      "handler": "list_accounts"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/portfolio/accounts",
+      "module": "portfolio",
+      "handler": "create_account"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/portfolio/accounts/{account_id}",
+      "module": "portfolio",
+      "handler": "delete_account"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/portfolio/accounts/{account_id}",
+      "module": "portfolio",
+      "handler": "update_account"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/portfolio/cash-ledger",
+      "module": "portfolio",
+      "handler": "list_cash_ledger"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/portfolio/cash-ledger",
+      "module": "portfolio",
+      "handler": "create_cash_ledger"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/portfolio/cash-ledger/{entry_id}",
+      "module": "portfolio",
+      "handler": "delete_cash_ledger"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/portfolio/corporate-actions",
+      "module": "portfolio",
+      "handler": "list_corporate_actions"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/portfolio/corporate-actions",
+      "module": "portfolio",
+      "handler": "create_corporate_action"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/portfolio/corporate-actions/{action_id}",
+      "module": "portfolio",
+      "handler": "delete_corporate_action"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/portfolio/fx/refresh",
+      "module": "portfolio",
+      "handler": "refresh_fx_rates"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/portfolio/imports/csv/brokers",
+      "module": "portfolio",
+      "handler": "list_csv_brokers"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/portfolio/imports/csv/commit",
+      "module": "portfolio",
+      "handler": "commit_csv_import"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/portfolio/imports/csv/parse",
+      "module": "portfolio",
+      "handler": "parse_csv_import"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/portfolio/positions/{symbol}/analysis",
+      "module": "portfolio",
+      "handler": "analyze_position"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/portfolio/risk",
+      "module": "portfolio",
+      "handler": "get_risk_report"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/portfolio/snapshot",
+      "module": "portfolio",
+      "handler": "get_snapshot"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/portfolio/trades",
+      "module": "portfolio",
+      "handler": "list_trades"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/portfolio/trades",
+      "module": "portfolio",
+      "handler": "create_trade"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/portfolio/trades/{trade_id}",
+      "module": "portfolio",
+      "handler": "delete_trade"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/screening/history",
+      "module": "screening",
+      "handler": "screening_history"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/screening/history/{run_id}",
+      "module": "screening",
+      "handler": "screening_history_detail"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/screening/hotspots",
+      "module": "screening",
+      "handler": "screening_hotspots"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/screening/hotspots/{topic:path}",
+      "module": "screening",
+      "handler": "screening_hotspot_detail"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/screening/runs/{run_id}/analyze-top",
+      "module": "screening",
+      "handler": "analyze_screening_run_top"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/screening/runs/{run_id}/promote-watchlist",
+      "module": "screening",
+      "handler": "promote_screening_run_to_watchlist"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/screening/screen",
+      "module": "screening",
+      "handler": "screening_screen"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/screening/screen/check",
+      "module": "screening",
+      "handler": "screening_check"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/screening/screen/tasks",
+      "module": "screening",
+      "handler": "screening_start_screen_task"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/screening/screen/tasks/{task_id}",
+      "module": "screening",
+      "handler": "screening_screen_task_status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/screening/source-history",
+      "module": "screening",
+      "handler": "screening_source_history"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/screening/status",
+      "module": "screening",
+      "handler": "screening_status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/screening/strategies",
+      "module": "screening",
+      "handler": "screening_strategies"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/stocks/extract-from-image",
+      "module": "stocks",
+      "handler": "extract_from_image"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/stocks/parse-import",
+      "module": "stocks",
+      "handler": "parse_import"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/stocks/watchlist",
+      "module": "stocks",
+      "handler": "get_watchlist"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/stocks/watchlist/add",
+      "module": "stocks",
+      "handler": "add_to_watchlist"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/stocks/watchlist/remove",
+      "module": "stocks",
+      "handler": "remove_from_watchlist"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/stocks/{stock_code}/history",
+      "module": "stocks",
+      "handler": "get_stock_history"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/stocks/{stock_code}/profile",
+      "module": "stocks",
+      "handler": "get_stock_profile"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/stocks/{stock_code}/quote",
+      "module": "stocks",
+      "handler": "get_stock_quote"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/config",
+      "module": "system_config",
+      "handler": "get_system_config"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/system/config",
+      "module": "system_config",
+      "handler": "update_system_config"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/config/agent-backends/status",
+      "module": "system_config",
+      "handler": "get_agent_backend_status"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/config/agent-backends/status/preview",
+      "module": "system_config",
+      "handler": "preview_agent_backend_status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/config/export",
+      "module": "system_config",
+      "handler": "export_system_config"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/config/generation-backends/smoke-test",
+      "module": "system_config",
+      "handler": "test_generation_backend"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/config/generation-backends/status",
+      "module": "system_config",
+      "handler": "get_generation_backend_status"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/config/generation-backends/status/preview",
+      "module": "system_config",
+      "handler": "preview_generation_backend_status"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/config/import",
+      "module": "system_config",
+      "handler": "import_system_config"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/config/llm/discover-models",
+      "module": "system_config",
+      "handler": "discover_llm_channel_models"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/config/llm/test-channel",
+      "module": "system_config",
+      "handler": "test_llm_channel"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/config/notification/test-channel",
+      "module": "system_config",
+      "handler": "test_notification_channel"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/config/schema",
+      "module": "system_config",
+      "handler": "get_system_config_schema"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/config/setup/status",
+      "module": "system_config",
+      "handler": "get_setup_status"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/config/validate",
+      "module": "system_config",
+      "handler": "validate_system_config"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/doctor",
+      "module": "system_config",
+      "handler": "get_system_doctor_report"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/scheduler/run-now",
+      "module": "system_config",
+      "handler": "run_scheduler_now"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/scheduler/status",
+      "module": "system_config",
+      "handler": "get_scheduler_status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage/dashboard",
+      "module": "usage",
+      "handler": "get_usage_dashboard"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage/summary",
+      "module": "usage",
+      "handler": "get_usage_summary"
+    },
+    {
+      "method": "GET",
+      "path": "/assets/{asset_path:path}",
+      "module": "app",
+      "handler": "serve_asset"
+    },
+    {
+      "method": "HEAD",
+      "path": "/assets/{asset_path:path}",
+      "module": "app",
+      "handler": "serve_asset"
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "module": "app",
+      "handler": "health_check"
+    },
+    {
+      "method": "GET",
+      "path": "/stocks.index.json",
+      "module": "app",
+      "handler": "serve_stock_index"
+    },
+    {
+      "method": "HEAD",
+      "path": "/stocks.index.json",
+      "module": "app",
+      "handler": "serve_stock_index"
+    },
+    {
+      "method": "GET",
+      "path": "/{full_path:path}",
+      "module": "app",
+      "handler": "serve_spa"
+    }
+  ]
+}

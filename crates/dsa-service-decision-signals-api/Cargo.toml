@@ -1,0 +1,23 @@
+[package]
+name = "dsa-service-decision-signals-api"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["json", "query"] }
+decision-signals-core = { path = "../../plugins/decision-signals" }
+dsa-service-api = { path = "../dsa-service-api" }
+dsa-service-storage = { path = "../dsa-service-storage" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+dsa-plugin-host = { path = "../dsa-plugin-host" }
+dsa-ui-api = { path = "../dsa-ui-api" }
+http-body-util = "0.1.5"
+rusqlite = { version = "0.42.0", features = ["backup", "bundled"] }
+tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5.3", features = ["util"] }
+

@@ -1,0 +1,3090 @@
+{
+  "alias_checks": [
+    {
+      "current_value": "Example",
+      "field": "name",
+      "filter": "exclude_st",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "名称",
+      "status": "pass",
+      "threshold": true
+    },
+    {
+      "current_value": 0,
+      "field": "price",
+      "filter": "price_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "最新价",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 0,
+      "field": "price",
+      "filter": "price_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "最新价",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 100,
+      "field": "total_mv",
+      "filter": "market_cap_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "总市值",
+      "status": "pass",
+      "threshold": 100
+    },
+    {
+      "current_value": 8,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "市盈率",
+      "status": "pass",
+      "threshold": 8
+    },
+    {
+      "current_value": 1,
+      "field": "pb_ratio",
+      "filter": "pb_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "市净率",
+      "status": "pass",
+      "threshold": 1
+    }
+  ],
+  "alias_checks_canonical_wins": [
+    {
+      "current_value": "Example",
+      "field": "name",
+      "filter": "exclude_st",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "名称",
+      "status": "pass",
+      "threshold": true
+    },
+    {
+      "current_value": -1,
+      "field": "price",
+      "filter": "price_min",
+      "missing_reason": null,
+      "passed": false,
+      "source_field": "price",
+      "status": "fail",
+      "threshold": 0
+    },
+    {
+      "current_value": -1,
+      "field": "price",
+      "filter": "price_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "price",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 100,
+      "field": "total_mv",
+      "filter": "market_cap_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "总市值",
+      "status": "pass",
+      "threshold": 100
+    },
+    {
+      "current_value": 8,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "市盈率",
+      "status": "pass",
+      "threshold": 8
+    },
+    {
+      "current_value": 1,
+      "field": "pb_ratio",
+      "filter": "pb_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "市净率",
+      "status": "pass",
+      "threshold": 1
+    }
+  ],
+  "daily_checks_fail": [
+    {
+      "current_value": false,
+      "field": "ma_bullish",
+      "filter": "require_ma_bullish",
+      "missing_reason": null,
+      "passed": false,
+      "source_field": "ma_bullish",
+      "status": "fail",
+      "threshold": true
+    },
+    {
+      "current_value": false,
+      "field": "price_above_ma20",
+      "filter": "require_price_above_ma20",
+      "missing_reason": null,
+      "passed": false,
+      "source_field": "price_above_ma20",
+      "status": "fail",
+      "threshold": true
+    },
+    {
+      "current_value": 50,
+      "field": "signal_score",
+      "filter": "signal_score_min",
+      "missing_reason": null,
+      "passed": false,
+      "source_field": "signal_score",
+      "status": "fail",
+      "threshold": 60
+    },
+    {
+      "current_value": "bearish",
+      "field": "macd_status",
+      "filter": "macd_status_whitelist",
+      "missing_reason": null,
+      "passed": false,
+      "source_field": "macd_status",
+      "status": "fail",
+      "threshold": [
+        "bullish",
+        "neutral"
+      ]
+    },
+    {
+      "current_value": "overbought",
+      "field": "rsi_status",
+      "filter": "rsi_status_whitelist",
+      "missing_reason": null,
+      "passed": false,
+      "source_field": "rsi_status",
+      "status": "fail",
+      "threshold": [
+        "oversold"
+      ]
+    }
+  ],
+  "daily_checks_missing": [
+    {
+      "current_value": null,
+      "field": "ma_bullish",
+      "filter": "require_ma_bullish",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": true
+    },
+    {
+      "current_value": null,
+      "field": "price_above_ma20",
+      "filter": "require_price_above_ma20",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": true
+    },
+    {
+      "current_value": null,
+      "field": "signal_score",
+      "filter": "signal_score_min",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 60
+    },
+    {
+      "current_value": null,
+      "field": "macd_status",
+      "filter": "macd_status_whitelist",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": [
+        "bullish",
+        "neutral"
+      ]
+    },
+    {
+      "current_value": null,
+      "field": "rsi_status",
+      "filter": "rsi_status_whitelist",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": [
+        "oversold"
+      ]
+    }
+  ],
+  "daily_checks_pass": [
+    {
+      "current_value": true,
+      "field": "ma_bullish",
+      "filter": "require_ma_bullish",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "ma_bullish",
+      "status": "pass",
+      "threshold": true
+    },
+    {
+      "current_value": true,
+      "field": "price_above_ma20",
+      "filter": "require_price_above_ma20",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "price_above_ma20",
+      "status": "pass",
+      "threshold": true
+    },
+    {
+      "current_value": 65,
+      "field": "signal_score",
+      "filter": "signal_score_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "signal_score",
+      "status": "pass",
+      "threshold": 60
+    },
+    {
+      "current_value": "bullish",
+      "field": "macd_status",
+      "filter": "macd_status_whitelist",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "macd_status",
+      "status": "pass",
+      "threshold": [
+        "bullish",
+        "neutral"
+      ]
+    },
+    {
+      "current_value": "oversold",
+      "field": "rsi_status",
+      "filter": "rsi_status_whitelist",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "rsi_status",
+      "status": "pass",
+      "threshold": [
+        "oversold"
+      ]
+    }
+  ],
+  "dual_low_checks_edge": [
+    {
+      "current_value": "Example",
+      "field": "name",
+      "filter": "exclude_st",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "name",
+      "status": "pass",
+      "threshold": true
+    },
+    {
+      "current_value": 3,
+      "field": "price",
+      "filter": "price_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "price",
+      "status": "pass",
+      "threshold": 3
+    },
+    {
+      "current_value": 3,
+      "field": "price",
+      "filter": "price_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "price",
+      "status": "pass",
+      "threshold": 80
+    },
+    {
+      "current_value": 50000000,
+      "field": "amount",
+      "filter": "amount_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "amount",
+      "status": "pass",
+      "threshold": 50000000
+    },
+    {
+      "current_value": 300000000000,
+      "field": "total_mv",
+      "filter": "market_cap_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 5000000000
+    },
+    {
+      "current_value": 300000000000,
+      "field": "total_mv",
+      "filter": "market_cap_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 300000000000
+    },
+    {
+      "current_value": 15,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pe_ratio",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 15,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pe_ratio",
+      "status": "pass",
+      "threshold": 15
+    },
+    {
+      "current_value": 2.0,
+      "field": "pb_ratio",
+      "filter": "pb_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pb_ratio",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 2.0,
+      "field": "pb_ratio",
+      "filter": "pb_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pb_ratio",
+      "status": "pass",
+      "threshold": 2.0
+    },
+    {
+      "current_value": 4.5,
+      "field": "change_pct",
+      "filter": "change_pct_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": -4.5
+    },
+    {
+      "current_value": 4.5,
+      "field": "change_pct",
+      "filter": "change_pct_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": 4.5
+    }
+  ],
+  "dual_low_checks_fail_minimal": [
+    {
+      "current_value": "ST Example",
+      "field": "name",
+      "filter": "exclude_st",
+      "missing_reason": null,
+      "passed": false,
+      "source_field": "name",
+      "status": "fail",
+      "threshold": true
+    },
+    {
+      "current_value": null,
+      "field": "price",
+      "filter": "price_min",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 3
+    },
+    {
+      "current_value": null,
+      "field": "price",
+      "filter": "price_max",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 80
+    },
+    {
+      "current_value": null,
+      "field": "amount",
+      "filter": "amount_min",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 50000000
+    },
+    {
+      "current_value": null,
+      "field": "total_mv",
+      "filter": "market_cap_min",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 5000000000
+    },
+    {
+      "current_value": null,
+      "field": "total_mv",
+      "filter": "market_cap_max",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 300000000000
+    },
+    {
+      "current_value": null,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_min",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 0
+    },
+    {
+      "current_value": null,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_max",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 15
+    },
+    {
+      "current_value": null,
+      "field": "pb_ratio",
+      "filter": "pb_min",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 0
+    },
+    {
+      "current_value": null,
+      "field": "pb_ratio",
+      "filter": "pb_max",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 2.0
+    },
+    {
+      "current_value": null,
+      "field": "change_pct",
+      "filter": "change_pct_min",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": -4.5
+    },
+    {
+      "current_value": null,
+      "field": "change_pct",
+      "filter": "change_pct_max",
+      "missing_reason": "missing_field",
+      "passed": null,
+      "source_field": null,
+      "status": "missing",
+      "threshold": 4.5
+    }
+  ],
+  "dual_low_checks_invalid_price": [
+    {
+      "current_value": "Example",
+      "field": "name",
+      "filter": "exclude_st",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "name",
+      "status": "pass",
+      "threshold": true
+    },
+    {
+      "current_value": null,
+      "field": "price",
+      "filter": "price_min",
+      "missing_reason": "invalid_numeric",
+      "passed": null,
+      "source_field": "price",
+      "status": "missing",
+      "threshold": 3
+    },
+    {
+      "current_value": null,
+      "field": "price",
+      "filter": "price_max",
+      "missing_reason": "invalid_numeric",
+      "passed": null,
+      "source_field": "price",
+      "status": "missing",
+      "threshold": 80
+    },
+    {
+      "current_value": 100000000,
+      "field": "amount",
+      "filter": "amount_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "amount",
+      "status": "pass",
+      "threshold": 50000000
+    },
+    {
+      "current_value": 10000000000,
+      "field": "total_mv",
+      "filter": "market_cap_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 5000000000
+    },
+    {
+      "current_value": 10000000000,
+      "field": "total_mv",
+      "filter": "market_cap_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 300000000000
+    },
+    {
+      "current_value": 8,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pe_ratio",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 8,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pe_ratio",
+      "status": "pass",
+      "threshold": 15
+    },
+    {
+      "current_value": 1,
+      "field": "pb_ratio",
+      "filter": "pb_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pb_ratio",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 1,
+      "field": "pb_ratio",
+      "filter": "pb_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pb_ratio",
+      "status": "pass",
+      "threshold": 2.0
+    },
+    {
+      "current_value": 0,
+      "field": "change_pct",
+      "filter": "change_pct_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": -4.5
+    },
+    {
+      "current_value": 0,
+      "field": "change_pct",
+      "filter": "change_pct_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": 4.5
+    }
+  ],
+  "dual_low_checks_missing_price": [
+    {
+      "current_value": "Example",
+      "field": "name",
+      "filter": "exclude_st",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "name",
+      "status": "pass",
+      "threshold": true
+    },
+    {
+      "current_value": null,
+      "field": "price",
+      "filter": "price_min",
+      "missing_reason": "missing_value",
+      "passed": null,
+      "source_field": "price",
+      "status": "missing",
+      "threshold": 3
+    },
+    {
+      "current_value": null,
+      "field": "price",
+      "filter": "price_max",
+      "missing_reason": "missing_value",
+      "passed": null,
+      "source_field": "price",
+      "status": "missing",
+      "threshold": 80
+    },
+    {
+      "current_value": 100000000,
+      "field": "amount",
+      "filter": "amount_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "amount",
+      "status": "pass",
+      "threshold": 50000000
+    },
+    {
+      "current_value": 10000000000,
+      "field": "total_mv",
+      "filter": "market_cap_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 5000000000
+    },
+    {
+      "current_value": 10000000000,
+      "field": "total_mv",
+      "filter": "market_cap_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 300000000000
+    },
+    {
+      "current_value": 8,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pe_ratio",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 8,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pe_ratio",
+      "status": "pass",
+      "threshold": 15
+    },
+    {
+      "current_value": 1,
+      "field": "pb_ratio",
+      "filter": "pb_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pb_ratio",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 1,
+      "field": "pb_ratio",
+      "filter": "pb_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pb_ratio",
+      "status": "pass",
+      "threshold": 2.0
+    },
+    {
+      "current_value": 0,
+      "field": "change_pct",
+      "filter": "change_pct_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": -4.5
+    },
+    {
+      "current_value": 0,
+      "field": "change_pct",
+      "filter": "change_pct_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": 4.5
+    }
+  ],
+  "dual_low_checks_pass": [
+    {
+      "current_value": "Example",
+      "field": "name",
+      "filter": "exclude_st",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "name",
+      "status": "pass",
+      "threshold": true
+    },
+    {
+      "current_value": 10,
+      "field": "price",
+      "filter": "price_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "price",
+      "status": "pass",
+      "threshold": 3
+    },
+    {
+      "current_value": 10,
+      "field": "price",
+      "filter": "price_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "price",
+      "status": "pass",
+      "threshold": 80
+    },
+    {
+      "current_value": 100000000,
+      "field": "amount",
+      "filter": "amount_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "amount",
+      "status": "pass",
+      "threshold": 50000000
+    },
+    {
+      "current_value": 10000000000,
+      "field": "total_mv",
+      "filter": "market_cap_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 5000000000
+    },
+    {
+      "current_value": 10000000000,
+      "field": "total_mv",
+      "filter": "market_cap_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 300000000000
+    },
+    {
+      "current_value": 8,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pe_ratio",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 8,
+      "field": "pe_ratio",
+      "filter": "pe_ttm_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pe_ratio",
+      "status": "pass",
+      "threshold": 15
+    },
+    {
+      "current_value": 1,
+      "field": "pb_ratio",
+      "filter": "pb_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pb_ratio",
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "current_value": 1,
+      "field": "pb_ratio",
+      "filter": "pb_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "pb_ratio",
+      "status": "pass",
+      "threshold": 2.0
+    },
+    {
+      "current_value": 0,
+      "field": "change_pct",
+      "filter": "change_pct_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": -4.5
+    },
+    {
+      "current_value": 0,
+      "field": "change_pct",
+      "filter": "change_pct_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": 4.5
+    }
+  ],
+  "dual_low_filtered_codes": [
+    "600001"
+  ],
+  "portfolio_overlay": {
+    "notes": [],
+    "picks": [
+      {
+        "code": "600001",
+        "final_score": 90.0,
+        "portfolio_flags": [],
+        "portfolio_penalty": 0.0,
+        "rank": 1,
+        "risk_flags": []
+      },
+      {
+        "code": "600002",
+        "final_score": 89.0,
+        "portfolio_flags": [],
+        "portfolio_penalty": 0.0,
+        "rank": 2,
+        "risk_flags": []
+      },
+      {
+        "code": "600003",
+        "final_score": 88.0,
+        "portfolio_flags": [],
+        "portfolio_penalty": 0.0,
+        "rank": 3,
+        "risk_flags": []
+      },
+      {
+        "code": "600004",
+        "final_score": 87.0,
+        "portfolio_flags": [],
+        "portfolio_penalty": 0.0,
+        "rank": 4,
+        "risk_flags": []
+      }
+    ]
+  },
+  "portfolio_overlay_crowded": {
+    "notes": [
+      "Portfolio concentration bucket=金融: penalized=1, codes=600003:保险(-3.0)"
+    ],
+    "picks": [
+      {
+        "code": "600001",
+        "final_score": 90.0,
+        "portfolio_flags": [],
+        "portfolio_penalty": 0.0,
+        "rank": 1,
+        "risk_flags": []
+      },
+      {
+        "code": "600002",
+        "final_score": 89.0,
+        "portfolio_flags": [],
+        "portfolio_penalty": 0.0,
+        "rank": 2,
+        "risk_flags": []
+      },
+      {
+        "code": "600004",
+        "final_score": 87.0,
+        "portfolio_flags": [],
+        "portfolio_penalty": 0.0,
+        "rank": 3,
+        "risk_flags": []
+      },
+      {
+        "code": "600003",
+        "final_score": 85.0,
+        "portfolio_flags": [
+          "portfolio_sector_concentration:金融"
+        ],
+        "portfolio_penalty": 3.0,
+        "rank": 4,
+        "risk_flags": [
+          "portfolio_sector_concentration:金融"
+        ]
+      }
+    ]
+  },
+  "portfolio_overlay_hard_cap": {
+    "codes": [
+      "600001",
+      "600002",
+      "600003",
+      "600004"
+    ],
+    "notes": []
+  },
+  "post_analysis": {
+    "degradation": [],
+    "picks": [
+      {
+        "code": "600001",
+        "final_score": 97.0,
+        "post_analysis_score_deltas": {
+          "scorecard": 7.0
+        },
+        "post_analysis_status": {
+          "scorecard": "completed"
+        },
+        "post_analysis_summaries": {
+          "scorecard": "本地后置评分: value_quality、capital_confirmed、controlled_reversal；风险: 风险1"
+        },
+        "post_analysis_tags": [
+          "value_quality",
+          "capital_confirmed",
+          "controlled_reversal"
+        ],
+        "rank": 1,
+        "risk_flags": [
+          "风险1"
+        ]
+      },
+      {
+        "code": "600002",
+        "final_score": 89.0,
+        "post_analysis_score_deltas": {
+          "scorecard": 0.0
+        },
+        "post_analysis_status": {
+          "scorecard": "completed"
+        },
+        "post_analysis_summaries": {
+          "scorecard": "本地后置评分: 未发现额外加分项"
+        },
+        "post_analysis_tags": [],
+        "rank": 2,
+        "risk_flags": []
+      },
+      {
+        "code": "600003",
+        "final_score": 88.0,
+        "post_analysis_score_deltas": {
+          "scorecard": 0.0
+        },
+        "post_analysis_status": {
+          "scorecard": "completed"
+        },
+        "post_analysis_summaries": {
+          "scorecard": "本地后置评分: 未发现额外加分项"
+        },
+        "post_analysis_tags": [],
+        "rank": 3,
+        "risk_flags": []
+      },
+      {
+        "code": "600004",
+        "final_score": 87.0,
+        "post_analysis_score_deltas": {
+          "scorecard": 0.0
+        },
+        "post_analysis_status": {
+          "scorecard": "completed"
+        },
+        "post_analysis_summaries": {
+          "scorecard": "本地后置评分: 未发现额外加分项"
+        },
+        "post_analysis_tags": [],
+        "rank": 4,
+        "risk_flags": []
+      }
+    ]
+  },
+  "risk_assess_chase": {
+    "flags": [
+      "single_day_chase_risk",
+      "abnormal_volume_ratio",
+      "high_turnover",
+      "negative_or_invalid_pe",
+      "high_pb",
+      "weak_daily_signal",
+      "macd_bearish",
+      "rsi_overbought",
+      "low_daily_quality",
+      "daily_fetch_failed",
+      "daily_stale_cache",
+      "story risk",
+      "valuation risk"
+    ],
+    "points": 33.9
+  },
+  "risk_overlay": {
+    "degradation": [],
+    "picks": [
+      {
+        "code": "600002",
+        "final_score": 80.0,
+        "rank": 1,
+        "risk_flags": [],
+        "risk_level": "low",
+        "risk_penalty": 0.0,
+        "risk_score": 0.0
+      },
+      {
+        "code": "600004",
+        "final_score": 78.0,
+        "rank": 2,
+        "risk_flags": [],
+        "risk_level": "low",
+        "risk_penalty": 0.0,
+        "risk_score": 0.0
+      },
+      {
+        "code": "600003",
+        "final_score": 75.5,
+        "rank": 3,
+        "risk_flags": [
+          "single_day_breakdown_risk"
+        ],
+        "risk_level": "low",
+        "risk_penalty": 3.5,
+        "risk_score": 29.1667
+      },
+      {
+        "code": "600001",
+        "final_score": 68.0,
+        "rank": 4,
+        "risk_flags": [
+          "single_day_chase_risk",
+          "abnormal_volume_ratio",
+          "high_turnover",
+          "negative_or_invalid_pe",
+          "high_pb",
+          "weak_daily_signal",
+          "macd_bearish",
+          "rsi_overbought",
+          "low_daily_quality",
+          "daily_fetch_failed",
+          "daily_stale_cache",
+          "story risk",
+          "valuation risk"
+        ],
+        "risk_level": "high",
+        "risk_penalty": 12.0,
+        "risk_score": 100
+      }
+    ]
+  },
+  "risk_overlay_veto": {
+    "degradation": [
+      "Risk veto excluded 600001: single_day_chase_risk, abnormal_volume_ratio, high_turnover, negative_or_invalid_pe, high_pb, weak_daily_signal, macd_bearish, rsi_overbought, low_daily_quality, daily_fetch_failed, daily_stale_cache, story risk, valuation risk"
+    ],
+    "kept": [
+      "600002",
+      "600004",
+      "600003"
+    ]
+  },
+  "scorecard": {
+    "delta": 5.8,
+    "flags": [
+      "volume_spike",
+      "风险1"
+    ],
+    "summary": "本地后置评分: value_quality、capital_confirmed、controlled_reversal；风险: volume_spike、风险1",
+    "tags": [
+      "value_quality",
+      "capital_confirmed",
+      "controlled_reversal"
+    ]
+  },
+  "scores": {
+    "balanced_alpha": {
+      "000002": {
+        "factor_activity_score": 84.01,
+        "factor_liquidity_score": 66.6667,
+        "factor_momentum_score": 75.6202,
+        "factor_reversal_score": 5.0,
+        "factor_size_score": 66.6667,
+        "factor_stability_score": 52.5,
+        "factor_theme_heat_score": 83.4,
+        "factor_topic_alignment_score": 84.5,
+        "factor_value_score": 57.5,
+        "screen_score": 65.09554
+      },
+      "300003": {
+        "factor_activity_score": 54.7263,
+        "factor_liquidity_score": 33.3333,
+        "factor_momentum_score": 32.4432,
+        "factor_reversal_score": 100.0,
+        "factor_size_score": 33.3333,
+        "factor_stability_score": 28.19,
+        "factor_theme_heat_score": 39.6,
+        "factor_topic_alignment_score": 75.0,
+        "factor_value_score": 33.5625,
+        "screen_score": 39.4441275
+      },
+      "600001": {
+        "factor_activity_score": 79.0488,
+        "factor_liquidity_score": 100.0,
+        "factor_momentum_score": 67.7935,
+        "factor_reversal_score": 37.5,
+        "factor_size_score": 100.0,
+        "factor_stability_score": 74.94,
+        "factor_theme_heat_score": 72.84,
+        "factor_topic_alignment_score": 80.25,
+        "factor_value_score": 90.375,
+        "screen_score": 80.8083125
+      }
+    },
+    "blend_small_pool": {
+      "factor_value_score": 90.375,
+      "n": 5,
+      "screen_score": 90.375
+    },
+    "capital_heat": {
+      "000002": {
+        "factor_activity_score": 80.41,
+        "factor_liquidity_score": 66.6667,
+        "factor_momentum_score": 76.603,
+        "factor_reversal_score": 5.0,
+        "factor_size_score": 66.6667,
+        "factor_stability_score": 52.5,
+        "factor_theme_heat_score": 83.4,
+        "factor_topic_alignment_score": 84.5,
+        "factor_value_score": 57.5,
+        "screen_score": 71.4844266667
+      },
+      "300003": {
+        "factor_activity_score": 51.0963,
+        "factor_liquidity_score": 33.3333,
+        "factor_momentum_score": 32.4432,
+        "factor_reversal_score": 100.0,
+        "factor_size_score": 33.3333,
+        "factor_stability_score": 28.19,
+        "factor_theme_heat_score": 39.6,
+        "factor_topic_alignment_score": 75.0,
+        "factor_value_score": 33.5625,
+        "screen_score": 40.8011073333
+      },
+      "600001": {
+        "factor_activity_score": 68.2188,
+        "factor_liquidity_score": 100.0,
+        "factor_momentum_score": 67.7935,
+        "factor_reversal_score": 37.5,
+        "factor_size_score": 100.0,
+        "factor_stability_score": 74.94,
+        "factor_theme_heat_score": 72.84,
+        "factor_topic_alignment_score": 80.25,
+        "factor_value_score": 90.375,
+        "screen_score": 73.07317
+      }
+    },
+    "dual_low": {
+      "000002": {
+        "factor_activity_score": 73.18,
+        "factor_liquidity_score": 66.6667,
+        "factor_momentum_score": 60.3868,
+        "factor_reversal_score": 5.0,
+        "factor_size_score": 66.6667,
+        "factor_stability_score": 43.5,
+        "factor_theme_heat_score": 83.4,
+        "factor_topic_alignment_score": 84.5,
+        "factor_value_score": 57.5,
+        "screen_score": 55.2400133333
+      },
+      "300003": {
+        "factor_activity_score": 58.3562,
+        "factor_liquidity_score": 33.3333,
+        "factor_momentum_score": 32.8527,
+        "factor_reversal_score": 100.0,
+        "factor_size_score": 33.3333,
+        "factor_stability_score": 28.19,
+        "factor_theme_heat_score": 39.6,
+        "factor_topic_alignment_score": 75.0,
+        "factor_value_score": 33.5625,
+        "screen_score": 38.8368116667
+      },
+      "600001": {
+        "factor_activity_score": 85.3712,
+        "factor_liquidity_score": 100.0,
+        "factor_momentum_score": 67.7935,
+        "factor_reversal_score": 37.5,
+        "factor_size_score": 100.0,
+        "factor_stability_score": 74.94,
+        "factor_theme_heat_score": 72.84,
+        "factor_topic_alignment_score": 80.25,
+        "factor_value_score": 90.375,
+        "screen_score": 83.281975
+      }
+    },
+    "low_volatility_quality": {
+      "000002": {
+        "factor_activity_score": 75.8875,
+        "factor_liquidity_score": 66.6667,
+        "factor_momentum_score": 67.7578,
+        "factor_reversal_score": 5.0,
+        "factor_size_score": 66.6667,
+        "factor_stability_score": 35.1,
+        "factor_theme_heat_score": 83.4,
+        "factor_topic_alignment_score": 84.5,
+        "factor_value_score": 57.5,
+        "screen_score": 55.8352693333
+      },
+      "300003": {
+        "factor_activity_score": 57.4488,
+        "factor_liquidity_score": 33.3333,
+        "factor_momentum_score": 32.4432,
+        "factor_reversal_score": 100.0,
+        "factor_size_score": 33.3333,
+        "factor_stability_score": 7.64,
+        "factor_theme_heat_score": 39.6,
+        "factor_topic_alignment_score": 75.0,
+        "factor_value_score": 33.5625,
+        "screen_score": 29.1402506667
+      },
+      "600001": {
+        "factor_activity_score": 87.1713,
+        "factor_liquidity_score": 100.0,
+        "factor_momentum_score": 67.7935,
+        "factor_reversal_score": 37.5,
+        "factor_size_score": 100.0,
+        "factor_stability_score": 74.94,
+        "factor_theme_heat_score": 72.84,
+        "factor_topic_alignment_score": 80.25,
+        "factor_value_score": 90.375,
+        "screen_score": 83.05792
+      }
+    },
+    "oversold_reversal": {
+      "000002": {
+        "factor_activity_score": 78.595,
+        "factor_liquidity_score": 66.6667,
+        "factor_momentum_score": 74.419,
+        "factor_reversal_score": 5.0,
+        "factor_size_score": 66.6667,
+        "factor_stability_score": 52.5,
+        "factor_theme_heat_score": 83.4,
+        "factor_topic_alignment_score": 84.5,
+        "factor_value_score": 57.5,
+        "screen_score": 38.4157
+      },
+      "300003": {
+        "factor_activity_score": 56.5412,
+        "factor_liquidity_score": 33.3333,
+        "factor_momentum_score": 33.426,
+        "factor_reversal_score": 100.0,
+        "factor_size_score": 33.3333,
+        "factor_stability_score": 28.19,
+        "factor_theme_heat_score": 39.6,
+        "factor_topic_alignment_score": 75.0,
+        "factor_value_score": 33.5625,
+        "screen_score": 60.400475
+      },
+      "600001": {
+        "factor_activity_score": 84.4638,
+        "factor_liquidity_score": 100.0,
+        "factor_momentum_score": 67.7935,
+        "factor_reversal_score": 23.0,
+        "factor_size_score": 100.0,
+        "factor_stability_score": 74.94,
+        "factor_theme_heat_score": 72.84,
+        "factor_topic_alignment_score": 80.25,
+        "factor_value_score": 90.375,
+        "screen_score": 61.715825
+      }
+    },
+    "us_momentum_quality": {
+      "000002": {
+        "factor_activity_score": 74.1025,
+        "factor_liquidity_score": 66.6667,
+        "factor_momentum_score": 76.603,
+        "factor_reversal_score": 5.0,
+        "factor_size_score": 66.6667,
+        "factor_stability_score": 52.5,
+        "factor_theme_heat_score": 83.4,
+        "factor_topic_alignment_score": 84.5,
+        "factor_value_score": 57.5,
+        "screen_score": 65.9168033333
+      },
+      "300003": {
+        "factor_activity_score": 55.6338,
+        "factor_liquidity_score": 33.3333,
+        "factor_momentum_score": 32.4432,
+        "factor_reversal_score": 100.0,
+        "factor_size_score": 33.3333,
+        "factor_stability_score": 28.19,
+        "factor_theme_heat_score": 39.6,
+        "factor_topic_alignment_score": 75.0,
+        "factor_value_score": 33.5625,
+        "screen_score": 38.9068296667
+      },
+      "600001": {
+        "factor_activity_score": 81.7562,
+        "factor_liquidity_score": 100.0,
+        "factor_momentum_score": 67.7935,
+        "factor_reversal_score": 37.5,
+        "factor_size_score": 100.0,
+        "factor_stability_score": 74.94,
+        "factor_theme_heat_score": 72.84,
+        "factor_topic_alignment_score": 80.25,
+        "factor_value_score": 90.375,
+        "screen_score": 78.486315
+      }
+    },
+    "value_only": {
+      "high_value": {
+        "factor_activity_score": 76.795,
+        "factor_liquidity_score": 50.0,
+        "factor_momentum_score": 56.5,
+        "factor_stability_score": 78.0,
+        "factor_value_score": 50.0,
+        "screen_score": 50.0
+      },
+      "low_value": {
+        "factor_activity_score": 76.795,
+        "factor_liquidity_score": 100.0,
+        "factor_momentum_score": 56.5,
+        "factor_stability_score": 78.0,
+        "factor_value_score": 90.375,
+        "screen_score": 90.375
+      }
+    }
+  },
+  "selection_variant": {
+    "close_scores": {
+      "run-0": [
+        "000001",
+        "000002",
+        "000005"
+      ],
+      "run-1": [
+        "000001",
+        "000002",
+        "000004"
+      ],
+      "run-2": [
+        "000001",
+        "000002",
+        "000004"
+      ],
+      "run-3": [
+        "000001",
+        "000002",
+        "000003"
+      ]
+    },
+    "no_seed_applied": false,
+    "no_seed_codes": [
+      "000001",
+      "000002",
+      "000003"
+    ],
+    "seeded": {
+      "browser-0": {
+        "applied": true,
+        "codes": [
+          "000001",
+          "000002",
+          "000005"
+        ]
+      },
+      "browser-1": {
+        "applied": true,
+        "codes": [
+          "000001",
+          "000002",
+          "000004"
+        ]
+      },
+      "browser-2": {
+        "applied": true,
+        "codes": [
+          "000001",
+          "000002",
+          "000004"
+        ]
+      },
+      "browser-3": {
+        "applied": true,
+        "codes": [
+          "000001",
+          "000002",
+          "000004"
+        ]
+      },
+      "browser-4": {
+        "applied": true,
+        "codes": [
+          "000001",
+          "000002",
+          "000005"
+        ]
+      },
+      "browser-5": {
+        "applied": true,
+        "codes": [
+          "000001",
+          "000002",
+          "000005"
+        ]
+      }
+    }
+  },
+  "strategy_infos": [
+    {
+      "active_filters": [
+        "exclude_st",
+        "price_min",
+        "price_max",
+        "amount_min",
+        "market_cap_min",
+        "pe_ttm_min",
+        "pe_ttm_max",
+        "pb_min",
+        "pb_max",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "bull_trend"
+      ],
+      "category": "framework",
+      "data_requirements": [
+        "snapshot",
+        "industry_context"
+      ],
+      "description": "综合估值、资金、动量、稳定性的通用候选发现策略",
+      "display_name": "均衡多因子",
+      "factor_weights": {
+        "activity": 0.15,
+        "liquidity": 0.18,
+        "momentum": 0.2,
+        "reversal": 0.05,
+        "size": 0.03,
+        "stability": 0.12,
+        "theme_heat": 0.05,
+        "value": 0.22
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "balanced_alpha",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_turnover_rate"
+        ],
+        "scorecard": [
+          "capital_confirmed_bonus",
+          "hot_money_penalty",
+          "value_quality_bonus",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_hot_change_pct"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "price",
+        "total_mv",
+        "pe_ratio",
+        "pb_ratio",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "medium_liquidity",
+        "execution_style": "multi_factor",
+        "holding_period": "watchlist",
+        "market_regime": [
+          "neutral",
+          "rotation"
+        ],
+        "risk_profile": "balanced",
+        "ui_badge": "多因子"
+      },
+      "tags": [
+        "multi_factor",
+        "balanced",
+        "llm_friendly"
+      ],
+      "version": "1.1"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "price_min",
+        "price_max",
+        "amount_min",
+        "market_cap_min",
+        "pe_ttm_min",
+        "pe_ttm_max",
+        "pb_min",
+        "pb_max",
+        "volume_ratio_min",
+        "turnover_rate_min",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "expectation_repricing",
+        "box_oscillation"
+      ],
+      "category": "income",
+      "data_requirements": [
+        "snapshot"
+      ],
+      "description": "面向高流动性大盘蓝筹的收益质量候选，强调合理估值、稳定成交和防守型持有体验",
+      "display_name": "蓝筹收益质量",
+      "factor_weights": {
+        "activity": 0.06,
+        "liquidity": 0.18,
+        "momentum": 0.05,
+        "reversal": 0.03,
+        "size": 0.12,
+        "stability": 0.26,
+        "value": 0.3
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "blue_chip_income",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_pb",
+          "high_pb_points",
+          "high_turnover_rate",
+          "invalid_pe_points",
+          "low_llm_confidence"
+        ],
+        "scorecard": [
+          "low_llm_confidence",
+          "low_llm_confidence_penalty",
+          "value_quality_bonus",
+          "value_quality_stability_min",
+          "value_quality_value_min",
+          "volume_spike_penalty",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_high_turnover_rate",
+          "activity_high_volume_ratio",
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "momentum_downside_start_pct",
+          "stability_high_turnover_rate",
+          "stability_high_volume_ratio",
+          "stability_hot_change_pct"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "price",
+        "total_mv",
+        "pe_ratio",
+        "pb_ratio",
+        "volume_ratio",
+        "turnover_rate",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "high_liquidity",
+        "execution_style": "income_quality",
+        "holding_period": "watchlist",
+        "market_regime": [
+          "risk_off",
+          "range_bound",
+          "low_rate"
+        ],
+        "risk_profile": "defensive",
+        "ui_badge": "蓝筹收益"
+      },
+      "tags": [
+        "value",
+        "quality",
+        "income",
+        "blue_chip",
+        "defensive",
+        "snapshot_only"
+      ],
+      "version": "1.0"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "price_min",
+        "price_max",
+        "amount_min",
+        "volume_ratio_min",
+        "turnover_rate_min",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "hot_theme",
+        "emotion_cycle"
+      ],
+      "category": "momentum",
+      "data_requirements": [
+        "snapshot",
+        "industry_context"
+      ],
+      "description": "资金活跃、量价同步但未极端过热的短线候选",
+      "display_name": "资金热度",
+      "factor_weights": {
+        "activity": 0.28,
+        "liquidity": 0.16,
+        "momentum": 0.32,
+        "reversal": 0.04,
+        "stability": 0.1,
+        "theme_heat": 0.1
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "capital_heat",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_turnover_rate",
+          "weak_signal_score"
+        ],
+        "scorecard": [
+          "capital_confirmed_bonus",
+          "hot_money_activity_min",
+          "hot_money_penalty",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_high_turnover_rate",
+          "activity_high_volume_ratio",
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_hot_change_pct",
+          "theme_heat_overheat_penalty_slope",
+          "theme_heat_overheat_score"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "price",
+        "volume_ratio",
+        "turnover_rate",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "high_liquidity",
+        "execution_style": "momentum",
+        "holding_period": "short_term",
+        "market_regime": [
+          "risk_on",
+          "high_liquidity"
+        ],
+        "risk_profile": "aggressive",
+        "ui_badge": "资金"
+      },
+      "tags": [
+        "momentum",
+        "capital_flow",
+        "short_term"
+      ],
+      "version": "1.1"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "price_min",
+        "price_max",
+        "amount_min",
+        "market_cap_min",
+        "market_cap_max",
+        "pe_ttm_min",
+        "pe_ttm_max",
+        "pb_min",
+        "pb_max",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "rsi_mean_reversion",
+        "expectation_repricing"
+      ],
+      "category": "value",
+      "data_requirements": [
+        "snapshot"
+      ],
+      "description": "偏稳健的低估值筛选策略，叠加当日活跃度与形态确认，避免长期只命中静态低估值票",
+      "display_name": "双低选股",
+      "factor_weights": {
+        "activity": 0.1,
+        "liquidity": 0.14,
+        "momentum": 0.1,
+        "reversal": 0.06,
+        "size": 0.06,
+        "stability": 0.2,
+        "value": 0.34
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "dual_low",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_turnover_rate",
+          "low_llm_confidence"
+        ],
+        "scorecard": [
+          "value_quality_bonus",
+          "value_quality_stability_min",
+          "value_quality_value_min",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_high_turnover_rate",
+          "activity_high_volume_ratio",
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "momentum_downside_start_pct",
+          "stability_high_turnover_rate",
+          "stability_high_volume_ratio",
+          "stability_hot_change_pct"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "price",
+        "total_mv",
+        "pe_ratio",
+        "pb_ratio",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "medium_liquidity",
+        "execution_style": "mean_reversion",
+        "holding_period": "watchlist",
+        "market_regime": [
+          "risk_off",
+          "range_bound"
+        ],
+        "risk_profile": "defensive",
+        "ui_badge": "价值"
+      },
+      "tags": [
+        "value",
+        "defensive",
+        "low_valuation",
+        "dynamic_signal"
+      ],
+      "version": "1.2"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "price_min",
+        "price_max",
+        "amount_min",
+        "market_cap_min",
+        "pe_ttm_min",
+        "pe_ttm_max",
+        "pb_min",
+        "pb_max",
+        "change_pct_min",
+        "change_pct_max",
+        "change_60d_min",
+        "change_60d_max",
+        "signal_score_min",
+        "range_20d_pct_max",
+        "volatility_20d_pct_max",
+        "max_drawdown_20d_pct_min",
+        "atr_20_pct_max"
+      ],
+      "analysis_skills": [
+        "momentum_quality",
+        "growth_quality"
+      ],
+      "category": "quality",
+      "data_requirements": [
+        "snapshot",
+        "daily_k",
+        "industry_context"
+      ],
+      "description": "偏防守的质量型候选，优先选择波动较低、回撤浅、估值不过热且数据质量可靠的股票",
+      "display_name": "低波质量",
+      "factor_weights": {
+        "activity": 0.08,
+        "liquidity": 0.15,
+        "momentum": 0.12,
+        "reversal": 0.02,
+        "size": 0.08,
+        "stability": 0.3,
+        "theme_heat": 0.05,
+        "value": 0.2
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "low_volatility_quality",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "fetch_failed_daily_points",
+          "high_turnover_rate",
+          "low_daily_quality_points",
+          "low_daily_quality_score",
+          "stale_daily_cache_points",
+          "weak_signal_score"
+        ],
+        "scorecard": [
+          "hot_money_penalty",
+          "value_quality_bonus",
+          "value_quality_stability_min",
+          "volume_spike_penalty",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_60d_overheat_pct",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_high_atr_pct",
+          "stability_high_volatility_pct",
+          "stability_hot_change_pct",
+          "stability_low_daily_quality_penalty_slope",
+          "stability_low_daily_quality_score",
+          "stability_max_drawdown_floor_pct"
+        ]
+      },
+      "required_daily_fields": [
+        "change_60d",
+        "signal_score",
+        "range_20d_pct",
+        "volatility_20d_pct",
+        "max_drawdown_20d_pct",
+        "atr_20_pct"
+      ],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "price",
+        "total_mv",
+        "pe_ratio",
+        "pb_ratio",
+        "change_pct"
+      ],
+      "requires_daily_features": true,
+      "style": {
+        "capital_profile": "medium_liquidity",
+        "execution_style": "quality_defensive",
+        "holding_period": "swing",
+        "market_regime": [
+          "risk_off",
+          "range_bound",
+          "low_volatility"
+        ],
+        "risk_profile": "defensive",
+        "ui_badge": "质量"
+      },
+      "tags": [
+        "quality",
+        "defensive",
+        "low_volatility",
+        "daily_k"
+      ],
+      "version": "1.0"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "price_min",
+        "price_max",
+        "amount_min",
+        "market_cap_min",
+        "pe_ttm_min",
+        "pe_ttm_max",
+        "pb_min",
+        "pb_max",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "bull_trend",
+        "growth_quality"
+      ],
+      "category": "framework",
+      "data_requirements": [
+        "snapshot",
+        "industry_context"
+      ],
+      "description": "兼顾趋势确认和基本面质量的中线候选发现",
+      "display_name": "趋势质量",
+      "factor_weights": {
+        "activity": 0.15,
+        "liquidity": 0.18,
+        "momentum": 0.28,
+        "reversal": 0.04,
+        "size": 0.02,
+        "stability": 0.12,
+        "theme_heat": 0.06,
+        "value": 0.15
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "momentum_quality",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_turnover_rate",
+          "low_llm_confidence"
+        ],
+        "scorecard": [
+          "capital_confirmed_bonus",
+          "hot_money_penalty",
+          "value_quality_bonus",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_hot_change_pct"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "price",
+        "total_mv",
+        "pe_ratio",
+        "pb_ratio",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "high_liquidity",
+        "execution_style": "trend_quality",
+        "holding_period": "swing",
+        "market_regime": [
+          "risk_on",
+          "trend",
+          "rotation"
+        ],
+        "risk_profile": "balanced",
+        "ui_badge": "趋势"
+      },
+      "tags": [
+        "momentum",
+        "quality",
+        "trend",
+        "llm_friendly"
+      ],
+      "version": "1.1"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "price_min",
+        "price_max",
+        "amount_min",
+        "pe_ttm_min",
+        "pe_ttm_max",
+        "pb_min",
+        "pb_max",
+        "turnover_rate_min",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "bottom_volume",
+        "rsi_mean_reversion"
+      ],
+      "category": "reversal",
+      "data_requirements": [
+        "snapshot"
+      ],
+      "description": "跌幅可控、流动性仍在、具备修复观察价值的反转候选",
+      "display_name": "超跌反转",
+      "factor_weights": {
+        "activity": 0.06,
+        "liquidity": 0.18,
+        "reversal": 0.4,
+        "stability": 0.2,
+        "value": 0.16
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "oversold_reversal",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "breakdown_change_pct",
+          "chase_change_pct",
+          "high_turnover_rate",
+          "weak_signal_score"
+        ],
+        "scorecard": [
+          "controlled_reversal_bonus",
+          "controlled_reversal_min",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_downside_start_pct",
+          "reversal_chase_start_pct",
+          "reversal_collapse_penalty_slope",
+          "reversal_collapse_start_pct",
+          "reversal_ideal_change_pct",
+          "rsi_oversold_bonus"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "price",
+        "pe_ratio",
+        "pb_ratio",
+        "turnover_rate",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "medium_liquidity",
+        "execution_style": "reversal",
+        "holding_period": "short_term",
+        "market_regime": [
+          "oversold_repair",
+          "range_bound"
+        ],
+        "risk_profile": "balanced",
+        "ui_badge": "反转"
+      },
+      "tags": [
+        "reversal",
+        "oversold",
+        "repair"
+      ],
+      "version": "1.1"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "price_min",
+        "price_max",
+        "amount_min",
+        "market_cap_min",
+        "market_cap_max",
+        "pe_ttm_min",
+        "pe_ttm_max",
+        "pb_min",
+        "pb_max",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "expectation_repricing",
+        "growth_quality"
+      ],
+      "category": "value",
+      "data_requirements": [
+        "snapshot"
+      ],
+      "description": "估值合理、流动性充足、波动不过热，并要求有温和活跃度确认的稳健候选",
+      "display_name": "稳健价值",
+      "factor_weights": {
+        "activity": 0.08,
+        "liquidity": 0.18,
+        "momentum": 0.08,
+        "reversal": 0.04,
+        "size": 0.06,
+        "stability": 0.24,
+        "value": 0.32
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "quality_value",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_turnover_rate",
+          "low_llm_confidence"
+        ],
+        "scorecard": [
+          "value_quality_bonus",
+          "value_quality_stability_min",
+          "value_quality_value_min",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_high_turnover_rate",
+          "stability_high_volume_ratio",
+          "stability_hot_change_pct"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "price",
+        "total_mv",
+        "pe_ratio",
+        "pb_ratio",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "medium_liquidity",
+        "execution_style": "quality_value",
+        "holding_period": "watchlist",
+        "market_regime": [
+          "risk_off",
+          "range_bound"
+        ],
+        "risk_profile": "defensive",
+        "ui_badge": "稳健"
+      },
+      "tags": [
+        "value",
+        "quality",
+        "stability",
+        "dynamic_signal"
+      ],
+      "version": "1.1"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "amount_min",
+        "turnover_rate_min",
+        "require_ma_bullish",
+        "require_price_above_ma20",
+        "signal_score_min",
+        "volume_ratio_20d_max",
+        "pullback_to_ma20_pct_min",
+        "pullback_to_ma20_pct_max",
+        "volatility_20d_pct_max",
+        "max_drawdown_20d_pct_min",
+        "atr_20_pct_max"
+      ],
+      "analysis_skills": [
+        "shrink_pullback"
+      ],
+      "category": "trend",
+      "data_requirements": [
+        "snapshot",
+        "daily_k"
+      ],
+      "description": "上升趋势中缩量回踩均线支撑，趋势延续的入场机会",
+      "display_name": "缩量回踩",
+      "factor_weights": {
+        "activity": 0.18,
+        "liquidity": 0.15,
+        "momentum": 0.32,
+        "reversal": 0.05,
+        "stability": 0.22,
+        "value": 0.08
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "shrink_pullback",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_turnover_rate",
+          "weak_signal_score"
+        ],
+        "scorecard": [
+          "capital_confirmed_bonus",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_high_volume_ratio",
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_60d_overheat_pct",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_high_atr_pct",
+          "stability_high_volatility_pct",
+          "stability_hot_change_pct",
+          "stability_max_drawdown_floor_pct"
+        ]
+      },
+      "required_daily_fields": [
+        "ma_bullish",
+        "price_above_ma20",
+        "signal_score",
+        "volume_ratio_20d",
+        "pullback_to_ma20_pct",
+        "volatility_20d_pct",
+        "max_drawdown_20d_pct",
+        "atr_20_pct"
+      ],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "turnover_rate"
+      ],
+      "requires_daily_features": true,
+      "style": {
+        "capital_profile": "medium_liquidity",
+        "execution_style": "pullback_continuation",
+        "holding_period": "swing",
+        "market_regime": [
+          "risk_on",
+          "trend"
+        ],
+        "risk_profile": "balanced",
+        "ui_badge": "回踩"
+      },
+      "tags": [
+        "trend",
+        "pullback",
+        "daily_k"
+      ],
+      "version": "1.1"
+    },
+    {
+      "active_filters": [
+        "price_min",
+        "amount_min",
+        "volume_ratio_min",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "bull_trend"
+      ],
+      "category": "momentum",
+      "data_requirements": [
+        "snapshot"
+      ],
+      "description": "面向美股高流动性样本池的量价动量与稳定性筛选，按估算美元成交额、量比与单日涨跌幅筛选活跃标的",
+      "display_name": "美股流动性动量",
+      "factor_weights": {
+        "liquidity": 0.3,
+        "momentum": 0.5,
+        "stability": 0.2
+      },
+      "market_scope": [
+        "us"
+      ],
+      "name": "us_liquid_momentum",
+      "profile_keys": {
+        "portfolio": [
+          "concentration_penalty"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "breakdown_change_pct",
+          "chase_change_pct",
+          "low_llm_confidence"
+        ],
+        "scoring": [
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_high_volume_ratio",
+          "stability_hot_change_pct"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "amount",
+        "price",
+        "volume_ratio",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "high_liquidity",
+        "execution_style": "momentum",
+        "holding_period": "swing",
+        "market_regime": [
+          "risk_on",
+          "trend"
+        ],
+        "risk_profile": "balanced",
+        "ui_badge": "美股动量"
+      },
+      "tags": [
+        "us",
+        "momentum",
+        "liquidity",
+        "snapshot_only"
+      ],
+      "version": "1.0"
+    },
+    {
+      "active_filters": [
+        "price_min",
+        "amount_min",
+        "market_cap_min",
+        "change_pct_min",
+        "change_pct_max"
+      ],
+      "analysis_skills": [
+        "bull_trend"
+      ],
+      "category": "momentum",
+      "data_requirements": [
+        "snapshot"
+      ],
+      "description": "市值至少 20 亿美元，估算成交额至少 2,000 万美元。综合六项因子评分，每个行业最多入选两只。",
+      "display_name": "美股动量质量",
+      "factor_weights": {
+        "activity": 0.18,
+        "liquidity": 0.2,
+        "momentum": 0.34,
+        "reversal": 0.04,
+        "stability": 0.16,
+        "value": 0.08
+      },
+      "market_scope": [
+        "us"
+      ],
+      "name": "us_momentum_quality",
+      "profile_keys": {
+        "portfolio": [
+          "concentration_penalty",
+          "max_same_bucket",
+          "mode"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_turnover_rate",
+          "low_llm_confidence"
+        ],
+        "scoring": [
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "factor_rank_blend",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_hot_change_pct"
+        ]
+      },
+      "required_daily_fields": [],
+      "required_snapshot_fields": [
+        "amount",
+        "price",
+        "total_mv",
+        "change_pct"
+      ],
+      "requires_daily_features": false,
+      "style": {
+        "capital_profile": "high_liquidity",
+        "execution_style": "trend_quality",
+        "holding_period": "swing",
+        "market_regime": [
+          "risk_on",
+          "trend",
+          "rotation"
+        ],
+        "risk_profile": "balanced",
+        "ui_badge": "美股趋势"
+      },
+      "tags": [
+        "momentum",
+        "quality",
+        "trend",
+        "us",
+        "llm_friendly"
+      ],
+      "version": "1.1"
+    },
+    {
+      "active_filters": [
+        "exclude_st",
+        "amount_min",
+        "volume_ratio_min",
+        "turnover_rate_min",
+        "change_pct_min",
+        "change_pct_max",
+        "require_price_above_ma20",
+        "signal_score_min",
+        "macd_status_whitelist",
+        "breakout_20d_pct_min",
+        "range_20d_pct_max",
+        "volume_ratio_20d_min",
+        "body_pct_min",
+        "consolidation_days_20d_min"
+      ],
+      "analysis_skills": [
+        "volume_breakout"
+      ],
+      "category": "trend",
+      "data_requirements": [
+        "snapshot",
+        "daily_k",
+        "industry_context"
+      ],
+      "description": "成交量放大突破关键阻力位，趋势启动信号",
+      "display_name": "放量突破",
+      "factor_weights": {
+        "activity": 0.28,
+        "liquidity": 0.22,
+        "momentum": 0.32,
+        "stability": 0.1,
+        "theme_heat": 0.08
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "name": "volume_breakout",
+      "profile_keys": {
+        "portfolio": [
+          "buckets",
+          "concentration_penalty",
+          "max_same_bucket"
+        ],
+        "risk": [
+          "abnormal_volume_ratio",
+          "chase_change_pct",
+          "high_turnover_rate",
+          "weak_signal_score"
+        ],
+        "scorecard": [
+          "capital_confirmed_bonus",
+          "hot_money_activity_min",
+          "hot_money_penalty",
+          "volume_spike_ratio"
+        ],
+        "scoring": [
+          "activity_high_turnover_rate",
+          "activity_high_volume_ratio",
+          "activity_ideal_turnover_rate",
+          "activity_ideal_volume_ratio",
+          "momentum_chase_penalty_slope",
+          "momentum_chase_start_pct",
+          "stability_hot_change_pct"
+        ]
+      },
+      "required_daily_fields": [
+        "price_above_ma20",
+        "signal_score",
+        "macd_status",
+        "breakout_20d_pct",
+        "range_20d_pct",
+        "volume_ratio_20d",
+        "body_pct",
+        "consolidation_days_20d"
+      ],
+      "required_snapshot_fields": [
+        "name",
+        "amount",
+        "volume_ratio",
+        "turnover_rate",
+        "change_pct"
+      ],
+      "requires_daily_features": true,
+      "style": {
+        "capital_profile": "high_liquidity",
+        "execution_style": "breakout",
+        "holding_period": "short_term",
+        "market_regime": [
+          "risk_on",
+          "trend",
+          "high_volume"
+        ],
+        "risk_profile": "aggressive",
+        "ui_badge": "突破"
+      },
+      "tags": [
+        "momentum",
+        "volume",
+        "breakout"
+      ],
+      "version": "1.2"
+    }
+  ],
+  "strategy_names": [
+    "balanced_alpha",
+    "blue_chip_income",
+    "capital_heat",
+    "dual_low",
+    "low_volatility_quality",
+    "momentum_quality",
+    "oversold_reversal",
+    "quality_value",
+    "shrink_pullback",
+    "us_liquid_momentum",
+    "us_momentum_quality",
+    "volume_breakout"
+  ],
+  "strategy_summary": {
+    "balanced_alpha": {
+      "analysis_skills": [
+        "bull_trend"
+      ],
+      "category": "framework",
+      "display_name": "均衡多因子",
+      "factor_weights": {
+        "activity": 0.15,
+        "liquidity": 0.18,
+        "momentum": 0.2,
+        "reversal": 0.05,
+        "size": 0.03,
+        "stability": 0.12,
+        "theme_heat": 0.05,
+        "value": 0.22
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "multi_factor",
+        "balanced",
+        "llm_friendly"
+      ],
+      "version": "1.1"
+    },
+    "blue_chip_income": {
+      "analysis_skills": [
+        "expectation_repricing",
+        "box_oscillation"
+      ],
+      "category": "income",
+      "display_name": "蓝筹收益质量",
+      "factor_weights": {
+        "activity": 0.06,
+        "liquidity": 0.18,
+        "momentum": 0.05,
+        "reversal": 0.03,
+        "size": 0.12,
+        "stability": 0.26,
+        "value": 0.3
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "value",
+        "quality",
+        "income",
+        "blue_chip",
+        "defensive",
+        "snapshot_only"
+      ],
+      "version": "1.0"
+    },
+    "capital_heat": {
+      "analysis_skills": [
+        "hot_theme",
+        "emotion_cycle"
+      ],
+      "category": "momentum",
+      "display_name": "资金热度",
+      "factor_weights": {
+        "activity": 0.28,
+        "liquidity": 0.16,
+        "momentum": 0.32,
+        "reversal": 0.04,
+        "stability": 0.1,
+        "theme_heat": 0.1
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "momentum",
+        "capital_flow",
+        "short_term"
+      ],
+      "version": "1.1"
+    },
+    "dual_low": {
+      "analysis_skills": [
+        "rsi_mean_reversion",
+        "expectation_repricing"
+      ],
+      "category": "value",
+      "display_name": "双低选股",
+      "factor_weights": {
+        "activity": 0.1,
+        "liquidity": 0.14,
+        "momentum": 0.1,
+        "reversal": 0.06,
+        "size": 0.06,
+        "stability": 0.2,
+        "value": 0.34
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "value",
+        "defensive",
+        "low_valuation",
+        "dynamic_signal"
+      ],
+      "version": "1.2"
+    },
+    "low_volatility_quality": {
+      "analysis_skills": [
+        "momentum_quality",
+        "growth_quality"
+      ],
+      "category": "quality",
+      "display_name": "低波质量",
+      "factor_weights": {
+        "activity": 0.08,
+        "liquidity": 0.15,
+        "momentum": 0.12,
+        "reversal": 0.02,
+        "size": 0.08,
+        "stability": 0.3,
+        "theme_heat": 0.05,
+        "value": 0.2
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "quality",
+        "defensive",
+        "low_volatility",
+        "daily_k"
+      ],
+      "version": "1.0"
+    },
+    "momentum_quality": {
+      "analysis_skills": [
+        "bull_trend",
+        "growth_quality"
+      ],
+      "category": "framework",
+      "display_name": "趋势质量",
+      "factor_weights": {
+        "activity": 0.15,
+        "liquidity": 0.18,
+        "momentum": 0.28,
+        "reversal": 0.04,
+        "size": 0.02,
+        "stability": 0.12,
+        "theme_heat": 0.06,
+        "value": 0.15
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "momentum",
+        "quality",
+        "trend",
+        "llm_friendly"
+      ],
+      "version": "1.1"
+    },
+    "oversold_reversal": {
+      "analysis_skills": [
+        "bottom_volume",
+        "rsi_mean_reversion"
+      ],
+      "category": "reversal",
+      "display_name": "超跌反转",
+      "factor_weights": {
+        "activity": 0.06,
+        "liquidity": 0.18,
+        "reversal": 0.4,
+        "stability": 0.2,
+        "value": 0.16
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "reversal",
+        "oversold",
+        "repair"
+      ],
+      "version": "1.1"
+    },
+    "quality_value": {
+      "analysis_skills": [
+        "expectation_repricing",
+        "growth_quality"
+      ],
+      "category": "value",
+      "display_name": "稳健价值",
+      "factor_weights": {
+        "activity": 0.08,
+        "liquidity": 0.18,
+        "momentum": 0.08,
+        "reversal": 0.04,
+        "size": 0.06,
+        "stability": 0.24,
+        "value": 0.32
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "value",
+        "quality",
+        "stability",
+        "dynamic_signal"
+      ],
+      "version": "1.1"
+    },
+    "shrink_pullback": {
+      "analysis_skills": [
+        "shrink_pullback"
+      ],
+      "category": "trend",
+      "display_name": "缩量回踩",
+      "factor_weights": {
+        "activity": 0.18,
+        "liquidity": 0.15,
+        "momentum": 0.32,
+        "reversal": 0.05,
+        "stability": 0.22,
+        "value": 0.08
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "trend",
+        "pullback",
+        "daily_k"
+      ],
+      "version": "1.1"
+    },
+    "us_liquid_momentum": {
+      "analysis_skills": [
+        "bull_trend"
+      ],
+      "category": "momentum",
+      "display_name": "美股流动性动量",
+      "factor_weights": {
+        "liquidity": 0.3,
+        "momentum": 0.5,
+        "stability": 0.2
+      },
+      "market_scope": [
+        "us"
+      ],
+      "max_output": 5,
+      "tags": [
+        "us",
+        "momentum",
+        "liquidity",
+        "snapshot_only"
+      ],
+      "version": "1.0"
+    },
+    "us_momentum_quality": {
+      "analysis_skills": [
+        "bull_trend"
+      ],
+      "category": "momentum",
+      "display_name": "美股动量质量",
+      "factor_weights": {
+        "activity": 0.18,
+        "liquidity": 0.2,
+        "momentum": 0.34,
+        "reversal": 0.04,
+        "stability": 0.16,
+        "value": 0.08
+      },
+      "market_scope": [
+        "us"
+      ],
+      "max_output": 5,
+      "tags": [
+        "momentum",
+        "quality",
+        "trend",
+        "us",
+        "llm_friendly"
+      ],
+      "version": "1.1"
+    },
+    "volume_breakout": {
+      "analysis_skills": [
+        "volume_breakout"
+      ],
+      "category": "trend",
+      "display_name": "放量突破",
+      "factor_weights": {
+        "activity": 0.28,
+        "liquidity": 0.22,
+        "momentum": 0.32,
+        "stability": 0.1,
+        "theme_heat": 0.08
+      },
+      "market_scope": [
+        "cn"
+      ],
+      "max_output": 5,
+      "tags": [
+        "momentum",
+        "volume",
+        "breakout"
+      ],
+      "version": "1.2"
+    }
+  },
+  "us_checks_cost": [
+    {
+      "current_value": 800,
+      "field": "price",
+      "filter": "price_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "price",
+      "status": "pass",
+      "threshold": 5
+    },
+    {
+      "current_value": 500000000,
+      "field": "amount",
+      "filter": "amount_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "amount",
+      "status": "pass",
+      "threshold": 20000000
+    },
+    {
+      "current_value": 400000000000,
+      "field": "total_mv",
+      "filter": "market_cap_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "total_mv",
+      "status": "pass",
+      "threshold": 2000000000
+    },
+    {
+      "current_value": 1.0,
+      "field": "change_pct",
+      "filter": "change_pct_min",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": -6.0
+    },
+    {
+      "current_value": 1.0,
+      "field": "change_pct",
+      "filter": "change_pct_max",
+      "missing_reason": null,
+      "passed": true,
+      "source_field": "change_pct",
+      "status": "pass",
+      "threshold": 10.0
+    }
+  ],
+  "us_filters_exclude_st": false,
+  "weights": {
+    "all_zero": {
+      "activity": 0.2,
+      "liquidity": 0.2,
+      "momentum": 0.2,
+      "value": 0.4
+    },
+    "default": {
+      "activity": 0.1575,
+      "liquidity": 0.1625,
+      "momentum": 0.1925,
+      "stability": 0.1625,
+      "value": 0.325
+    },
+    "dual_low": {
+      "activity": 0.1,
+      "liquidity": 0.14,
+      "momentum": 0.1,
+      "reversal": 0.06,
+      "size": 0.06,
+      "stability": 0.2,
+      "value": 0.34
+    },
+    "negative_dropped": {
+      "momentum": 1.0,
+      "value": 0.0
+    },
+    "tech_0.2": {
+      "activity": 0.09,
+      "liquidity": 0.2,
+      "momentum": 0.11,
+      "stability": 0.2,
+      "value": 0.4
+    },
+    "tiny": {
+      "momentum": 0.6,
+      "value": 0.4
+    }
+  }
+}

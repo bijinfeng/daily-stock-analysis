@@ -1,0 +1,49 @@
+# 原版功能 → 插件 → API → 页面 → 验收矩阵
+
+图例：`[x]` 已实现并有自动化证据；`[~]` 已有骨架/契约但未覆盖全部原版能力；
+`[ ]` 尚未实现；`[gap]` 明确记录的可接受缺口。
+
+| 原版功能域 | 目标插件 | API 前缀 | 页面 | 当前状态 | 验收入口 |
+| --- | --- | --- | --- | --- | --- |
+| 插件宿主 / 生命周期 / 依赖拓扑 | `dsa-plugin-host` | `/api/plugins` | 插件中心（宿主页） | `[x]` 注册、拓扑、循环、禁用、失败隔离、逆序停止 | `cargo test -p dsa-plugin-host` |
+| 配置 schema / 脱敏 | `dsa-service-config` | `/api/v1/system/config*` | 系统设置 | `[~]` schema 校验、环境覆盖、脱敏已完成；配置 CRUD 待接 | `cargo test -p dsa-service-config` |
+| SQLite 迁移 / 备份 / 完整性 | `dsa-service-storage` | `/api/v1/data/overview` | 数据中心 | `[~]` migration ledger、WAL、busy timeout、在线备份/恢复已完成；36 表迁移待逐域补 | `cargo test -p dsa-service-storage` |
+| 任务队列 / 取消 / 超时 / 重试 / 进度 | `dsa-service-jobs` | `/api/v1/analysis/tasks*` | 今日概览 / 任务 | `[~]` 内存队列核心语义完成；持久化、认领、SSE 待接 | `cargo test -p dsa-service-jobs` |
+| 事件总线 | `dsa-service-events` | — | — | `[x]` 版本化事件、topic 通配符 | `cargo test -p dsa-service-events` |
+| 出站 HTTP / 限频 / fixture | `dsa-service-http` | — | — | `[x]` 策略、token bucket、fixture transport | `cargo test -p dsa-service-http` |
+| 认证 / 会话 / PBKDF2 / 限流 | `dsa-service-security` | `/api/v1/auth/*` | 登录 / 系统设置 | `[x]` Python 兼容哈希与会话格式、cookie 中间件 | `cargo test -p dsa-service-security -p dsa-service-api` |
+| 行情源 16 个 | `market-core` + `market-*` | `/api/v1/stocks/*/quote`、`/api/v1/stocks/*/history` | 今日概览 / 数据中心 | `[x]` 16 个源均为独立插件，含限频/fallback/健康度/能力边界；`lite`/`standard`/`full` 三档裁剪；真实网络与 fixture 均已验证 | `cargo test --workspace`、`docs/PHASE_2_ACCEPTANCE.md` |
+| 新闻 / 搜索 / 舆情 | `intelligence-core` + `search-*` | `/api/v1/intelligence/*` | 数据中心 | `[ ]` | 待阶段 4 |
+| LLM 全 provider | `llm-core` + `llm-*` | `/api/v1/agent/models`、`/system/config/llm/*` | 策略问股 / 系统设置 | `[~]` `llm-core` 已实现（协议适配、多 Key 轮询、降级、流式、用量事件，8 个单测通过）；provider 插件与 server 组合待做 | `cargo test -p llm-core` |
+| Agent 策略问股 / 20 策略 / MCP | `agent-core`（Rig + AG-UI 1.0 + A2UI 1.0） | `/api/v1/agent/*`（AG-UI SSE） | 策略问股 | `[ ]` | 选型见 `docs/AGENT_FRAMEWORK_AGUI_A2UI_EVALUATION.md`；Rig + AG-UI 1.0 + A2UI 1.0（`vendor/a2ui-nsh` 已集成验证，`nsh test` 46/46） |
+| 分析流水线 | `analysis-core` | `/api/v1/analysis/*`、`/api/v1/history/*`、`/api/v1/market-sentiment/*` | 今日概览 / 报告 | `[~]` 确定性报告构建、Markdown、历史查询/对比、市场情绪快照/趋势/叙事、决策动作归一已有 golden；LLM 生成与 `/api/v1/analysis/analyze` 待阶段 4 | `cargo test -p analysis-core -p dsa-service-analysis-api` |
+| 决策信号 | `decision-signals-core` | `/api/v1/decision-signals/*` | 决策信号 | `[~]` 信号 CRUD、评分/动作策略、guardrail、生命周期、后验结果与统计、复盘记忆、重评估已接入 server；4 个 golden 边界用例待收尾 | `cargo test -p decision-signals-core`（24/28 通过） |
+| 智能选股 12 策略包 | `screening-core` | `/api/v1/screening/*` | 智能选股 | `[~]` 12 个内置策略包（10 A 股 + 2 美股）、硬过滤/因子/风控/组合/scorecard/选择变体/持久化 golden 对齐；API 5 条路由、界面 4 个视图与 5 个界面测试完成；另有 20 个 Agent 分析策略在阶段 4，与选股策略包不是同一组 | `cargo test -p screening-core --test golden`、`cargo test -p dsa-service-screening-api`、`nsh test`、`screenshots/screener-*.png` |
+| 组合 FIFO / 导入 / 风控 | `portfolio-core` | `/api/v1/portfolio/*` | 真实持仓 | `[~]` 账户/交易/现金/公司行动 CRUD、FIFO+AVG 重放、同日事件顺序、拆股分红、快照、基础风险、华泰/中信/招商 CSV 解析与去重导入；界面含持仓与风险、交易流水分页/删除、CSV 解析与导入、3 个对话框与 5 个界面测试；FX 在线刷新、180 日回撤序列、持仓分析任务、watchlist 待补 | `cargo test -p portfolio-core -p dsa-service-portfolio-api`、`nsh test`、`screenshots/holdings-*.png` |
+| 回测 | `backtest-core` | `/api/v1/backtest/*` | 历史回测 | `[x]` 参数化回测（MA 交叉/买入持有/RSI 均值回归）、结果分页、整体/个股绩效汇总、策略目录，golden 与 API 契约通过 | `cargo test -p backtest-core -p dsa-service-backtest-api` |
+| 告警 | `alert-core` | `/api/v1/alerts/*` | 提醒 | `[~]` 规则 CRUD/启停/PATCH 语义、价格/涨跌/成交量/技术指标/组合/市场类型、dry-run、触发与通知历史、同日去重、冷却与 worker 评估器；worker 尚未接入 server 调度任务 | `cargo test -p alert-core -p dsa-service-alert-api` |
+| 通知 15 渠道 | `notify-core` + `notify-*` | `/api/v1/system/config/notification/*` | 系统设置 | `[ ]` | 待阶段 4 |
+| Bot 长连接 4 平台 | `bot-*` | — | 系统设置 | `[ ]` | 待阶段 4 |
+| Token 用量 / doctor | `usage-core` / `system-core` | `/api/v1/usage/*`、`/api/v1/system/doctor` | Token 用量 / 系统设置 | `[ ]` | 待阶段 4 |
+| UI 页面 12 个 | `dsa-ui-api` + UI 插件 | `/api/ui/manifest` | 全部 | `[~]` 11 个工作区入口 + UiRegistry 契约；已接真实页面：今日概览、数据中心、提醒、决策信号、智能选股、真实持仓、Token 用量（静态空态）、系统设置、登录；待做：策略问股（阶段 4）、历史回测、组件画廊 | `nsh check && nsh test`、`screenshots/*.png` |
+| 路由系统（导航/地址同步/深链） | `src/routes.ts` + `src/router.ts` | — | 全部页面 | `[x]` 采用 NSH 官方 gallery 写法：路由表 + `route` signal + `UrlScheme` 同步地址、后退/前进、深链与未知路径回落；Web 页面标题随路由变化尚未做，见 `docs/UI_REDESIGN.md` 11.1 | `nsh check && nsh test`、`nsh test --target web` |
+| 旧数据导入向导 | `import-core` | `/api/v1/system/config/import` | 系统设置 | `[ ]` | 待阶段 5 |
+| 桌面 / Web / Docker / 裁剪 | `server` + 打包脚本 | `/api/health` | — | `[~]` 进程内 Axum + 随机 loopback 端口 + 143 路由基线；打包和 Web 静态包待做 | `cargo test -p dsa-server` |
+| 桌面安全令牌 / 健康挑战 | `dsa-service-api` | `/api/health` | — | `[~]` loopback 绑定、HMAC 健康证明头和常量时间令牌比较已完成；桌面会话 cookie 门禁待接 | `cargo test -p dsa-service-api -p dsa-server` |
+| 导入/导出配置 | `system-core` | `/api/v1/system/config/export|import` | 系统设置 | `[ ]` | 待阶段 5 |
+
+## 当前阶段的验收底线
+
+阶段 1 / 阶段 2 必须保持：
+
+- 禁用任一行情插件不影响宿主启动；
+- 插件初始化失败不拖垮其他插件；
+- 依赖循环在启动前被拒绝；
+- 认证开启时受保护 API 返回统一 JSON 错误，登录后 cookie 可访问；
+- SQLite 迁移幂等、备份可恢复且经过 `integrity_check`；
+- 16 个行情源均可作为独立插件注册、启停与降级，禁用后历史数据可从 SQLite 缓存回退；
+- `GET /api/v1/stocks/{code}/quote` 与 `GET /api/v1/stocks/{code}/history?period=daily&days=N` 契约与 fixture 对齐，非法参数返回 422；
+- 插件宿主 `set_enabled` 的启用/禁用状态与 `MarketRegistry` 自动同步；
+- 数据中心页覆盖加载、错误重试、空数据、切换区间与窄窗口布局；
+- 界面 `nsh check` / `nsh test` 全通过，且至少一项界面测试验证 Rust 契约输出。
+
