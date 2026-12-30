@@ -7,6 +7,10 @@ import {
   Activity,
 } from "nsh-icon-lucide";
 import {
+  Alert,
+  AlertAction,
+  AlertDescription,
+  AlertTitle,
   Badge,
   Field,
   FieldError,
@@ -84,6 +88,57 @@ function quoteName(quote: StockQuote, code: string): string {
   return quote.stock_name.trim() || code;
 }
 
+function fmtVolumeWithUnit(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return value >= 10000 ? `${fmtVolume(value)}手` : `${fmtVolume(value)} 手`;
+}
+
+function dataErrorDetail(error: unknown): { summary: string; technical: string; internal: boolean } {
+  const raw = errorMessage(error).trim();
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("apikey") ||
+    lower.includes("invalid configuration") ||
+    lower.includes("plugin market-core failed") ||
+    lower.includes("failed during start")
+  ) {
+    return { summary: "行情服务暂不可用，请检查数据源配置", technical: raw, internal: true };
+  }
+  if (lower.includes("invalid date") || lower.includes("not-a-date")) {
+    return { summary: "日期格式无效，请使用 YYYY-MM-DD", technical: raw, internal: true };
+  }
+  return { summary: raw || "请求失败", technical: raw, internal: false };
+}
+
+function DataErrorBlock(props: { title: string; error: unknown; onRetry: () => void }) {
+  const detail = () => dataErrorDetail(props.error);
+  const open = signal<string[]>([]);
+  return (
+    <View class="gap-2">
+      <Alert variant="destructive" icon="triangle-alert">
+        <AlertTitle>{props.title}</AlertTitle>
+        <AlertDescription>{detail().summary}</AlertDescription>
+        <AlertAction>
+          <Button variant="outline" size="sm" onPress={props.onRetry} accessibilityLabel="重试">
+            <Icon icon={RefreshCw} size={14} class="text-current" />
+            <Text class="text-sm text-current">重试</Text>
+          </Button>
+        </AlertAction>
+      </Alert>
+      <If when={detail().internal && detail().technical}>
+        <Accordion value={open()} onChange={({ value }) => open.set(value)}>
+          <AccordionItem value="error-technical">
+            <AccordionTrigger>技术详情</AccordionTrigger>
+            <AccordionPanel>
+              <Text class="select-text font-mono text-xs text-muted-foreground">{detail().technical}</Text>
+            </AccordionPanel>
+          </AccordionItem>
+        </Accordion>
+      </If>
+    </View>
+  );
+}
+
 function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: number }) {
   const quote = () => props.quote;
   const name = () => quoteName(props.quote, quote().stock_code);
@@ -129,7 +184,7 @@ function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: n
           <View class="min-w-[104px] gap-0.5">
             <Text class="text-xs text-muted-foreground">成交量</Text>
             <Text class="font-mono text-sm tabular-nums text-foreground">
-              {fmtVolume(quote().volume)} 手
+              {fmtVolumeWithUnit(quote().volume)}
             </Text>
           </View>
           <View class="min-w-[104px] gap-0.5">
@@ -147,7 +202,7 @@ function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: n
           {direction() === "up" ? "红涨" : direction() === "down" ? "绿跌" : "平盘"}
         </Badge>
         <Text class="text-xs text-muted-foreground">
-          红涨绿跌，涨跌幅以昨收为基准；历史数据来自 SQLite 缓存或已配置数据源。
+          红涨绿跌，涨跌幅以昨收为基准；历史日线来自本地缓存或已配置的数据源。
         </Text>
       </View>
     </View>
@@ -156,6 +211,7 @@ function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: n
 
 function BarsTable(props: { history: StockHistory }) {
   const rows = () => props.history.data;
+  const hasAmount = () => rows().some((bar) => bar.amount !== null && bar.amount !== undefined);
   return (
     <View class="gap-2">
       <View class="flex-row flex-wrap items-baseline justify-between gap-2">
@@ -178,7 +234,9 @@ function BarsTable(props: { history: StockHistory }) {
               <TableHead class={TABLE_COL.numeric}>收盘</TableHead>
               <TableHead class={TABLE_COL.change}>涨跌幅</TableHead>
               <TableHead class={TABLE_COL.volume}>成交量</TableHead>
-              <TableHead class={TABLE_COL.volume}>成交额</TableHead>
+              <If when={hasAmount()}>
+                <TableHead class={TABLE_COL.volume}>成交额</TableHead>
+              </If>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -211,9 +269,11 @@ function BarsTable(props: { history: StockHistory }) {
                   <TableCell class={TABLE_COL.volume}>
                     <Text class="font-mono text-xs tabular-nums text-foreground">{fmtVolume(bar().volume)}</Text>
                   </TableCell>
-                  <TableCell class={TABLE_COL.volume}>
-                    <Text class="font-mono text-xs tabular-nums text-foreground">{fmtAmount(bar().amount)}</Text>
-                  </TableCell>
+                  <If when={hasAmount()}>
+                    <TableCell class={TABLE_COL.volume}>
+                      <Text class="font-mono text-xs tabular-nums text-foreground">{fmtAmount(bar().amount)}</Text>
+                    </TableCell>
+                  </If>
                 </TableRow>
               )}
             </Each>
@@ -258,6 +318,22 @@ function providerLabel(id: string): string {
     "market.tushare": "Tushare",
     "market.baostock": "BaoStock",
     "market.yfinance": "Yahoo Finance",
+    efinance: "东方财富",
+    akshare: "AKShare",
+    sina: "新浪财经",
+    tencent: "腾讯财经",
+    tushare: "Tushare",
+    baostock: "BaoStock",
+    yfinance: "Yahoo Finance",
+    alphavantage: "Alpha Vantage",
+    eastmoney: "东方财富（东财接口）",
+    finnhub: "Finnhub",
+    hithink: "同花顺",
+    miaoxiang: "妙想",
+    stooq: "Stooq",
+    tickflow: "TickFlow",
+    tickplus: "TickPlus",
+    tw_institutional: "台湾法人",
   };
   return map[id] ?? id.replace(/^market\./, "");
 }
@@ -289,6 +365,7 @@ function capabilityLabel(key: string): string {
 
 function DataOverviewPanel() {
   const tick = signal(0);
+  const openErrors = signal<string[]>([]);
   const overview = resource(tick, async (_t, { signal: abort }) => fetchDataOverview(abort));
   const capabilities = resource(tick, async (_t, { signal: abort }) => fetchDataCapabilities(abort));
   const error = () => overview.error() ?? capabilities.error();
@@ -313,6 +390,9 @@ function DataOverviewPanel() {
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>缓存与数据源</Text>
             <View class="flex-row flex-wrap gap-2">
+              <Badge variant="success" presentation="dot">
+                正常 {(data()!.providers ?? []).filter((item) => item.healthy).length}/{(data()!.providers ?? []).length}
+              </Badge>
               <Badge variant="secondary">缓存命中 {data()!.cache?.hits ?? 0}</Badge>
               <Badge variant="secondary">未命中 {data()!.cache?.misses ?? 0}</Badge>
             </View>
@@ -323,31 +403,39 @@ function DataOverviewPanel() {
           <If when={(data()!.providers ?? []).length === 0}>
             <Text class="text-xs text-muted-foreground">当前没有已注册的行情数据源。</Text>
           </If>
-          <Each of={data()!.providers ?? []} key={(provider) => provider.id}>
-            {(provider) => (
-              <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
-                <Badge variant={provider().healthy ? "success" : "warning"} presentation="dot">{providerLabel(provider().id)}</Badge>
-                <Text class="text-xs text-foreground">{provider().healthy ? "健康" : "异常"}</Text>
-                <Text class="text-xs text-muted-foreground">{provider().enabled ? "已启用" : "已禁用"}</Text>
-                <Text class="font-mono text-xs text-muted-foreground">
-                  {provider().latency_ms !== null && provider().latency_ms !== undefined ? `${provider().latency_ms} ms` : "延迟 —"}
-                </Text>
-                <If when={provider().last_error}>
-                  <Text class="min-w-[120px] flex-1 text-xs text-destructive">
-                    启动失败：{providerErrorMessage(provider().last_error)}
-                  </Text>
-                  <Accordion value={[]} class="w-full">
-                    <AccordionItem value={`err-${provider().id}`}>
-                      <AccordionTrigger>技术详情</AccordionTrigger>
-                      <AccordionPanel>
-                        <Text class="select-text font-mono text-xs text-muted-foreground">{provider().last_error}</Text>
-                      </AccordionPanel>
-                    </AccordionItem>
-                  </Accordion>
-                </If>
-              </View>
-            )}
-          </Each>
+          <View class="grid grid-cols-1 gap-2 md:grid-cols-2">
+            <Each of={data()!.providers ?? []} key={(provider) => provider.id}>
+              {(provider) => (
+                <View class="gap-1.5 rounded-(--radius-sm) border border-border px-2.5 py-2">
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <Badge variant={provider().healthy ? "success" : "warning"} presentation="dot">
+                      <Text class="line-clamp-1">{providerLabel(provider().id)}</Text>
+                    </Badge>
+                    <Text class="text-xs text-foreground">{provider().healthy ? "健康" : "异常"}</Text>
+                    <Text class="text-xs text-muted-foreground">{provider().enabled ? "已启用" : "已禁用"}</Text>
+                    <Text class="font-mono text-xs text-muted-foreground">
+                      {provider().latency_ms !== null && provider().latency_ms !== undefined
+                        ? `延迟 ${provider().latency_ms} ms`
+                        : "延迟未知"}
+                    </Text>
+                  </View>
+                  <If when={provider().last_error}>
+                    <Text class="text-xs text-destructive">
+                      启动失败：{providerErrorMessage(provider().last_error)}
+                    </Text>
+                    <Accordion value={openErrors()} onChange={({ value }) => openErrors.set(value)}>
+                      <AccordionItem value={`err-${provider().id}`}>
+                        <AccordionTrigger>技术详情</AccordionTrigger>
+                        <AccordionPanel>
+                          <Text class="select-text font-mono text-xs text-muted-foreground">{provider().last_error}</Text>
+                        </AccordionPanel>
+                      </AccordionItem>
+                    </Accordion>
+                  </If>
+                </View>
+              )}
+            </Each>
+          </View>
         </View>
 
         <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
@@ -400,6 +488,24 @@ function IntelligencePanel() {
   const creating = signal(false);
   const testing = signal(false);
   const testMessage = signal("");
+  const formErrors = signal<Record<string, string>>({});
+  const formErrorOf = (field: string) => () => formErrors()[field] ?? "";
+  const setFormError = (field: string, message: string) =>
+    formErrors.update((current) => ({ ...current, [field]: message }));
+  const clearFormError = (field: string) =>
+    formErrors.update((current) => {
+      if (!(field in current)) return current;
+      const next = { ...current };
+      delete next[field];
+      return next;
+    });
+  const validateSource = () => {
+    const next: Record<string, string> = {};
+    if (!sourceName().trim()) next.name = "请输入情报源名称";
+    if (!sourceUrl().trim()) next.url = "请输入情报源 URL";
+    formErrors.set(next);
+    return Object.keys(next).length === 0;
+  };
   const searchQuery = signal("");
   const searching = signal(false);
   const searchResult = signal<IntelligenceSearchResult | null>(null);
@@ -422,10 +528,7 @@ function IntelligencePanel() {
 
   const testSource = async () => {
     const payload = input();
-    if (!payload.name || !payload.url) {
-      testMessage.set("请填写情报源名称与 URL");
-      return;
-    }
+    if (!validateSource()) return;
     testing.set(true);
     testMessage.set("");
     try {
@@ -443,10 +546,7 @@ function IntelligencePanel() {
 
   const createSource = async () => {
     const payload = input();
-    if (!payload.name || !payload.url) {
-      testMessage.set("请填写情报源名称与 URL");
-      return;
-    }
+    if (!validateSource()) return;
     creating.set(true);
     try {
       await createIntelligenceSource(payload);
@@ -505,74 +605,31 @@ function IntelligencePanel() {
     <View class="gap-4">
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
         <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>新建情报源</Text>
-        <View class="flex-row flex-wrap gap-2">
-          <Input value={sourceName()} onChange={({ value }) => sourceName.set(value)} placeholder="名称，例如 财联社热门" accessibilityLabel="情报源名称" class="min-w-[180px] flex-1" />
-          <Input value={sourceUrl()} onChange={({ value }) => sourceUrl.set(value)} placeholder="RSS / NewsNow 地址或搜索词" accessibilityLabel="情报源 URL" class="min-w-[220px] flex-[2]" />
-          <Select items={INTEL_TYPE_ITEMS} value={sourceType()} onChange={({ value }) => { if (value) sourceType.set(value); }} accessibilityLabel="情报源类型" class="w-[128px]" />
-          <Input value={sourceMarket()} onChange={({ value }) => sourceMarket.set(value)} placeholder="市场" accessibilityLabel="情报源市场" class="w-[96px]" />
+        <View class="flex-row flex-wrap gap-3">
+          <Field class="min-w-[180px] flex-1" invalid={formErrorOf("name")().length > 0}>
+            <FieldLabel><Text>名称 *</Text></FieldLabel>
+            <Input value={sourceName()} onChange={({ value }) => { sourceName.set(value); clearFormError("name"); }} placeholder="例如 财联社热门" accessibilityLabel="情报源名称" />
+            <FieldError>{formErrorOf("name")()}</FieldError>
+          </Field>
+          <Field class="min-w-[220px] flex-[2]" invalid={formErrorOf("url")().length > 0}>
+            <FieldLabel><Text>URL / 搜索词 *</Text></FieldLabel>
+            <Input value={sourceUrl()} onChange={({ value }) => { sourceUrl.set(value); clearFormError("url"); }} placeholder="RSS / NewsNow 地址或搜索词" accessibilityLabel="情报源 URL" />
+            <FieldError>{formErrorOf("url")()}</FieldError>
+          </Field>
+          <Field class="w-[128px] flex-none">
+            <FieldLabel><Text>类型</Text></FieldLabel>
+            <Select items={INTEL_TYPE_ITEMS} value={sourceType()} onChange={({ value }) => { if (value) sourceType.set(value); }} accessibilityLabel="情报源类型" />
+          </Field>
+          <Field class="w-[96px] flex-none">
+            <FieldLabel><Text>市场</Text></FieldLabel>
+            <Input value={sourceMarket()} onChange={({ value }) => sourceMarket.set(value)} placeholder="cn" accessibilityLabel="情报源市场" />
+          </Field>
         </View>
         <View class="flex-row flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" loading={testing()} onPress={testSource} accessibilityLabel="测试情报源"><Text class="text-sm text-current">测试连接</Text></Button>
           <Button size="sm" loading={creating()} onPress={createSource} accessibilityLabel="创建情报源"><Text class="text-sm text-current">创建情报源</Text></Button>
           <If when={testMessage()}><Text class="text-xs text-muted-foreground">{testMessage()}</Text></If>
         </View>
-      </View>
-
-      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
-        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情报源列表</Text>
-        <If when={sources.error()}>
-          <If when={isServiceUnavailable(sources.error())}>
-            <DisabledAlert title="情报源不可用" onRetry={() => sources.refetch()} />
-          </If>
-          <If when={!isServiceUnavailable(sources.error())}>
-            <ErrorAlert title="无法加载情报源" error={sources.error()} onRetry={() => sources.refetch()} />
-          </If>
-        </If>
-        <If when={sources.loading() && !sources()}><LoadingCard rows={2} label="正在加载情报源" /></If>
-        <If when={sources() && !sources.error() && sourceList().length === 0}>
-          <Text class="text-xs text-muted-foreground">暂无情报源，可在上方创建。</Text>
-        </If>
-        <Each of={sourceList()} key={(source) => source.id}>
-          {(source) => (
-            <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
-              <Badge variant={source().enabled ? "success" : "secondary"}>{source().name}</Badge>
-              <Badge variant="secondary">{source().source_type} · {source().market}</Badge>
-              <Text class="min-w-[180px] flex-1 truncate text-xs text-muted-foreground">{source().url}</Text>
-              <If when={source().last_status}><Text class="text-xs text-muted-foreground">状态 {source().last_status}</Text></If>
-              <If when={source().last_error}><Text class="text-xs text-destructive">{source().last_error}</Text></If>
-              <Button variant="outline" size="xs" loading={fetchingId() === source().id} onPress={() => fetchSource(source())} accessibilityLabel={`抓取情报源 ${source().name}`}>
-                <Text class="text-xs text-current">抓取</Text>
-              </Button>
-            </View>
-          )}
-        </Each>
-      </View>
-
-      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
-        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情报条目</Text>
-        <If when={items.error()}>
-          <If when={isServiceUnavailable(items.error())}>
-            <DisabledAlert title="情报条目不可用" onRetry={() => items.refetch()} />
-          </If>
-          <If when={!isServiceUnavailable(items.error())}>
-            <ErrorAlert title="无法加载情报条目" error={items.error()} onRetry={() => items.refetch()} />
-          </If>
-        </If>
-        <If when={items.loading() && !items()}><LoadingCard rows={2} label="正在加载情报条目" /></If>
-        <If when={items() && !items.error() && itemList().length === 0}>
-          <Text class="text-xs text-muted-foreground">暂无情报条目，创建情报源并抓取后会显示在这里。</Text>
-        </If>
-        <Each of={itemList()} key={(item) => item.id}>
-          {(item) => (
-            <View class="gap-0.5 border-t border-border pt-2">
-              <Text class="text-sm text-foreground">{item().title}</Text>
-              <Text class="text-xs text-muted-foreground">
-                {item().source_name || item().source_type} · {item().published_at || item().fetched_at || "时间未知"}
-              </Text>
-              <If when={item().summary}><Text class="text-xs text-muted-foreground">{item().summary}</Text></If>
-            </View>
-          )}
-        </Each>
       </View>
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
@@ -598,6 +655,63 @@ function IntelligencePanel() {
           </Each>
         </If>
       </View>
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情报源列表</Text>
+        <If when={sources.error()}>
+          <If when={isServiceUnavailable(sources.error())}>
+            <DisabledAlert title="情报源不可用" onRetry={() => sources.refetch()} />
+          </If>
+          <If when={!isServiceUnavailable(sources.error())}>
+            <ErrorAlert title="无法加载情报源" error={sources.error()} onRetry={() => sources.refetch()} />
+          </If>
+        </If>
+        <If when={sources.loading() && !sources()}><LoadingCard rows={2} label="正在加载情报源" /></If>
+        <If when={sources() && !sources.error() && sourceList().length === 0}>
+          <SharedEmptyState icon={Database} title="暂无情报源" description="可在上方填写名称与地址，创建后即可抓取情报。" />
+        </If>
+        <Each of={sourceList()} key={(source) => source.id}>
+          {(source) => (
+            <View class="min-w-0 flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
+              <Badge variant={source().enabled ? "success" : "secondary"} class="max-w-[220px]">{source().name}</Badge>
+              <Badge variant="secondary">{source().source_type} · {source().market}</Badge>
+              <Text class="min-w-0 flex-1 truncate line-clamp-1 text-xs text-muted-foreground">{source().url}</Text>
+              <If when={source().last_status}><Text class="text-xs text-muted-foreground">状态 {source().last_status}</Text></If>
+              <If when={source().last_error}><Text class="text-xs text-destructive">{source().last_error}</Text></If>
+              <Button variant="outline" size="xs" loading={fetchingId() === source().id} onPress={() => fetchSource(source())} accessibilityLabel={`抓取情报源 ${source().name}`}>
+                <Text class="text-xs text-current">抓取</Text>
+              </Button>
+            </View>
+          )}
+        </Each>
+      </View>
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情报条目</Text>
+        <If when={items.error()}>
+          <If when={isServiceUnavailable(items.error())}>
+            <DisabledAlert title="情报条目不可用" onRetry={() => items.refetch()} />
+          </If>
+          <If when={!isServiceUnavailable(items.error())}>
+            <ErrorAlert title="无法加载情报条目" error={items.error()} onRetry={() => items.refetch()} />
+          </If>
+        </If>
+        <If when={items.loading() && !items()}><LoadingCard rows={2} label="正在加载情报条目" /></If>
+        <If when={items() && !items.error() && itemList().length === 0}>
+          <SharedEmptyState icon={Database} title="暂无情报条目" description="创建情报源并抓取后，条目会显示在这里。" />
+        </If>
+        <Each of={itemList()} key={(item) => item.id}>
+          {(item) => (
+            <View class="gap-0.5 border-t border-border pt-2">
+              <Text class="text-sm text-foreground">{item().title}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {item().source_name || item().source_type} · {item().published_at || item().fetched_at || "时间未知"}
+              </Text>
+              <If when={item().summary}><Text class="text-xs text-muted-foreground">{item().summary}</Text></If>
+            </View>
+          )}
+        </Each>
+      </View>
+
     </View>
   );
 }
@@ -633,12 +747,26 @@ function SnapshotSummary(props: { snapshot: SentimentSnapshot }) {
 
 function SentimentPanel() {
   const endDate = signal(new Date().toISOString().slice(0, 10));
+  const endDateInput = signal(new Date().toISOString().slice(0, 10));
+  const dateError = signal("");
   const tick = signal(0);
   const narrativeDate = signal("");
   const narrativeText = signal("");
   const saving = signal(false);
   const narrativeResult = signal<{ analysis?: string | null; next_day_watch?: string | null; risk_notes?: string | null } | null>(null);
   const narrativeError = signal("");
+  const missingOpen = signal<string[]>([]);
+
+  const commitDate = () => {
+    const value = endDateInput().trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      dateError.set("日期格式应为 YYYY-MM-DD，例如 2026-12-30");
+      return;
+    }
+    dateError.set("");
+    endDate.set(value);
+    tick.set(tick() + 1);
+  };
 
   const key = () => `${endDate()}|${tick()}`;
   const snapshots = resource(key, async (_k, { signal: abort }) =>
@@ -681,11 +809,18 @@ function SentimentPanel() {
   return (
     <View class="gap-4">
       <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
-        <Field class="min-w-[180px] flex-1">
+        <Field class="min-w-[180px] flex-1" invalid={dateError().length > 0}>
           <FieldLabel><Text>截止日期</Text></FieldLabel>
-          <Input value={endDate()} onChange={({ value }) => endDate.set(value)} placeholder="YYYY-MM-DD" accessibilityLabel="情绪截止日期" />
+          <Input
+            value={endDateInput()}
+            onChange={({ value }) => { endDateInput.set(value); dateError.set(""); }}
+            onSubmit={commitDate}
+            placeholder="YYYY-MM-DD"
+            accessibilityLabel="情绪截止日期"
+          />
+          <FieldError>{dateError()}</FieldError>
         </Field>
-        <Button size="sm" onPress={() => tick.set(tick() + 1)} accessibilityLabel="加载市场情绪"><Text class="text-sm text-current">加载市场情绪</Text></Button>
+        <Button size="sm" onPress={commitDate} accessibilityLabel="加载市场情绪"><Text class="text-sm text-current">加载市场情绪</Text></Button>
       </View>
 
       <If when={error()}>
@@ -703,7 +838,9 @@ function SentimentPanel() {
       <If when={snapshots() && !snapshots.error()}>
         <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
           <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情绪快照</Text>
-          <If when={snapshotItems().length === 0}><Text class="text-xs text-muted-foreground">暂无市场情绪快照。</Text></If>
+          <If when={snapshotItems().length === 0}>
+            <SharedEmptyState icon={Activity} title="暂无市场情绪快照" description="请更换截止日期，或先生成情绪叙述后再查看。" />
+          </If>
           <Each of={snapshotItems()} key={(item) => item.trade_date}>
             {(item) => <SnapshotSummary snapshot={item()} />}
           </Each>
@@ -716,12 +853,44 @@ function SentimentPanel() {
             <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情绪趋势</Text>
             <Badge variant="secondary">窗口 {trend()!.window_sessions ?? trend()!.items.length} 个交易日</Badge>
           </View>
-          <Text class="text-xs text-muted-foreground">
-            交易日：{(trend()!.session_dates ?? trend()!.items.map((item) => item.trade_date)).join("、") || "—"}
-          </Text>
-          <If when={trend()!.missing_dates && trend()!.missing_dates!.length > 0}>
-            <Text class="text-xs text-warning">缺失日期：{trend()!.missing_dates!.join("、")}</Text>
-          </If>
+          {(() => {
+            const t = trend()!;
+            const sessions = t.session_dates ?? t.items.map((item) => item.trade_date);
+            const total = sessions.length || t.window_sessions || t.items.length;
+            const missing = t.missing_dates ?? [];
+            const allMissing = t.items.length === 0 && missing.length > 0 && missing.length >= total;
+            return (
+              <View class="gap-1">
+                <If when={allMissing}>
+                  <Text class="text-xs text-muted-foreground">
+                    该窗口内 {total} 个交易日均无情绪快照数据，请更换截止日期或先生成情绪数据。
+                  </Text>
+                </If>
+                <If when={!allMissing}>
+                  <Text class="text-xs text-muted-foreground">
+                    有数据 {t.items.length} / {total} 个交易日
+                    {sessions.length > 0 ? `（${sessions[0]} ~ ${sessions[sessions.length - 1]}）` : ""}
+                  </Text>
+                </If>
+                <If when={!allMissing && missing.length > 0}>
+                  <Text class="text-xs text-warning">
+                    缺失 {missing.length}/{total}：{missing.slice(0, 5).join("、")}
+                    {missing.length > 5 ? ` 等 ${missing.length} 个日期` : ""}
+                  </Text>
+                  <If when={missing.length > 5}>
+                    <Accordion value={missingOpen()} onChange={({ value }) => missingOpen.set(value)}>
+                      <AccordionItem value="missing-dates">
+                        <AccordionTrigger>查看全部缺失日期</AccordionTrigger>
+                        <AccordionPanel>
+                          <Text class="text-xs text-muted-foreground">{missing.join("、")}</Text>
+                        </AccordionPanel>
+                      </AccordionItem>
+                    </Accordion>
+                  </If>
+                </If>
+              </View>
+            );
+          })()}
           <Each of={trend()!.items} key={(item) => item.trade_date}>
             {(item) => (
               <View class="flex-row flex-wrap items-center gap-x-4 gap-y-1 border-t border-border pt-2">
@@ -796,9 +965,6 @@ export function DataPage(props: { refreshTick?: number }) {
           <TabsTrigger value="intelligence">情报</TabsTrigger>
           <TabsTrigger value="sentiment">市场情绪</TabsTrigger>
         </TabsList>
-        <TabsContent value="overview" class="min-w-0 pt-3"><DataOverviewPanel /></TabsContent>
-        <TabsContent value="intelligence" class="min-w-0 pt-3"><IntelligencePanel /></TabsContent>
-        <TabsContent value="sentiment" class="min-w-0 pt-3"><SentimentPanel /></TabsContent>
         <TabsContent value="market" class="min-w-0 gap-4 pt-3">
       <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
         <Field class="min-w-[184px] flex-1" invalid={validation().length > 0}>
@@ -842,7 +1008,7 @@ export function DataPage(props: { refreshTick?: number }) {
         <Each of={["600519", "000001", "300750", "HK00700", "AAPL"] as const} key={(item) => item}>
           {(item) => (
             <Button
-              variant="ghost"
+              variant={code() === item() ? "secondary" : "ghost"}
               size="xs"
               onPress={() => {
                 codeInput.set(item());
@@ -850,6 +1016,7 @@ export function DataPage(props: { refreshTick?: number }) {
                 validation.set("");
                 refreshTick.set(refreshTick() + 1);
               }}
+              accessibilityLabel={`快捷查询 ${item()}`}
             >
               <Text class="font-mono text-xs text-current">{item()}</Text>
             </Button>
@@ -858,24 +1025,24 @@ export function DataPage(props: { refreshTick?: number }) {
       </View>
 
       <If when={snapshot.error()}>
-        <ErrorAlert title="无法加载行情数据" error={snapshot.error()} onRetry={retry} />
+        <DataErrorBlock title="无法加载行情数据" error={snapshot.error()} onRetry={retry} />
       </If>
-      <If when={snapshot.loading() && !snapshot()}>
+      <If when={!snapshot.error() && snapshot.loading()}>
         <LoadingCard rows={4} label="正在加载行情" />
       </If>
-      <If when={snapshot() && snapshot()!.history.data.length === 0}>
+      <If when={!snapshot.error() && !snapshot.loading() && snapshot() && snapshot()!.history.data.length === 0}>
         <HistoryEmpty onRetry={retry} />
       </If>
-      <If when={snapshot() && snapshot()!.history.data.length > 0}>
-        <SnapshotBody snapshot={snapshot()!} days={Number(days())} />
+      <If when={!snapshot.error() && !snapshot.loading() && snapshot() && snapshot()!.history.data.length > 0}>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">当前查询：{code()} · 近 {days()} 个交易日</Text>
+          <SnapshotBody snapshot={snapshot()!} days={Number(days())} />
+        </View>
       </If>
-
-      <View class="flex-row flex-wrap items-center gap-2">
-        <Badge variant="secondary">实时行情 · {code()}</Badge>
-        <Badge variant="secondary">历史日线 · {code()}</Badge>
-        <Badge variant="secondary">本地行情缓存</Badge>
-      </View>
         </TabsContent>
+        <TabsContent value="overview" class="min-w-0 pt-3"><DataOverviewPanel /></TabsContent>
+        <TabsContent value="intelligence" class="min-w-0 pt-3"><IntelligencePanel /></TabsContent>
+        <TabsContent value="sentiment" class="min-w-0 pt-3"><SentimentPanel /></TabsContent>
       </Tabs>
     </Scroll>
   );

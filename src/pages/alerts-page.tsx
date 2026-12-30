@@ -11,6 +11,10 @@ import {
   Trash2,
 } from "nsh-icon-lucide";
 import {
+  Accordion,
+  AccordionItem,
+  AccordionPanel,
+  AccordionTrigger,
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
@@ -145,58 +149,151 @@ function describeParameters(rule: AlertRule): string {
   }
 }
 
+/** Direction-based form values are "above"/"below"; stop-loss uses "near"/"breach". */
+function formDirectionFromRule(rule: AlertRule | null): string {
+  const alertType = rule?.alert_type ?? "price_cross";
+  const params = rule?.parameters ?? {};
+  if (alertType === "portfolio_stop_loss") {
+    return params.mode === "breach" ? "breach" : "near";
+  }
+  const raw = params.direction;
+  if (alertType === "price_change_percent") return raw === "down" ? "below" : "above";
+  if (alertType === "macd_cross" || alertType === "kdj_cross") {
+    return raw === "bearish_cross" ? "below" : "above";
+  }
+  return raw === "below" ? "below" : "above";
+}
+
+function alertTypeNeedsDirection(alertType: string): boolean {
+  return [
+    "price_cross",
+    "price_change_percent",
+    "ma_price_cross",
+    "rsi_threshold",
+    "macd_cross",
+    "kdj_cross",
+    "cci_threshold",
+  ].includes(alertType);
+}
+
+function directionItemsFor(alertType: string): SelectItem[] {
+  switch (alertType) {
+    case "price_change_percent":
+      return [
+        { value: "above", title: "上涨" },
+        { value: "below", title: "下跌" },
+      ];
+    case "rsi_threshold":
+    case "cci_threshold":
+      return [
+        { value: "above", title: "高于" },
+        { value: "below", title: "低于" },
+      ];
+    case "macd_cross":
+    case "kdj_cross":
+      return [
+        { value: "above", title: "金叉" },
+        { value: "below", title: "死叉" },
+      ];
+    case "portfolio_stop_loss":
+      return [
+        { value: "near", title: "接近止损线" },
+        { value: "breach", title: "跌破止损线" },
+      ];
+    default:
+      return [
+        { value: "above", title: "上穿" },
+        { value: "below", title: "下穿" },
+      ];
+  }
+}
+
+interface RuleParamsInput {
+  alertType: string;
+  direction: string;
+  value: string;
+  windowText: string;
+  slowText: string;
+  periodText: string;
+  lightStatus: string;
+}
+
 /** Builds the parameters object for the selected alert type from form inputs. */
-function buildParameters(
-  alertType: string,
-  direction: string,
-  value: string,
-  windowText: string,
-  slowText: string,
-  periodText: string,
-): Record<string, unknown> {
+function buildParameters(input: RuleParamsInput): Record<string, unknown> {
+  const { alertType, direction, value, windowText, slowText, periodText, lightStatus } = input;
   const number = (raw: string) => Number(raw);
   const digits = (raw: string) => Math.round(number(raw));
+  const requireAboveBelow = (): string => {
+    if (direction !== "above" && direction !== "below") {
+      throw new Error("请选择有效的方向");
+    }
+    return direction;
+  };
   switch (alertType) {
     case "price_cross":
-      return { direction, price: number(value) };
-    case "price_change_percent":
-      return { direction: direction === "above" ? "up" : "down", change_pct: number(value) };
+      return { direction: requireAboveBelow(), price: number(value) };
+    case "price_change_percent": {
+      const dir = requireAboveBelow();
+      return { direction: dir === "above" ? "up" : "down", change_pct: number(value) };
+    }
     case "volume_spike":
       return { multiplier: number(value) };
     case "ma_price_cross":
-      return { direction, window: digits(windowText) };
+      return { direction: requireAboveBelow(), window: digits(windowText) };
     case "rsi_threshold":
-      return { direction, period: digits(periodText), threshold: number(value) };
-    case "macd_cross":
+      return { direction: requireAboveBelow(), period: digits(periodText), threshold: number(value) };
+    case "macd_cross": {
+      const dir = requireAboveBelow();
       return {
-        direction: direction === "above" ? "bullish_cross" : "bearish_cross",
+        direction: dir === "above" ? "bullish_cross" : "bearish_cross",
         fast_period: digits(windowText),
         slow_period: digits(slowText),
         signal_period: digits(periodText),
       };
-    case "kdj_cross":
-      return { direction: direction === "above" ? "bullish_cross" : "bearish_cross", period: digits(windowText) };
+    }
+    case "kdj_cross": {
+      const dir = requireAboveBelow();
+      return { direction: dir === "above" ? "bullish_cross" : "bearish_cross", period: digits(windowText) };
+    }
     case "cci_threshold":
-      return { direction, period: digits(periodText), threshold: number(value) };
-    case "portfolio_stop_loss":
-      return { mode: direction === "above" ? "near" : "breach" };
+      return { direction: requireAboveBelow(), period: digits(periodText), threshold: number(value) };
+    case "portfolio_stop_loss": {
+      if (direction !== "near" && direction !== "breach") {
+        throw new Error("请选择止损模式");
+      }
+      return { mode: direction };
+    }
+    case "market_light_status":
+      return { statuses: lightStatus === "red" ? ["red"] : lightStatus === "yellow" ? ["yellow"] : ["red", "yellow"] };
+    case "market_light_score_drop":
+      return { min_drop: number(value) };
     default:
       return {};
   }
 }
 
 function defaultDirection(alertType: string): string {
-  if (alertType === "portfolio_stop_loss") return "above";
+  if (alertType === "portfolio_stop_loss") return "near";
   return "above";
 }
 
 function needsDirection(alertType: string): boolean {
-  return alertType !== "volume_spike" && alertType !== "portfolio_stop_loss" &&
-    !PORTFOLIO_TYPES.includes(alertType) && !MARKET_TYPES.includes(alertType);
+  return alertTypeNeedsDirection(alertType);
+}
+
+function needsStopLossMode(alertType: string): boolean {
+  return alertType === "portfolio_stop_loss";
 }
 
 function needsValueField(alertType: string): boolean {
-  return ["price_cross", "price_change_percent", "volume_spike", "rsi_threshold", "cci_threshold"].includes(alertType);
+  return [
+    "price_cross",
+    "price_change_percent",
+    "volume_spike",
+    "rsi_threshold",
+    "cci_threshold",
+    "market_light_score_drop",
+  ].includes(alertType);
 }
 
 function needsWindow(alertType: string): boolean {
@@ -211,6 +308,10 @@ function needsSlow(alertType: string): boolean {
   return alertType === "macd_cross";
 }
 
+function needsLightStatus(alertType: string): boolean {
+  return alertType === "market_light_status";
+}
+
 function valueLabel(alertType: string): string {
   switch (alertType) {
     case "price_cross":
@@ -223,15 +324,106 @@ function valueLabel(alertType: string): string {
       return "RSI 阈值（0-100）";
     case "cci_threshold":
       return "CCI 阈值";
+    case "market_light_score_drop":
+      return "最小跌幅（分）";
     default:
       return "阈值";
   }
 }
 
-const DIRECTION_ITEMS: SelectItem[] = [
-  { value: "above", title: "向上 / 高于 / 金叉" },
-  { value: "below", title: "向下 / 低于 / 死叉" },
+const MARKET_TARGET_ITEMS: SelectItem[] = [
+  { value: "cn", title: "A 股" },
+  { value: "hk", title: "港股" },
+  { value: "us", title: "美股" },
 ];
+
+const LIGHT_STATUS_ITEMS: SelectItem[] = [
+  { value: "red_yellow", title: "红灯或黄灯" },
+  { value: "red", title: "仅红灯" },
+  { value: "yellow", title: "仅黄灯" },
+];
+
+function isMarketTarget(value: string): boolean {
+  return value === "cn" || value === "hk" || value === "us";
+}
+
+/** Translates backend evaluation reasons into readable Chinese. */
+function readableAlertReason(reason: string | null | undefined): string {
+  const text = (reason ?? "").trim();
+  if (!text) return "—";
+  let match = /^(\S+) price (above|below) ([\d.]+): current = ([\d.]+)$/.exec(text);
+  if (match) {
+    return `${match[1]} 当前价 ${match[4]}，${match[2] === "above" ? "高于" : "低于"}阈值 ${match[3]}`;
+  }
+  match = /^(\S+) change (up|down) ([\d.]+)%: current = ([-\d.]+)%$/.exec(text);
+  if (match) {
+    return `${match[1]} 当前涨跌幅 ${match[4]}%，达到${match[2] === "up" ? "上涨" : "下跌"}阈值 ${match[3]}%`;
+  }
+  match = /^(\S+) volume ([\d.]+) vs ([\d.]+)x average ([\d.]+)$/.exec(text);
+  if (match) {
+    return `${match[1]} 成交量 ${match[2]}，超过均量 ${match[3]} 倍（均量 ${match[4]}）`;
+  }
+  match = /^(\S+) close ([\d.]+) (crossed|did not edge-cross) (above|below) MA(\d+) ([\d.]+)$/.exec(text);
+  if (match) {
+    const dir = match[4] === "above" ? "上穿" : "下穿";
+    return match[3] === "crossed"
+      ? `${match[1]} 收盘价 ${match[2]} ${dir} MA${match[5]}（${match[6]}）`
+      : `${match[1]} 收盘价 ${match[2]} 未${dir} MA${match[5]}（${match[6]}）`;
+  }
+  match = /^(\S+) (RSI|CCI)(\d+) ([\d.-]+) (crossed|did not edge-cross) (above|below) ([\d.-]+)$/.exec(text);
+  if (match) {
+    const trigger = match[6] === "above" ? "上穿" : "下穿";
+    return match[5] === "crossed"
+      ? `${match[1]} ${match[2]}(${match[3]}) 当前值 ${match[4]}，${trigger}阈值 ${match[7]}`
+      : `${match[1]} ${match[2]}(${match[3]}) 当前值 ${match[4]}，未${trigger}阈值 ${match[7]}`;
+  }
+  match = /^(\S+) MACD(?: DIF\/DEA)? (bullish_cross|bearish_cross): delta = ([-\d.]+)$/.exec(text);
+  if (match) {
+    const label = match[2] === "bullish_cross" ? "金叉" : "死叉";
+    return `${match[1]} MACD 出现${label}（差值 ${match[3]}）`;
+  }
+  match = /^(\S+) MACD delta ([-\d.]+) did not edge-cross (bullish_cross|bearish_cross)$/.exec(text);
+  if (match) {
+    const label = match[3] === "bullish_cross" ? "金叉" : "死叉";
+    return `${match[1]} MACD 未出现${label}（差值 ${match[2]}）`;
+  }
+  match = /^(\S+) KDJ(?: K\/D)? (bullish_cross|bearish_cross): delta = ([-\d.]+)$/.exec(text);
+  if (match) {
+    const label = match[2] === "bullish_cross" ? "金叉" : "死叉";
+    return `${match[1]} KDJ 出现${label}（差值 ${match[3]}）`;
+  }
+  match = /^(\S+) KDJ delta ([-\d.]+) did not edge-cross (bullish_cross|bearish_cross)$/.exec(text);
+  if (match) {
+    const label = match[3] === "bullish_cross" ? "金叉" : "死叉";
+    return `${match[1]} KDJ 未出现${label}（差值 ${match[2]}）`;
+  }
+  match = /^insufficient data: need (\d+) bars, got (\d+)$/.exec(text);
+  if (match) return `数据不足：需要 ${match[1]} 根 K 线，实际 ${match[2]} 根`;
+  const exact: Record<string, string> = {
+    "No closed daily data available": "暂无已收盘日线数据",
+    "No valid realtime price available": "无有效实时价格",
+    "No valid realtime change percent available": "无有效实时涨跌幅",
+    "volume data unavailable": "缺少成交量数据",
+    "insufficient volume history": "成交量历史不足",
+    "volume baseline unavailable": "成交量基准不可用",
+    "RSI value is not available": "RSI 数值不可用",
+    "CCI value is not available": "CCI 数值不可用",
+  };
+  if (exact[text]) return exact[text];
+  if (/^target scope '.*' is evaluated by its owning plugin$/.test(text)) {
+    return "该规则由所属插件评估，暂不支持试算";
+  }
+  if (/^unsupported (runtime )?alert type/.test(text)) return "不支持的提醒类型";
+  if (/[\u4e00-\u9fff]/.test(text)) return text;
+  return "试算已完成，详细原因见技术详情";
+}
+
+function readableMissingReason(reason: string | null | undefined): string {
+  const text = (reason ?? "").trim();
+  if (!text) return "—";
+  if (/[\u4e00-\u9fff]/.test(text)) return text;
+  return `缺字段：${text}`;
+}
 
 // ---------------------------------------------------------------------------
 // Rule form dialog
@@ -255,17 +447,21 @@ function RuleDialog(props: {
   const target = signal(initial?.target ?? "");
   const alertType = signal(initial?.alert_type ?? "price_cross");
   const severity = signal(initial?.severity ?? "warning");
-  const direction = signal(
-    (initial?.parameters?.direction as string | undefined) ?? defaultDirection(initial?.alert_type ?? "price_cross"),
-  );
+  const direction = signal(formDirectionFromRule(initial));
   const value = signal(
     String(
       initial?.parameters?.price ??
         initial?.parameters?.change_pct ??
         initial?.parameters?.multiplier ??
         initial?.parameters?.threshold ??
+        initial?.parameters?.min_drop ??
         "",
     ),
+  );
+  const lightStatus = signal(
+    Array.isArray(initial?.parameters?.statuses) && initial?.parameters?.statuses.length === 1
+      ? String(initial?.parameters?.statuses[0])
+      : "red_yellow",
   );
   const windowText = signal(
     String(initial?.parameters?.window ?? initial?.parameters?.fast_period ?? initial?.parameters?.period ?? 20),
@@ -301,6 +497,8 @@ function RuleDialog(props: {
     slowText.set(next === "macd_cross" ? "26" : "");
     periodText.set(next === "macd_cross" ? "9" : sincePeriodDefault(next));
     value.set("");
+    lightStatus.set("red_yellow");
+    if (MARKET_TYPES.includes(next) && !isMarketTarget(target())) target.set("cn");
     errors.set({});
   };
 
@@ -308,8 +506,22 @@ function RuleDialog(props: {
     if (saving()) return;
     const nextErrors: Record<string, string> = {};
     if (!name().trim()) nextErrors.name = "请输入规则名称";
-    if (!target().trim()) nextErrors.target = "请输入目标（股票代码、账户 ID 或市场标识）";
-    if (needsValueField(alertType()) && !(Number(value()) > 0)) nextErrors.value = "请输入大于 0 的数值";
+    const scope = scopeForType(alertType());
+    if (scope === "market") {
+      if (!isMarketTarget(target())) nextErrors.target = "请选择市场（A 股 / 港股 / 美股）";
+    } else if (!target().trim()) {
+      nextErrors.target = "请输入目标（股票代码或账户 ID）";
+    }
+    if (needsValueField(alertType())) {
+      const threshold = Number(value());
+      if (!(threshold > 0)) {
+        nextErrors.value = alertType() === "market_light_score_drop" ? "最小跌幅必须大于 0" : "请输入大于 0 的数值";
+      } else if (alertType() === "rsi_threshold" && (threshold > 100 || !Number.isFinite(threshold))) {
+        nextErrors.value = "RSI 阈值必须在 0 到 100 之间";
+      } else if (!Number.isFinite(threshold)) {
+        nextErrors.value = "请输入有效数值";
+      }
+    }
     if (needsWindow(alertType()) && !(Number(windowText()) >= 2)) nextErrors.window = "周期至少为 2";
     if (needsSlow(alertType())) {
       if (!(Number(slowText()) >= 2)) nextErrors.slow = "慢线周期至少为 2";
@@ -319,14 +531,30 @@ function RuleDialog(props: {
     errors.set(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
-    const scope = scopeForType(alertType());
+    let parameters: Record<string, unknown>;
+    try {
+      parameters = buildParameters({
+        alertType: alertType(),
+        direction: direction(),
+        value: value(),
+        windowText: windowText(),
+        slowText: slowText(),
+        periodText: periodText(),
+        lightStatus: lightStatus(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "规则参数无效";
+      errors.set({ direction: message });
+      toast("保存失败", { kind: "error", description: message });
+      return;
+    }
     const input: AlertRuleInput = {
       name: name().trim(),
       target_scope: scope,
       target: target().trim(),
       alert_type: alertType(),
       severity: severity(),
-      parameters: buildParameters(alertType(), direction(), value(), windowText(), slowText(), periodText()),
+      parameters,
     };
     saving.set(true);
     try {
@@ -387,36 +615,57 @@ function RuleDialog(props: {
             </FieldDescription>
           </Field>
 
-          <Field invalid={error("target")().length > 0}>
-            <FieldLabel><Text>{scopeForType(alertType()) === "market" ? "市场标识" : "目标"}</Text></FieldLabel>
-            <Input
-              value={target()}
-              onChange={({ value: next }) => { target.set(next); clearError("target"); }}
-              placeholder={
-                scopeForType(alertType()) === "market"
-                  ? "例如 all 或 a_share"
-                  : scopeForType(alertType()) === "portfolio_account"
-                    ? "例如 1（账户 ID）"
-                    : "例如 600519"
-              }
-              accessibilityLabel="提醒目标"
-              maxLength={64}
-            />
-            <FieldDescription>
-              作用域：{SCOPE_LABEL[scopeForType(alertType())] ?? scopeForType(alertType())}
-            </FieldDescription>
-            <FieldError>{error("target")()}</FieldError>
-          </Field>
+          <If when={scopeForType(alertType()) === "market"}>
+            <Field invalid={error("target")().length > 0}>
+              <FieldLabel><Text>市场</Text></FieldLabel>
+              <Select
+                items={MARKET_TARGET_ITEMS}
+                value={isMarketTarget(target()) ? target() : "cn"}
+                onChange={({ value: next }) => { if (next) { target.set(next); clearError("target"); } }}
+                accessibilityLabel="提醒市场"
+              />
+              <FieldDescription>作用域：市场（A 股 / 港股 / 美股）</FieldDescription>
+              <FieldError>{error("target")()}</FieldError>
+            </Field>
+          </If>
+          <If when={scopeForType(alertType()) !== "market"}>
+            <Field invalid={error("target")().length > 0}>
+              <FieldLabel><Text>目标</Text></FieldLabel>
+              <Input
+                value={target()}
+                onChange={({ value: next }) => { target.set(next); clearError("target"); }}
+                placeholder={scopeForType(alertType()) === "portfolio_account" ? "例如 1（账户 ID）" : "例如 600519"}
+                accessibilityLabel="提醒目标"
+                maxLength={64}
+              />
+              <FieldDescription>
+                作用域：{SCOPE_LABEL[scopeForType(alertType())] ?? scopeForType(alertType())}
+              </FieldDescription>
+              <FieldError>{error("target")()}</FieldError>
+            </Field>
+          </If>
 
           <View class="flex-row flex-wrap gap-3">
-            <If when={needsDirection(alertType())}>
-              <Field class="min-w-[200px] flex-1">
-                <FieldLabel><Text>方向</Text></FieldLabel>
+            <If when={needsDirection(alertType()) || needsStopLossMode(alertType())}>
+              <Field class="min-w-[200px] flex-1" invalid={error("direction")().length > 0}>
+                <FieldLabel><Text>{needsStopLossMode(alertType()) ? "触发模式" : "方向"}</Text></FieldLabel>
                 <Select
-                  items={DIRECTION_ITEMS}
+                  items={directionItemsFor(alertType())}
                   value={direction()}
-                  onChange={({ value: next }) => { if (next) direction.set(next); }}
-                  accessibilityLabel="提醒方向"
+                  onChange={({ value: next }) => { if (next) { direction.set(next); clearError("direction"); } }}
+                  accessibilityLabel={needsStopLossMode(alertType()) ? "止损触发模式" : "提醒方向"}
+                />
+                <FieldError>{error("direction")()}</FieldError>
+              </Field>
+            </If>
+            <If when={needsLightStatus(alertType())}>
+              <Field class="min-w-[200px] flex-1">
+                <FieldLabel><Text>灯号</Text></FieldLabel>
+                <Select
+                  items={LIGHT_STATUS_ITEMS}
+                  value={lightStatus()}
+                  onChange={({ value: next }) => { if (next) lightStatus.set(next); }}
+                  accessibilityLabel="市场灯号"
                 />
               </Field>
             </If>
@@ -520,9 +769,11 @@ function RuleRow(props: {
   const rule = () => props.rule;
   return (
     <View class="flex-row flex-wrap items-start gap-3 border-b border-border px-4 py-3 last:border-b-0">
-      <View class="min-w-[220px] flex-1 gap-1">
+      <View class="min-w-0 flex-1 gap-1">
         <View class="flex-row flex-wrap items-center gap-2">
-          <Text class="truncate text-sm font-medium text-foreground">{rule().name}</Text>
+          <Text class="min-w-0 max-w-full shrink truncate line-clamp-1 text-sm font-medium text-foreground">
+            {rule().name}
+          </Text>
           <Badge variant={SEVERITY_TONE[rule().severity as keyof typeof SEVERITY_TONE] ?? "secondary"}>
             {severityLabel(rule().severity)}
           </Badge>
@@ -530,7 +781,7 @@ function RuleRow(props: {
             <Badge variant="warning">冷却中</Badge>
           </If>
         </View>
-        <Text class="truncate text-xs text-muted-foreground">
+        <Text class="min-w-0 max-w-full shrink truncate line-clamp-1 text-xs text-muted-foreground">
           {alertTypeLabel(rule().alert_type)} · {rule().target} · {describeParameters(rule())}
         </Text>
         <View class="flex-row flex-wrap items-center gap-1.5">
@@ -547,7 +798,7 @@ function RuleRow(props: {
         </View>
       </View>
 
-      <View class="flex-row items-center gap-1.5">
+      <View class="flex-row shrink-0 items-center gap-1.5">
         <Switch
           checked={rule().enabled}
           disabled={props.busy}
@@ -570,9 +821,11 @@ function RuleRow(props: {
           variant="ghost"
           size="sm"
           onPress={props.onDelete}
+          disabled={props.busy}
           accessibilityLabel={`删除 ${rule().name}`}
         >
           <Icon icon={Trash2} size={14} class="text-destructive" />
+          <Text class="text-sm text-destructive">删除</Text>
         </Button>
       </View>
     </View>
@@ -598,8 +851,8 @@ function TriggerRow(props: { trigger: AlertTrigger }) {
       >
         {trigger().status === "triggered" ? "已触发" : trigger().status === "skipped" ? "已跳过" : "未触发"}
       </Badge>
-      <Text class="min-w-[180px] flex-1 truncate text-xs text-muted-foreground">
-        {trigger().reason ?? "—"}
+      <Text class="min-w-[180px] flex-1 truncate line-clamp-1 text-xs text-muted-foreground">
+        {readableAlertReason(trigger().reason)}
       </Text>
       <SignedNumber value={trigger().observed_value} />
     </View>
@@ -617,7 +870,7 @@ function NotificationRow(props: { item: AlertNotification }) {
       <Badge variant={item().success ? "success" : "destructive"}>
         {item().success ? "成功" : "失败"}
       </Badge>
-      <Text class="min-w-[140px] flex-1 truncate text-xs text-muted-foreground">
+      <Text class="min-w-[140px] flex-1 truncate line-clamp-1 text-xs text-muted-foreground">
         {item().error_code ?? `第 ${item().attempt} 次尝试`}
       </Text>
       <Text class="font-mono text-xs tabular-nums text-muted-foreground">
@@ -639,7 +892,16 @@ export function AlertsPage() {
   const form = signal<RuleFormState>({ open: false, editing: null });
   const busyId = signal<number | null>(null);
   const pendingDelete = signal<AlertRule | null>(null);
-  const lastTest = signal<{ name: string; summary: string; ok: boolean } | null>(null);
+  const testRawOpen = signal<string[]>([]);
+  const lastTest = signal<{
+    name: string;
+    summary: string;
+    raw: string;
+    statusLabel: string;
+    tone: "success" | "secondary" | "destructive";
+    ok: boolean;
+    at: string;
+  } | null>(null);
 
   const rules = resource(
     () => `${refreshTick()}|${filterType()}|${filterEnabled()}`,
@@ -681,17 +943,39 @@ export function AlertsPage() {
     busyId.set(rule.id);
     try {
       const result = await testAlertRule(rule.id);
-      const status = String(result.status ?? result.triggered ?? "完成");
-      const ok = Boolean(result.triggered) || status === "triggered" || status === "not_triggered";
+      const status = String(result.status ?? result.triggered ?? "");
+      const rawMessage =
+        typeof result.message === "string"
+          ? result.message
+          : typeof result.reason === "string"
+            ? result.reason
+            : "";
+      const triggered = Boolean(result.triggered);
+      const isSkipped = status === "skipped" || status === "degraded" || status === "evaluation_error";
+      const ok = triggered || status === "triggered" || status === "not_triggered";
+      const statusLabel =
+        status === "evaluation_error"
+          ? "试算出错"
+          : isSkipped
+            ? "已跳过"
+            : triggered || status === "triggered"
+              ? "已触发"
+              : "未触发";
       lastTest.set({
         name: rule.name,
         ok,
-        summary:
-          typeof result.reason === "string"
-            ? result.reason
-            : typeof result.message === "string"
-              ? result.message
-              : `试算状态：${status}`,
+        statusLabel,
+        tone:
+          status === "evaluation_error"
+            ? "destructive"
+            : isSkipped
+              ? "secondary"
+              : triggered || status === "triggered"
+                ? "destructive"
+                : "success",
+        summary: readableAlertReason(rawMessage),
+        raw: rawMessage || `试算状态：${status || "未知"}`,
+        at: fmtDateTime(new Date().toISOString()),
       });
       toast("试算完成", { kind: "success" });
     } catch (err) {
@@ -739,20 +1023,34 @@ export function AlertsPage() {
 
       <If when={lastTest()}>
         <View
-          class={`flex-row items-start gap-2 rounded-(--radius-md) border px-3 py-2 ${lastTest()!.ok ? "border-border bg-muted" : "border-warning bg-warning-soft"}`}
+          class={`gap-2 rounded-(--radius-md) border px-3 py-2 ${lastTest()!.ok ? "border-border bg-muted" : "border-warning bg-warning-soft"}`}
         >
-          <Icon
-            icon={lastTest()!.ok ? CircleCheck : CircleAlert}
-            size={16}
-            class={lastTest()!.ok ? "shrink-0 text-muted-foreground" : "shrink-0 text-warning"}
-          />
-          <View class="min-w-0 flex-1 gap-0.5">
-            <Text class="text-sm font-medium text-foreground">试算：{lastTest()!.name}</Text>
-            <Text class="text-xs text-muted-foreground">{lastTest()!.summary}</Text>
+          <View class="flex-row flex-wrap items-start gap-2">
+            <Icon
+              icon={lastTest()!.ok ? CircleCheck : CircleAlert}
+              size={16}
+              class={lastTest()!.ok ? "mt-0.5 shrink-0 text-muted-foreground" : "mt-0.5 shrink-0 text-warning"}
+            />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Text class="text-sm font-medium text-foreground">试算：{lastTest()!.name}</Text>
+                <Badge variant={lastTest()!.tone}>{lastTest()!.statusLabel}</Badge>
+                <Text class="text-xs text-muted-foreground">{lastTest()!.at}</Text>
+              </View>
+              <Text class="text-xs text-muted-foreground">{lastTest()!.summary}</Text>
+            </View>
+            <Button variant="ghost" size="xs" onPress={() => lastTest.set(null)} accessibilityLabel="关闭试算结果">
+              <Text class="text-xs text-current">关闭</Text>
+            </Button>
           </View>
-          <Button variant="ghost" size="xs" onPress={() => lastTest.set(null)} accessibilityLabel="关闭试算结果">
-            <Text class="text-xs text-current">关闭</Text>
-          </Button>
+          <Accordion value={testRawOpen()} onChange={({ value }) => testRawOpen.set(value)}>
+            <AccordionItem value="test-raw">
+              <AccordionTrigger>技术详情</AccordionTrigger>
+              <AccordionPanel>
+                <Text class="select-text font-mono text-xs text-muted-foreground">{lastTest()!.raw}</Text>
+              </AccordionPanel>
+            </AccordionItem>
+          </Accordion>
         </View>
       </If>
 
@@ -860,14 +1158,16 @@ export function AlertsPage() {
               <EmptyState
                 icon={History}
                 title="暂无触发记录"
-                description="规则被触发或试算后，结果会记录在这里。"
+                description="规则触发后，结果会记录在这里。"
               />
             </If>
-            <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-              <Each of={triggers()?.items ?? []} key={(item) => item.id}>
-                {(item) => <TriggerRow trigger={item()} />}
-              </Each>
-            </View>
+            <If when={(triggers()?.items ?? []).length > 0}>
+              <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+                <Each of={triggers()?.items ?? []} key={(item) => item.id}>
+                  {(item) => <TriggerRow trigger={item()} />}
+                </Each>
+              </View>
+            </If>
           </If>
         </TabsContent>
 
@@ -890,11 +1190,13 @@ export function AlertsPage() {
                 description="每条规则触发后的渠道投递结果（成功、失败、重试次数）会显示在这里。"
               />
             </If>
-            <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-              <Each of={notifications()?.items ?? []} key={(item) => item.id}>
-                {(item) => <NotificationRow item={item()} />}
-              </Each>
-            </View>
+            <If when={(notifications()?.items ?? []).length > 0}>
+              <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+                <Each of={notifications()?.items ?? []} key={(item) => item.id}>
+                  {(item) => <NotificationRow item={item()} />}
+                </Each>
+              </View>
+            </If>
           </If>
         </TabsContent>
       </Tabs>
@@ -919,14 +1221,20 @@ export function AlertsPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>删除这条提醒规则？</AlertDialogTitle>
             <AlertDialogDescription>
-              {pendingDelete()?.name ?? ""} 删除后不可恢复，已有的触发历史会保留。
+              将删除提醒规则「{pendingDelete()?.name ?? ""}」，删除后不可恢复，已有的触发历史会保留。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel accessibilityLabel="取消删除规则">
               <Text class="text-sm text-current">取消</Text>
             </AlertDialogCancel>
-            <AlertDialogAction variant="destructive" accessibilityLabel="确认删除规则" onPress={confirmDelete}>
+            <AlertDialogAction
+              variant="destructive"
+              accessibilityLabel="确认删除规则"
+              onPress={confirmDelete}
+              loading={pendingDelete() !== null && busyId() === pendingDelete()?.id}
+              disabled={pendingDelete() !== null && busyId() === pendingDelete()?.id}
+            >
               <Icon icon={Trash2} size={14} class="text-current" />
               <Text class="text-sm text-current">删除</Text>
             </AlertDialogAction>
