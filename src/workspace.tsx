@@ -16,7 +16,6 @@ import {
 } from "nsh-icon-lucide";
 import {
   Badge,
-  Button,
   Card,
   CardContent,
   CardDescription,
@@ -42,6 +41,7 @@ import {
   TabsTrigger,
   toast,
 } from "nsh-ui";
+import { Button } from "./components/ui";
 import {
   analyzeStock,
   errorMessage,
@@ -181,7 +181,7 @@ function SummaryOverview(props: {
           </ItemMedia>
           <ItemContent>
             <ItemTitle>启用中的提醒规则：{props.alertCount} 条</ItemTitle>
-            <ItemDescription>来自 /api/v1/alerts/rules 的实时启用数量。</ItemDescription>
+            <ItemDescription>已启用的提醒规则数量。</ItemDescription>
           </ItemContent>
           <ItemActions>
             <Button variant="outline" size="xs" onPress={props.onOpenAlerts}>查看提醒</Button>
@@ -194,7 +194,7 @@ function SummaryOverview(props: {
           </ItemMedia>
           <ItemContent>
             <ItemTitle>自选股票：{props.watchCount} 只</ItemTitle>
-            <ItemDescription>来自 /api/v1/stocks/watchlist 的当前列表。</ItemDescription>
+            <ItemDescription>当前关注的自选股票列表。</ItemDescription>
           </ItemContent>
           <ItemActions>
             <Button variant="outline" size="xs" onPress={props.onOpenData}>查看行情</Button>
@@ -583,7 +583,7 @@ export function HomePage(props: {
           <View class="flex-row items-center gap-2">
             <Button variant="ghost" size="xs" onPress={props.onOpenAgent}>
               <Icon icon={Sparkles} size={14} class="text-current" />
-              <Text class="text-xs text-current">策略助手</Text>
+              <Text class="text-xs text-current">策略问股</Text>
             </Button>
           </View>
         </View>
@@ -603,15 +603,30 @@ export function HomePage(props: {
                   onOpenHistory={() => tab.set("tasks")}
                 />
 
+                <If when={!watchlist.loading() && !watchlist.error() && codes().length === 0 && !quote.loading()}>
+                  <EmptyState
+                    icon={Star}
+                    title="还没有自选股票"
+                    description="添加自选股票后，首页会显示重点自选与实时行情。"
+                    action={
+                      <View class="flex-row flex-wrap items-center gap-2">
+                        <Button variant="outline" size="sm" onPress={props.onOpenData}>查看行情</Button>
+                        <Button variant="outline" size="sm" onPress={props.onOpenAlerts}>创建提醒</Button>
+                      </View>
+                    }
+                  />
+                </If>
                 <View class="flex-row flex-wrap gap-4">
                   <View class="min-w-80 flex-[1.3] gap-4">
-                    <MarketOverview
-                      quote={quote() ?? null}
-                      loading={(quote.loading() && !quote()) || (watchlist.loading() && !watchlist())}
-                      error={quote.error()}
-                      hasWatchlist={codes().length > 0}
-                      onRetry={() => { refresh(); quote.refetch(); }}
-                    />
+                    <If when={codes().length > 0 || watchlist.loading() || watchlist.error()}>
+                      <MarketOverview
+                        quote={quote() ?? null}
+                        loading={(quote.loading() && !quote()) || (watchlist.loading() && !watchlist())}
+                        error={quote.error()}
+                        hasWatchlist={codes().length > 0}
+                        onRetry={() => { refresh(); quote.refetch(); }}
+                      />
+                    </If>
                     <QuickAnalysis
                       query={props.query}
                       analyzing={analyzing()}
@@ -622,16 +637,18 @@ export function HomePage(props: {
                       onPick={props.onPick}
                     />
                   </View>
-                  <View class="min-w-[392px] flex-1">
-                    <WatchlistTable
-                      codes={codes()}
-                      quote={quote() ?? null}
-                      loading={watchlist.loading() && !watchlist()}
-                      error={watchlist.error()}
-                      onRetry={() => watchlist.refetch()}
-                      onPick={props.onPick}
-                    />
-                  </View>
+                  <If when={codes().length > 0 || watchlist.loading() || watchlist.error()}>
+                    <View class="min-w-[392px] flex-1">
+                      <WatchlistTable
+                        codes={codes()}
+                        quote={quote() ?? null}
+                        loading={watchlist.loading() && !watchlist()}
+                        error={watchlist.error()}
+                        onRetry={() => watchlist.refetch()}
+                        onPick={props.onPick}
+                      />
+                    </View>
+                  </If>
                 </View>
 
                 <RecentAnalyses

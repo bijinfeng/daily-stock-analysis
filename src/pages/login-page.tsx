@@ -15,7 +15,6 @@ import {
   AlertDescription,
   AlertTitle,
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -30,6 +29,7 @@ import {
   Skeleton,
   toast,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   errorMessage,
   fetchAuthStatus,
@@ -65,7 +65,7 @@ function PanelHeader(props: { title: string; icon: string; tone?: "default" | "s
         <Text class="truncate text-base font-semibold text-foreground" role="header" accessibilityLevel={2}>
           {props.title}
         </Text>
-        <Text class="truncate text-xs text-muted-foreground">Daily Stock Analysis</Text>
+        <Text class="truncate text-xs text-muted-foreground">股票智能分析</Text>
       </View>
     </View>
   );

@@ -22,7 +22,6 @@ import {
   AlertDescription,
   AlertTitle,
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -42,6 +41,7 @@ import {
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   applyLegacyImport,
   errorMessage,
@@ -404,7 +404,7 @@ function OverviewPanel() {
           </If>
           <View class="h-px bg-border" />
           <View class="gap-3">
-            <Text class="text-sm font-medium text-foreground">登录保护开关</Text>
+            <Text class="text-sm font-medium text-foreground">登录保护设置</Text>
             <If when={auth()!.authEnabled}>
               <Field>
                 <FieldLabel><Text>当前密码</Text></FieldLabel>
@@ -552,6 +552,7 @@ function PluginRow(props: { plugin: PluginStatus }) {
 
 function PluginsPanel() {
   const query = signal("");
+  const startupOpen = signal(false);
   const refreshTick = signal(0);
   const report = resource(refreshTick, async (_tick, { signal: abort }) => fetchPlugins(abort));
 
@@ -625,19 +626,25 @@ function PluginsPanel() {
               显示 {filtered().length} / {total()} 个插件
             </FieldDescription>
           </Field>
-          <View class="flex-row flex-wrap items-center gap-1.5">
-            <Text class="text-xs text-muted-foreground">启动顺序</Text>
-            <If when={startupOrder().length > 0}>
-              <Each of={startupOrder()} key={(item, index) => `${index}-${item}`}>
-                {(item, index) => (
-                  <Badge variant="secondary">
-                    {index() + 1}. {item()}
-                  </Badge>
-                )}
-              </Each>
-            </If>
-            <If when={startupOrder().length === 0}>
-              <Text class="text-xs text-muted-foreground">—</Text>
+          <View class="gap-1.5">
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Text class="text-xs text-muted-foreground">启动顺序 {startupOrder().length} 项</Text>
+              <If when={startupOrder().length > 0}>
+                <Button variant="ghost" size="xs" onPress={() => startupOpen.set(!startupOpen())} accessibilityLabel={startupOpen() ? "收起启动顺序" : "展开启动顺序"}>
+                  <Text class="text-xs text-current">{startupOpen() ? "收起" : "展开"}</Text>
+                </Button>
+              </If>
+            </View>
+            <If when={startupOpen() && startupOrder().length > 0}>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Each of={startupOrder()} key={(item, index) => `${index}-${item}`}>
+                  {(item, index) => (
+                    <Badge variant="secondary">
+                      {index() + 1}. {item()}
+                    </Badge>
+                  )}
+                </Each>
+              </View>
             </If>
           </View>
         </View>
@@ -735,6 +742,12 @@ function configFieldDescription(description: string): string {
     "Enable screening endpoints": "启用选股接口",
     "Allow online FX rate refresh for portfolio snapshots": "允许组合快照在线刷新汇率",
     "Days of intelligence items kept before retention cleanup": "情报条目保留天数",
+    "Require an admin session for protected APIs": "受保护接口需要管理员会话",
+    "HTTP listen address": "HTTP 监听地址",
+    "Tracing filter": "日志追踪过滤规则",
+    "Log level": "日志级别",
+    "Data directory": "数据目录",
+    "Timezone": "时区",
   };
   return map[text] ?? text;
 }
@@ -888,7 +901,7 @@ function SystemConfigPanel() {
       <SectionHeading
         title="系统配置"
         description="查看并编辑系统键值配置，支持校验、保存、导出与导入。"
-        badge={<Badge variant="secondary">config</Badge>}
+        
       />
 
       <If when={config.error()}>
@@ -1049,6 +1062,17 @@ function doctorMessage(message: string | null | undefined): string {
   return text;
 }
 
+const DOCTOR_CHECK_LABEL: Record<string, string> = {
+  storage: "存储",
+  llm: "模型",
+  notifications: "通知渠道",
+  watchlist: "自选股票",
+};
+
+function doctorCheckLabel(id: string): string {
+  return DOCTOR_CHECK_LABEL[id] ?? id;
+}
+
 function doctorStatusLabel(status: string): string {
   if (status === "ok") return "正常";
   if (status === "warn") return "警告";
@@ -1098,7 +1122,7 @@ function SystemOpsPanel() {
       <SectionHeading
         title="系统运维"
         description="查看自检诊断、定时调度状态，并手动触发一次分析。"
-        badge={<Badge variant="secondary">ops</Badge>}
+        
       />
 
       <If when={doctor.error()}>
@@ -1125,7 +1149,7 @@ function SystemOpsPanel() {
             {(check) => (
               <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
                 <Badge variant={doctorStatusTone(check().status)}>{doctorStatusLabel(check().status)}</Badge>
-                <Text class="w-[104px] font-mono text-xs text-foreground">{check().id}</Text>
+                <Text class="w-[104px] text-xs font-medium text-foreground">{doctorCheckLabel(check().id)}</Text>
                 <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">{doctorMessage(check().message)}</Text>
               </View>
             )}
@@ -1262,6 +1286,23 @@ function AppearancePanel() {
   );
 }
 
+const CHANNEL_LABEL: Record<string, string> = {
+  email: "邮件",
+  wecom: "企业微信机器人",
+  wecom_aibot: "企业微信智能机器人",
+  wechat: "微信公众号",
+  feishu: "飞书",
+  dingtalk: "钉钉",
+  telegram: "Telegram",
+  webhook: "Webhook",
+  serverchan: "Server酱",
+  pushplus: "PushPlus",
+};
+
+function channelLabel(item: { id: string; display_name?: string | null }): string {
+  return item.display_name || CHANNEL_LABEL[item.id] || item.id;
+}
+
 function NotificationsPanel() {
   const refreshTick = signal(0);
   const channels = resource(refreshTick, async (_tick, { signal: abort }) =>
@@ -1327,7 +1368,7 @@ function NotificationsPanel() {
       <SectionHeading
         title="通知渠道"
         description="查看已注册的通知渠道与配置状态，并向指定渠道发送测试通知。"
-        badge={<Badge variant="secondary">notify-core</Badge>}
+        
       />
 
       <If when={channels.error()}>
@@ -1421,21 +1462,20 @@ function NotificationsPanel() {
                   <View class="min-w-[180px] flex-1 gap-0.5">
                     <View class="flex-row flex-wrap items-center gap-2">
                       <Text class="truncate text-sm font-medium text-foreground">
-                        {item().display_name || item().id}
+                        {channelLabel(item())}
                       </Text>
                       <Badge variant={item().configured ? "success" : "secondary"} presentation="dot">
                         {item().configured ? "已配置" : "未配置"}
                       </Badge>
                     </View>
-                    <Text class="truncate font-mono text-xs text-muted-foreground">{item().id}</Text>
                   </View>
                   <Button
                     variant="outline"
                     size="sm"
                     onPress={() => sendTest(item())}
                     loading={testing() === item().id}
-                    disabled={testing() !== null && testing() !== item().id}
-                    accessibilityLabel={`发送测试 ${item().id}`}
+                    disabled={!item().configured || (testing() !== null && testing() !== item().id)}
+                    accessibilityLabel={`发送测试 ${channelLabel(item())}`}
                   >
                     <Text class="text-sm text-current">发送测试</Text>
                   </Button>
@@ -1721,7 +1761,9 @@ function LegacyItemRow(props: { item: LegacyImportItem }) {
           {item().found ? "已发现" : "未发现"}
         </Badge>
       </View>
-      <Text class="truncate font-mono text-xs text-muted-foreground">{item().path}</Text>
+      <If when={item().found}>
+        <Text class="truncate font-mono text-xs text-muted-foreground">{item().path}</Text>
+      </If>
       <If when={details().length > 0}>
         <View class="gap-0.5">
           <Each of={details()} key={(line, index) => `${index}-${line}`}>
@@ -1769,6 +1811,7 @@ function legacyImportMessage(value: string): string {
   if (text === "oauth") return "登录凭据";
   if (text === "strategies") return "策略";
   if (/^oauth:.*no token files found/i.test(text)) return "登录凭据：未找到可导入的 token 文件";
+  if (/looked in (.+)$/i.test(text)) return text.replace(/looked in (.+)$/i, "已查找 $1");
   if (/^oauth:/i.test(text)) return text.replace(/^oauth:\s*/i, "登录凭据：");
   if (/^strategies:/i.test(text)) return text.replace(/^strategies:\s*/i, "策略：");
   return text;
@@ -1858,7 +1901,7 @@ function LegacyImportPanel() {
       <SectionHeading
         title="旧数据导入"
         description="从旧版 Python 工作区扫描、校验并导入自选与设置；策略与登录凭据当前仅扫描提示。"
-        badge={<Badge variant="secondary">legacy-import</Badge>}
+        
       />
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
@@ -1933,7 +1976,7 @@ function LegacyImportPanel() {
               {scanResult()!.source_path}
             </Text>
           </View>
-          <If when={scanItems().length === 0}>
+          <If when={scanItems().every((item) => !item.found)}>
             <Empty class="border border-dashed border-border">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
@@ -1944,7 +1987,7 @@ function LegacyImportPanel() {
               </EmptyHeader>
             </Empty>
           </If>
-          <If when={scanItems().length > 0}>
+          <If when={!scanItems().every((item) => !item.found)}>
             <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
               <Each of={scanItems()} key={(item) => `${item.kind}-${item.path}`}>
                 {(item) => <LegacyItemRow item={item()} />}
@@ -2220,7 +2263,7 @@ export function SettingsPage() {
       <PageHeader
         title="系统设置"
         description="系统状态、插件中心、外观语言与应用信息。"
-        badge={<Badge variant="secondary" presentation="dot">NSH 0.11 · 混合模式</Badge>}
+        
       />
 
       <If when={narrow()}>
@@ -2270,13 +2313,6 @@ export function SettingsPage() {
                 </View>
               )}
             </Each>
-            <View class="mt-1 gap-1 border-t border-border px-2 pt-3">
-              <View class="flex-row items-center gap-1.5">
-                <Icon icon={SlidersHorizontal} size={12} class="text-muted-foreground" />
-                <Text class="text-xs text-muted-foreground">当前分组</Text>
-              </View>
-              <Text class="text-sm font-medium text-foreground">{sectionLabel(section())}</Text>
-            </View>
           </View>
           <TabsContent value={section()} class="min-w-0 flex-1">
             <SectionPanel section={section()} />

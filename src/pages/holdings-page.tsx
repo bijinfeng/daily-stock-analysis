@@ -22,7 +22,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
   Badge,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -51,6 +50,7 @@ import {
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   analyzePortfolioPosition,
   commitCsvImport,
@@ -706,7 +706,7 @@ function PositionsTab(props: {
         />
         <StatTile
           label="成本法"
-          value={snapshot().cost_method}
+          value={snapshot().cost_method === "fifo" ? "FIFO 先进先出" : snapshot().cost_method === "avg" ? "加权平均" : snapshot().cost_method}
           hint={`截至 ${snapshot().as_of}`}
           icon={RefreshCw}
         />
@@ -1439,7 +1439,6 @@ export function HoldingsPage() {
       <PageHeader
         title="真实持仓"
         description="账户、交易流水、FIFO 成本、风险与券商 CSV 导入。"
-        badge={<Badge variant="secondary" presentation="dot">portfolio-core</Badge>}
         action={
           <View class="flex-row flex-wrap items-center gap-2">
             <Button variant="outline" onPress={() => accountDialog.set(true)} accessibilityLabel="新建账户">
@@ -1454,15 +1453,6 @@ export function HoldingsPage() {
             >
               <Icon icon={RefreshCw} size={16} class="text-current" />
               <Text class="text-sm text-current">刷新汇率</Text>
-            </Button>
-            <Button
-              variant="outline"
-              onPress={refresh}
-              loading={snapshot.state() === "pending" || snapshot.state() === "refreshing"}
-              accessibilityLabel="刷新持仓"
-            >
-              <Icon icon={RefreshCw} size={16} class="text-current" />
-              <Text class="text-sm text-current">刷新</Text>
             </Button>
           </View>
         }

@@ -6,7 +6,6 @@ import {
   AlertAction,
   AlertDescription,
   AlertTitle,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -15,6 +14,7 @@ import {
   EmptyTitle,
   Skeleton,
 } from "nsh-ui";
+import { Button } from "./ui";
 import { errorMessage } from "../api";
 
 /**

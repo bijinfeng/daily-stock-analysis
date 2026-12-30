@@ -1,4 +1,5 @@
 import { Text, View, mount, resource, signal } from "nsh";
+import { Head } from "nsh/web";
 import { Toaster, toast } from "nsh-ui";
 import { NotFoundPage, Shell, PlaceholderPage } from "./src/chrome";
 import { HomePage } from "./src/workspace";
@@ -125,11 +126,24 @@ function App() {
     }
   };
 
+  const authScreen = () => route() === "login" || needsLogin();
+
   return (
-    <Shell onRefresh={refresh} refreshing={refreshing()}>
-      {page()}
-      <Toaster />
-    </Shell>
+    <View class="flex-1">
+    <If when={authScreen()}>
+      <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
+        <Head title="登录 · 股票智能分析" />
+        {page()}
+        <Toaster class="max-w-sm self-end" offset={{ bottom: 44, right: 16 }} />
+      </View>
+    </If>
+    <If when={!authScreen()}>
+      <Shell onRefresh={refresh} refreshing={refreshing()}>
+        {page()}
+        <Toaster class="max-w-sm self-end" offset={{ bottom: 44, right: 16 }} />
+      </Shell>
+    </If>
+    </View>
   );
 }
 

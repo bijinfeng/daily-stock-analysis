@@ -1961,6 +1961,7 @@ test("creates and deletes custom agent strategies", async () => {
   expect(initial).toContain("自定义");
   expect(initial).toContain("内置");
   await app.press("label:新增自定义策略");
+  await app.press("label:高级配置");
   await app.waitFor("策略 YAML");
   await app.type("label:策略名称", "新自定义策略");
   await app.type("label:策略 YAML", "name: new_custom_strategy");
@@ -2317,8 +2318,8 @@ test("lists notify channels and sends a test notification", async () => {
   const listText = app.texts().join(" ").replace(/\s+/g, " ");
   expect(listText).toContain("已配置");
   expect(listText).toContain("未配置");
-  expect(listText).toContain("email");
-  await app.press("label:发送测试 wecom");
+  expect(listText).toContain("邮件");
+  await app.press("label:发送测试 企业微信机器人");
   await app.waitFor("wecom · 测试通知已投递");
   expect(app.texts().join(" ")).toContain("wecom · 已投递");
   const body = posted as Record<string, unknown> | null;
@@ -2697,8 +2698,6 @@ test("sets the initial admin password when auth is enabled without a password", 
       },
     }),
   });
-  await app.type("label:全局搜索", "登录");
-  await app.submit("label:全局搜索");
   await app.waitFor("设置管理员密码");
   await app.type("label:管理员密码", "setup-secret");
   await app.type("label:确认密码", "setup-secret");
@@ -3433,13 +3432,39 @@ test("Round B: toggles auth protection off and on from settings overview", async
     }),
   });
   await app.press("label:系统设置");
-  await app.waitFor("登录保护开关");
+  await app.waitFor("登录保护设置");
   await app.type("label:认证开关当前密码", "old-secret");
   await app.press("label:关闭登录保护");
   await app.waitFor("登录保护已关闭");
   expect(bodies.length).toBe(1);
   expect(bodies[0]?.authEnabled).toBe(false);
   expect(bodies[0]?.currentPassword).toBe("old-secret");
+});
+
+
+test("Round E: custom strategy dialog builds YAML from structured fields", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/strategies`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return { status: 201, body: { id: "structured", name: "结构化策略", source: "custom" } };
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.press("label:新增自定义策略");
+  await app.waitFor("新增自定义策略");
+  await app.type("label:策略名称", "结构化策略");
+  await app.type("label:策略说明", "识别趋势回踩机会");
+  await app.press("label:保存自定义策略");
+  await app.waitFor("自定义策略已创建");
+  const yaml = String((posted as Record<string, unknown> | null)?.yaml ?? "");
+  expect(yaml).toContain("结构化策略");
+  expect(yaml).toContain("识别趋势回踩机会");
 });
 
 // ---------------------------------------------------------------------------
@@ -3496,6 +3521,8 @@ test("Round C: redirects unauthenticated root to the login/setup page", async ()
   expect(text).not.toContain("快速分析");
   expect(text).not.toContain("重点自选");
   expect(text).not.toContain("无法加载首页概览");
+  expect(text).not.toContain("今日概览");
+  expect(text).not.toContain("系统设置");
 });
 
 test("Round C: redirects to password login when auth is enabled and unauthenticated", async () => {
@@ -3518,6 +3545,8 @@ test("Round C: redirects to password login when auth is enabled and unauthentica
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).not.toContain("快速分析");
   expect(text).not.toContain("无法加载首页概览");
+  expect(text).not.toContain("今日概览");
+  expect(text).not.toContain("系统设置");
 });
 
 test("Round C: creates a decision signal from the signals page form", async () => {

@@ -8,7 +8,6 @@ import {
 } from "nsh-icon-lucide";
 import {
   Badge,
-  Button,
   Field,
   FieldError,
   FieldLabel,
@@ -26,6 +25,7 @@ import {
   TableHeader,
   TableRow,
 } from "nsh-ui";
+import { Button } from "./components/ui";
 import {
   type IntelligenceItem,
   type IntelligenceSearchResult,
@@ -51,6 +51,7 @@ import {
   type DataOverview,
 } from "./api";
 import { DisabledAlert, EmptyState as SharedEmptyState, ErrorAlert, LoadingCard, PageHeader, SignedNumber } from "./components";
+import { Accordion, AccordionItem, AccordionPanel, AccordionTrigger } from "nsh-ui";
 import { directionOf, fmtAmount, fmtPrice, fmtVolume } from "./format";
 
 const DAY_OPTIONS = [
@@ -248,6 +249,30 @@ function SnapshotBody(props: { snapshot: MarketSnapshot; days: number }) {
   );
 }
 
+function providerLabel(id: string): string {
+  const map: Record<string, string> = {
+    "market.efinance": "东方财富",
+    "market.akshare": "AKShare",
+    "market.sina": "新浪财经",
+    "market.tencent": "腾讯财经",
+    "market.tushare": "Tushare",
+    "market.baostock": "BaoStock",
+    "market.yfinance": "Yahoo Finance",
+  };
+  return map[id] ?? id.replace(/^market\./, "");
+}
+
+function providerErrorMessage(message: string | null | undefined): string {
+  const text = (message ?? "").trim();
+  if (!text) return "";
+  const lower = text.toLowerCase();
+  if (lower.includes("tls") || lower.includes("rustls") || lower.includes("close_notify")) return "连接中断（TLS 握手或证书异常）";
+  if (lower.includes("timeout") || lower.includes("timed out")) return "请求超时";
+  if (lower.includes("refused") || lower.includes("connect")) return "无法连接到行情源";
+  if (lower.includes("peer closed")) return "对端关闭连接";
+  return "行情源返回异常";
+}
+
 function capabilityLabel(key: string): string {
   const labels: Record<string, string> = {
     realtime_quote: "实时行情",
@@ -293,7 +318,7 @@ function DataOverviewPanel() {
             </View>
           </View>
           <Text class="text-xs text-muted-foreground">
-            数据源顺序：{(data()!.provider_order ?? []).join(" → ") || "—"}
+            数据源顺序：{(data()!.provider_order ?? []).map(providerLabel).join(" → ") || "—"}
           </Text>
           <If when={(data()!.providers ?? []).length === 0}>
             <Text class="text-xs text-muted-foreground">当前没有已注册的行情数据源。</Text>
@@ -301,14 +326,24 @@ function DataOverviewPanel() {
           <Each of={data()!.providers ?? []} key={(provider) => provider.id}>
             {(provider) => (
               <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
-                <Badge variant={provider().healthy ? "success" : "warning"} presentation="dot">{provider().id}</Badge>
+                <Badge variant={provider().healthy ? "success" : "warning"} presentation="dot">{providerLabel(provider().id)}</Badge>
                 <Text class="text-xs text-foreground">{provider().healthy ? "健康" : "异常"}</Text>
                 <Text class="text-xs text-muted-foreground">{provider().enabled ? "已启用" : "已禁用"}</Text>
                 <Text class="font-mono text-xs text-muted-foreground">
                   {provider().latency_ms !== null && provider().latency_ms !== undefined ? `${provider().latency_ms} ms` : "延迟 —"}
                 </Text>
                 <If when={provider().last_error}>
-                  <Text class="min-w-[160px] flex-1 text-xs text-destructive">{provider().last_error}</Text>
+                  <Text class="min-w-[120px] flex-1 text-xs text-destructive">
+                    启动失败：{providerErrorMessage(provider().last_error)}
+                  </Text>
+                  <Accordion value={[]} class="w-full">
+                    <AccordionItem value={`err-${provider().id}`}>
+                      <AccordionTrigger>技术详情</AccordionTrigger>
+                      <AccordionPanel>
+                        <Text class="select-text font-mono text-xs text-muted-foreground">{provider().last_error}</Text>
+                      </AccordionPanel>
+                    </AccordionItem>
+                  </Accordion>
                 </If>
               </View>
             )}
@@ -752,7 +787,6 @@ export function DataPage(props: { refreshTick?: number }) {
       <PageHeader
         title="数据中心"
         description="查询实时行情与历史日线，验证数据源、缓存与降级链路。"
-        badge={<Badge variant="secondary" presentation="dot">Rust Provider · SQLite Cache</Badge>}
       />
 
       <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">

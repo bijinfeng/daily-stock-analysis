@@ -19,7 +19,6 @@ import {
   AlertDescription,
   AlertTitle,
   Badge,
-  Button,
   Field,
   FieldDescription,
   FieldError,
@@ -42,6 +41,7 @@ import {
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   ApiError,
   errorMessage,
@@ -605,7 +605,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="回测股票代码"
             />
           </Field>
-          <Field class="w-[132px] flex-none">
+          <Field class="min-w-[112px] flex-1 basis-[112px]">
             <FieldLabel><Text>历史天数</Text></FieldLabel>
             <NumberInput
               value={days()}
@@ -663,7 +663,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
 
         <View class="flex-row flex-wrap items-start gap-3 border-t border-border pt-3">
           <If when={strategy() === "ma_cross"}>
-            <Field class="w-[132px] flex-none">
+            <Field class="min-w-[112px] flex-1 basis-[112px]">
               <FieldLabel><Text>快速均线</Text></FieldLabel>
               <NumberInput
                 value={fastPeriod()}
@@ -674,7 +674,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
                 accessibilityLabel="快速均线"
               />
             </Field>
-            <Field class="w-[132px] flex-none">
+            <Field class="min-w-[112px] flex-1 basis-[112px]">
               <FieldLabel><Text>慢速均线</Text></FieldLabel>
               <NumberInput
                 value={slowPeriod()}
@@ -687,7 +687,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
             </Field>
           </If>
           <If when={strategy() === "rsi_reversion"}>
-            <Field class="w-[120px] flex-none">
+            <Field class="min-w-[112px] flex-1 basis-[112px]">
               <FieldLabel><Text>RSI 周期</Text></FieldLabel>
               <NumberInput
                 value={rsiPeriod()}
@@ -698,7 +698,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
                 accessibilityLabel="RSI 周期"
               />
             </Field>
-            <Field class="w-[128px] flex-none">
+            <Field class="min-w-[112px] flex-1 basis-[112px]">
               <FieldLabel><Text>买入阈值</Text></FieldLabel>
               <NumberInput
                 value={rsiBuy()}
@@ -709,7 +709,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
                 accessibilityLabel="RSI 买入阈值"
               />
             </Field>
-            <Field class="w-[128px] flex-none">
+            <Field class="min-w-[112px] flex-1 basis-[112px]">
               <FieldLabel><Text>卖出阈值</Text></FieldLabel>
               <NumberInput
                 value={rsiSell()}
@@ -721,7 +721,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               />
             </Field>
           </If>
-          <Field class="w-[148px] flex-none">
+          <Field class="min-w-[112px] flex-1 basis-[112px]">
             <FieldLabel><Text>初始资金</Text></FieldLabel>
             <NumberInput
               value={initialCash()}
@@ -731,7 +731,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="初始资金"
             />
           </Field>
-          <Field class="w-[122px] flex-none">
+          <Field class="min-w-[112px] flex-1 basis-[112px]">
             <FieldLabel><Text>手续费 bps</Text></FieldLabel>
             <NumberInput
               value={commission()}
@@ -742,7 +742,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="手续费率"
             />
           </Field>
-          <Field class="w-[112px] flex-none">
+          <Field class="min-w-[112px] flex-1 basis-[112px]">
             <FieldLabel><Text>滑点 bps</Text></FieldLabel>
             <NumberInput
               value={slippage()}
@@ -753,7 +753,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="滑点"
             />
           </Field>
-          <Field class="w-[112px] flex-none">
+          <Field class="min-w-[112px] flex-1 basis-[112px]">
             <FieldLabel><Text>仓位 %</Text></FieldLabel>
             <NumberInput
               value={positionPct()}
@@ -764,7 +764,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="仓位比例"
             />
           </Field>
-          <Field class="w-[118px] flex-none">
+          <Field class="min-w-[112px] flex-1 basis-[112px]">
             <FieldLabel><Text>无风险 %</Text></FieldLabel>
             <NumberInput
               value={riskFree()}
@@ -1068,7 +1068,7 @@ function EvaluationTab() {
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
         <View class="flex-row flex-wrap items-end gap-2">
-          <Field class="w-[148px] flex-none">
+          <Field class="min-w-[112px] flex-1 basis-[112px]">
             <FieldLabel><Text>股票代码</Text></FieldLabel>
             <Input
               value={runCode()}
@@ -1088,7 +1088,7 @@ function EvaluationTab() {
               accessibilityLabel="后验运行窗口"
             />
           </Field>
-          <Field class="w-[122px] flex-none">
+          <Field class="min-w-[112px] flex-1 basis-[112px]">
             <FieldLabel><Text>处理上限</Text></FieldLabel>
             <NumberInput
               value={runLimit()}
@@ -1392,7 +1392,6 @@ export function BacktestPage() {
       <PageHeader
         title="历史回测"
         description="参数化策略回测与 AI 决策建议后验评估。"
-        badge={<Badge variant="secondary" presentation="dot">backtest-core</Badge>}
         action={
           <Button
             variant="outline"

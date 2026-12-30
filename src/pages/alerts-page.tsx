@@ -20,7 +20,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
   Badge,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -41,6 +40,7 @@ import {
   toast,
   type SelectItem,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   createAlertRule,
   deleteAlertRule,
@@ -58,7 +58,7 @@ import {
   type AlertTrigger,
 } from "../api";
 import { DisabledAlert, EmptyState, ErrorAlert, LoadingCard, PageHeader, SignedNumber } from "../components";
-import { alertTypeLabel, fmtDateTime, fmtPrice, severityLabel } from "../format";
+import { alertTypeLabel, fmtDateTime, fmtPrice, severityLabel, sourceLabel } from "../format";
 
 // The API accepts the legacy `price_cross`; the UI speaks in label + direction.
 const ALERT_TYPES: { value: string; title: string; hint: string }[] = [
@@ -356,7 +356,7 @@ function RuleDialog(props: {
         <DialogHeader>
           <DialogTitle>{editing() ? "编辑提醒规则" : "新建提醒规则"}</DialogTitle>
           <DialogDescription>
-            规则由 alert-core 插件求值；保存后在列表中启用或试算。
+            保存后可在列表中启用、编辑或试算规则。
           </DialogDescription>
         </DialogHeader>
 
@@ -535,7 +535,7 @@ function RuleRow(props: {
         </Text>
         <View class="flex-row flex-wrap items-center gap-1.5">
           <Badge variant="secondary">{SCOPE_LABEL[rule().target_scope] ?? rule().target_scope}</Badge>
-          <Badge variant="secondary">{rule().source}</Badge>
+          <Badge variant="secondary">{sourceLabel(rule().source)}</Badge>
           <If when={rule().last_triggered_at}>
             <View class="flex-row items-center gap-1">
               <Icon icon={Clock} size={12} class="text-muted-foreground" />
@@ -729,7 +729,6 @@ export function AlertsPage() {
       <PageHeader
         title="提醒"
         description="价格与指标提醒规则、启停、试算与触发历史。"
-        badge={<Badge variant="secondary" presentation="dot">alert-core</Badge>}
         action={
           <Button onPress={() => form.set({ open: true, editing: null })} accessibilityLabel="新建提醒规则">
             <Icon icon={Plus} size={16} class="text-current" />
@@ -820,7 +819,7 @@ export function AlertsPage() {
                 <EmptyState
                   icon={BellRing}
                   title="还没有提醒规则"
-                  description="创建价格或指标规则后，alert-core 会在行情更新时求值，并通过已配置的通知渠道送达。"
+                  description="创建价格或指标规则后，系统会在行情更新时自动检查，并通过已配置的通知渠道送达。"
                   action={
                     <Button size="sm" onPress={() => form.set({ open: true, editing: null })}>
                       <Icon icon={Plus} size={14} class="text-current" />

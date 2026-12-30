@@ -14,15 +14,23 @@ import {
   AlertDescription,
   AlertTitle,
   Badge,
-  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Field,
   FieldError,
   FieldLabel,
   Input,
+  Select,
+  type SelectItem,
   Switch,
   Textarea,
   toast,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   A2uiStore,
   A2uiSurface,
@@ -129,6 +137,35 @@ function excerpt(value: unknown, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+const STRATEGY_CATEGORY_LABEL: Record<string, string> = {
+  trend: "趋势",
+  reversal: "反转",
+  range: "震荡",
+  volatility: "波动率",
+  momentum: "动量",
+  value: "价值",
+  growth: "成长",
+  dividend: "红利",
+  breakout: "突破",
+  mean_reversion: "均值回归",
+  event: "事件驱动",
+};
+
+function strategyCategoryLabel(value: string | null | undefined): string {
+  if (!value) return "";
+  return STRATEGY_CATEGORY_LABEL[value.toLowerCase()] ?? value;
+}
+
+const STRATEGY_CATEGORY_ITEMS: SelectItem[] = [
+  { value: "trend", title: "趋势" },
+  { value: "reversal", title: "反转" },
+  { value: "range", title: "震荡" },
+  { value: "volatility", title: "波动率" },
+  { value: "momentum", title: "动量" },
+  { value: "value", title: "价值" },
+  { value: "dividend", title: "红利" },
+];
+
 function StrategyCard(props: {
   strategy: AgentStrategy;
   selected: boolean;
@@ -157,9 +194,9 @@ function StrategyCard(props: {
               </If>
             </View>
           </View>
-          <Text class="text-xs text-current opacity-80">{props.strategy.description}</Text>
+          <Text class="line-clamp-2 text-xs text-current opacity-80">{props.strategy.description}</Text>
           <If when={props.strategy.category}>
-            <Text class="text-[11px] text-current opacity-70">{props.strategy.category}</Text>
+            <Text class="text-xs text-current opacity-70">{strategyCategoryLabel(props.strategy.category)}</Text>
           </If>
         </View>
       </Button>
@@ -182,19 +219,19 @@ function StrategyCard(props: {
 function ToolTrace(props: { tools: ToolTraceItem[] }) {
   return (
     <View class="gap-1 rounded-(--radius-md) border border-border bg-muted/60 p-2">
-      <Text class="text-[11px] font-medium text-muted-foreground">工具调用</Text>
+      <Text class="text-xs font-medium text-muted-foreground">工具调用</Text>
       <Each of={props.tools} key={(tool) => tool.id}>
         {(tool) => (
           <View class="gap-0.5 rounded-(--radius-sm) bg-card px-2 py-1.5">
             <View class="flex-row items-center gap-1.5">
               <Icon icon={Sparkles} size={12} class="text-muted-foreground" />
-              <Text class="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">{tool().name}</Text>
+              <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{tool().name}</Text>
               <Badge variant={tool().done ? "success" : "secondary"} presentation="dot">
                 {tool().done ? "已完成" : "运行中"}
               </Badge>
             </View>
             <If when={tool().args}>
-              <Text class="font-mono text-[11px] text-muted-foreground">{tool().args}</Text>
+              <Text class="font-mono text-xs text-muted-foreground">{tool().args}</Text>
             </If>
             <If when={tool().result}>
               <Text class="text-xs text-foreground">{tool().result}</Text>
@@ -237,7 +274,7 @@ function MessageBubble(props: { turn: ChatTurn }) {
         </If>
         <If when={(props.turn.rounds?.length ?? 0) > 0}>
           <View class="gap-1 rounded-(--radius-md) border border-border bg-muted/40 p-2">
-            <Text class="text-[11px] font-medium text-muted-foreground">多角色轮次</Text>
+            <Text class="text-xs font-medium text-muted-foreground">多角色轮次</Text>
             <Each of={props.turn.rounds ?? []} key={(round, index) => `${index}-${round.role}`}>
               {(round) => (
                 <View class="gap-0.5 rounded-(--radius-sm) bg-card px-2 py-1.5">
@@ -320,6 +357,9 @@ export function AgentPage() {
   const background = signal(false);
   const orchestrateMode = signal(false);
   const showStrategyForm = signal(false);
+  const newStrategyCategory = signal("");
+  const newStrategyDescription = signal("");
+  const strategyAdvanced = signal(false);
   const newStrategyName = signal("");
   const newStrategyYaml = signal("");
   const strategyFormError = signal("");
@@ -450,20 +490,24 @@ export function AgentPage() {
   const submitStrategy = async () => {
     if (savingStrategy()) return;
     const name = newStrategyName().trim();
-    const yaml = newStrategyYaml().trim();
+    const category = newStrategyCategory().trim();
+    const description = newStrategyDescription().trim();
+    const explicitYaml = newStrategyYaml().trim();
     if (!name) {
       strategyFormError.set("请输入策略名称");
       return;
     }
-    if (!yaml) {
-      strategyFormError.set("请输入策略 YAML");
-      return;
-    }
+    const generated = [`name: ${JSON.stringify(name)}`];
+    if (category) generated.push(`category: ${JSON.stringify(category)}`);
+    if (description) generated.push(`description: ${JSON.stringify(description)}`);
+    const yaml = explicitYaml || generated.join("\n");
     strategyFormError.set("");
     savingStrategy.set(true);
     try {
       await createAgentStrategy({ name, yaml });
       newStrategyName.set("");
+      newStrategyCategory.set("");
+      newStrategyDescription.set("");
       newStrategyYaml.set("");
       showStrategyForm.set(false);
       strategies.refetch();
@@ -844,66 +888,74 @@ export function AgentPage() {
                   </View>
                 }
               />
-              <If when={showStrategyForm()}>
-                <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-2">
-                  <Field class="min-w-0">
-                    <FieldLabel>
-                      <Text>策略名称</Text>
-                    </FieldLabel>
-                    <Input
-                      value={newStrategyName()}
-                      onChange={({ value }) => {
-                        newStrategyName.set(value);
-                        if (strategyFormError()) strategyFormError.set("");
-                      }}
-                      placeholder="例如：我的均线策略"
-                      accessibilityLabel="策略名称"
-                    />
-                  </Field>
-                  <Field class="min-w-0">
-                    <FieldLabel>
-                      <Text>策略 YAML</Text>
-                    </FieldLabel>
-                    <Textarea
-                      value={newStrategyYaml()}
-                      onChange={({ value }) => {
-                        newStrategyYaml.set(value);
-                        if (strategyFormError()) strategyFormError.set("");
-                      }}
-                      placeholder="例如：name: my_strategy; factors: []"
-                      accessibilityLabel="策略 YAML"
-                      size="sm"
-                      class="max-h-32"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                    />
-                  </Field>
-                  <If when={strategyFormError()}>
-                    <FieldError>{strategyFormError()}</FieldError>
-                  </If>
-                  <View class="flex-row items-center gap-1">
-                    <Button
-                      size="sm"
-                      onPress={submitStrategy}
-                      loading={savingStrategy()}
-                      accessibilityLabel="保存自定义策略"
-                    >
-                      <Text class="text-xs text-current">保存</Text>
+              <Dialog open={showStrategyForm()} onOpenChange={({ open }) => { if (!open) { showStrategyForm.set(false); strategyFormError.set(""); } }}>
+                <DialogContent class="sm:max-w-[560px]" accessibilityLabel="新增自定义策略对话框">
+                  <DialogHeader>
+                    <DialogTitle>新增自定义策略</DialogTitle>
+                    <DialogDescription>填写名称、分类与说明即可创建；高级用户可以展开 YAML 直接编辑策略配置。</DialogDescription>
+                  </DialogHeader>
+                  <View class="gap-3">
+                    <Field class="min-w-0">
+                      <FieldLabel><Text>策略名称</Text></FieldLabel>
+                      <Input
+                        value={newStrategyName()}
+                        onChange={({ value }) => { newStrategyName.set(value); if (strategyFormError()) strategyFormError.set(""); }}
+                        placeholder="例如：我的均线策略"
+                        accessibilityLabel="策略名称"
+                      />
+                    </Field>
+                    <Field class="min-w-0">
+                      <FieldLabel><Text>分类</Text></FieldLabel>
+                      <Select
+                        items={STRATEGY_CATEGORY_ITEMS}
+                        value={newStrategyCategory()}
+                        onChange={({ value }) => newStrategyCategory.set(value ?? "")}
+                        accessibilityLabel="策略分类"
+                      />
+                    </Field>
+                    <Field class="min-w-0">
+                      <FieldLabel><Text>说明</Text></FieldLabel>
+                      <Textarea
+                        value={newStrategyDescription()}
+                        onChange={({ value }) => newStrategyDescription.set(value)}
+                        placeholder="用一句话说明策略适用的行情与逻辑"
+                        accessibilityLabel="策略说明"
+                        size="sm"
+                        class="max-h-24"
+                      />
+                    </Field>
+                    <Button variant="ghost" size="sm" onPress={() => strategyAdvanced.set(!strategyAdvanced())} accessibilityLabel="高级配置">
+                      <Text class="text-xs text-current">{strategyAdvanced() ? "收起 YAML" : "高级配置（YAML）"}</Text>
                     </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onPress={() => {
-                        showStrategyForm.set(false);
-                        strategyFormError.set("");
-                      }}
-                      accessibilityLabel="取消新增策略"
-                    >
-                      <Text class="text-xs text-current">取消</Text>
-                    </Button>
+                    <If when={strategyAdvanced()}>
+                      <Field class="min-w-0">
+                        <FieldLabel><Text>策略 YAML</Text></FieldLabel>
+                        <Textarea
+                          value={newStrategyYaml()}
+                          onChange={({ value }) => { newStrategyYaml.set(value); if (strategyFormError()) strategyFormError.set(""); }}
+                          placeholder="例如：name: my_strategy; factors: []"
+                          accessibilityLabel="策略 YAML"
+                          size="sm"
+                          class="max-h-32"
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                        />
+                      </Field>
+                    </If>
+                    <If when={strategyFormError()}>
+                      <FieldError>{strategyFormError()}</FieldError>
+                    </If>
                   </View>
-                </View>
-              </If>
+                  <DialogFooter>
+                    <Button variant="ghost" onPress={() => { showStrategyForm.set(false); strategyFormError.set(""); }} accessibilityLabel="取消新增策略">
+                      <Text class="text-sm text-current">取消</Text>
+                    </Button>
+                    <Button onPress={submitStrategy} loading={savingStrategy()} accessibilityLabel="保存自定义策略">
+                      <Text class="text-sm text-current">保存策略</Text>
+                    </Button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
               <If when={strategies.error()}>
                 <ErrorAlert
                   title="无法加载策略列表"
@@ -976,11 +1028,11 @@ export function AgentPage() {
                         <View class="flex-row items-center gap-1.5">
                           <Text class="text-xs font-medium text-foreground">{item().name}</Text>
                           <If when={item().category}>
-                            <Badge variant="secondary">{item().category}</Badge>
+                            <Badge variant="secondary">{strategyCategoryLabel(item().category)}</Badge>
                           </If>
                         </View>
                         <If when={item().description}>
-                          <Text class="text-[11px] text-muted-foreground">{item().description}</Text>
+                          <Text class="line-clamp-2 text-xs text-muted-foreground">{item().description}</Text>
                         </If>
                       </View>
                     )}
@@ -1034,7 +1086,7 @@ export function AgentPage() {
                             <Text class="w-full truncate text-sm text-foreground">{item().title}</Text>
                             <View class="flex-row items-center gap-1">
                               <Icon icon={Clock} size={11} class="text-muted-foreground" />
-                              <Text class="text-[11px] text-muted-foreground">
+                              <Text class="text-xs text-muted-foreground">
                                 {item().message_count} 条消息
                                 {item().last_active ? ` · ${item().last_active}` : ""}
                               </Text>
@@ -1234,7 +1286,7 @@ export function AgentPage() {
                 <If when={formError()}>
                   <Text class="text-xs text-destructive">{formError()}</Text>
                 </If>
-                <Text class="text-[11px] text-muted-foreground">
+                <Text class="text-xs text-muted-foreground">
                   {selectedStrategyInfo()
                     ? `当前策略：${selectedStrategyInfo()?.name}`
                     : "未选择策略，将由默认策略应答"}

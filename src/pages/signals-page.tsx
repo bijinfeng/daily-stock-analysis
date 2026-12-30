@@ -20,7 +20,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
   Badge,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -42,6 +41,7 @@ import {
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   createDecisionSignal,
   errorMessage,
@@ -287,7 +287,7 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
             <Input
               value={triggerSource()}
               onChange={({ value }) => { triggerSource.set(value); if (error()) error.set(""); }}
-              placeholder="例如 manual / premarket_scan"
+              placeholder="例如：手动 / 盘前扫描"
               accessibilityLabel="信号触发来源"
             />
           </Field>
@@ -368,8 +368,12 @@ const HORIZON_LABEL: Record<string, string> = {
   short: "短期",
   medium: "中期",
   long: "长期",
+  intraday: "日内",
+  swing: "波段",
   "1d": "1 日",
+  "3d": "3 日",
   "5d": "5 日",
+  "10d": "10 日",
   "20d": "20 日",
 };
 
@@ -382,9 +386,14 @@ const STATUS_TONE: Record<string, BadgeVariant> = {
 };
 
 function actionTone(action: string): BadgeVariant {
-  if (action === "buy" || action === "add" || action === "hold") return "success";
-  if (action === "sell" || action === "reduce") return "destructive";
-  return "warning";
+  if (action === "buy" || action === "add" || action === "sell" || action === "reduce") return "outline";
+  return "secondary";
+}
+
+function actionClass(action: string): string {
+  if (action === "buy" || action === "add") return "border-up/30 bg-up-soft text-up";
+  if (action === "sell" || action === "reduce") return "border-down/30 bg-down-soft text-down";
+  return "";
 }
 
 function horizonLabel(value: string | null): string {
@@ -423,11 +432,11 @@ function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
     signal().stop_loss !== null ||
     signal().target_price !== null;
   return (
-    <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+    <View class="h-full gap-3 rounded-(--radius-md) border border-border bg-card p-4">
       <View class="flex-row flex-wrap items-start justify-between gap-3">
         <View class="min-w-0 flex-1 gap-1">
           <View class="flex-row flex-wrap items-center gap-1.5">
-            <Badge variant={actionTone(signal().action)}>
+            <Badge variant={actionTone(signal().action)} class={actionClass(signal().action)}>
               {actionLabel(signal().action, signal().action_label)}
             </Badge>
             <Badge variant={STATUS_TONE[signal().status] ?? "secondary"}>
@@ -458,7 +467,7 @@ function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
       </View>
 
       <If when={hasPlan()}>
-        <View class="gap-2 rounded-(--radius-sm) bg-muted px-3 py-2">
+        <View class="gap-2 border-t border-border pt-3">
           <MetricCell label="入场区间" value={entryRange(signal())} />
           <View class="flex-row flex-wrap gap-3">
             <MetricCell label="止损" value={fmtPrice(signal().stop_loss)} tone="destructive" />
@@ -471,7 +480,7 @@ function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
         <Text class="text-sm leading-5 text-muted-foreground">{signal().reason}</Text>
       </If>
 
-      <View class="flex-row flex-wrap items-center justify-between gap-2">
+      <View class="mt-auto flex-row flex-wrap items-center justify-between gap-2">
         <View class="flex-row flex-wrap items-center gap-1.5">
           <If when={signal().plan_quality}>
             <Badge variant="secondary">计划{planQualityLabel(signal().plan_quality)}</Badge>
@@ -506,7 +515,7 @@ function OutcomeRow(props: { outcome: SignalOutcome }) {
     outcome().outcome === "hit" ? "success" : outcome().outcome === "miss" ? "destructive" : "warning";
   return (
     <View class="gap-2 rounded-(--radius-sm) border border-border bg-card px-3 py-2.5">
-      <View class="flex-row flex-wrap items-center justify-between gap-2">
+      <View class="mt-auto flex-row flex-wrap items-center justify-between gap-2">
         <View class="flex-row items-center gap-2">
           <Text class="text-sm font-medium text-foreground">{horizonLabel(outcome().horizon)}</Text>
           <Badge variant={outcome().outcome ? tone() : "warning"}>
@@ -827,7 +836,6 @@ export function SignalsPage() {
       <PageHeader
         title="决策信号"
         description="汇总分析、策略问股与提醒产生的决策信号，跟踪后验结果与反馈。"
-        badge={<Badge variant="secondary" presentation="dot">decision-signals-core</Badge>}
         action={
           <View class="flex-row flex-wrap items-center gap-2">
             <Button onPress={() => createOpen.set(true)} accessibilityLabel="新建决策信号">
@@ -956,7 +964,7 @@ export function SignalsPage() {
         <LoadingCard rows={4} label="正在加载决策信号" />
       </If>
       <If when={signals() && !signals.error()}>
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <View class="mt-auto flex-row flex-wrap items-center justify-between gap-2">
           <View class="flex-row flex-wrap items-center gap-2">
             <Text class="text-sm text-muted-foreground">共 {total()} 条信号</Text>
             <If when={status() !== "" || action() !== "" || market() !== "" || sourceType() !== "" || stockCode().trim() !== ""}>
@@ -979,10 +987,10 @@ export function SignalsPage() {
           />
         </If>
         <If when={items().length > 0}>
-          <View class="flex-row flex-wrap gap-3">
+          <View class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             <Each of={items()} key={(item) => item.id}>
               {(item) => (
-                <View class="min-w-[340px] flex-1">
+                <View class="h-full min-w-0">
                   <SignalCard signal={item()} onSelect={() => selected.set(item())} />
                 </View>
               )}

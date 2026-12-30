@@ -29,13 +29,12 @@ import {
 } from "nsh-icon-lucide";
 import {
   Badge,
-  Button,
   Input,
   ToggleGroup,
-  ToggleGroupItem,
   Tooltip,
   toast,
 } from "nsh-ui";
+import { Button, ToggleGroupItem } from "./components/ui";
 import brandIcon from "../assets/icon.svg";
 import { ROUTE_TITLES, NAV_SECTIONS, type NavIcon, type RouteId } from "./routes";
 import { mobileNavOpen, navigate, route, setMobileNavOpen, unknownRoute } from "./router";
@@ -71,7 +70,7 @@ function Brand() {
       <Image src={brandIcon} class="size-7 rounded-(--radius-sm)" style={{ objectFit: "contain" }} />
       <View class="min-w-0 gap-0">
         <Text class="truncate text-sm font-semibold text-sidebar-foreground">股票智能分析</Text>
-        <Text class="truncate text-xs text-muted-foreground">Decision Workspace</Text>
+        <Text class="truncate text-xs text-muted-foreground">个人投资工作台</Text>
       </View>
     </View>
   );
@@ -137,7 +136,7 @@ function runGlobalSearch(raw: string) {
     navigate(match.route);
     return;
   }
-  toast(`未找到与“${raw.trim()}”匹配的页面或命令`, { kind: "info" });
+  toast(`未找到与“${raw.trim()}”匹配的页面`, { kind: "info" });
 }
 
 function SidebarNav() {
@@ -161,15 +160,6 @@ function SidebarNav() {
     <View class="flex-1 gap-4 overflow-hidden">
       <View class="gap-2 px-3 pt-4">
         <Brand />
-        <Button
-          variant="outline"
-          size="sm"
-          onPress={() => toast("请在顶栏搜索框输入页面名称，例如“提醒”或“设置”", { kind: "info" })}
-          class="w-full justify-start bg-card/70 px-2 text-muted-foreground"
-        >
-          <Icon icon={Search} size={14} class="text-current" />
-          <Text class="flex-1 text-left text-sm text-muted-foreground">搜索股票、代码或命令</Text>
-        </Button>
       </View>
 
       <Scroll class="flex-1 min-h-0" contentClass="gap-5 px-2 pb-3">
@@ -281,7 +271,7 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
       </If>
 
       <View class="min-w-0 flex-row items-baseline gap-2">
-        <Text class="truncate text-base font-semibold text-foreground" role="header" accessibilityLevel={1}>
+        <Text class="truncate text-base font-semibold text-foreground">
           {unknownRoute() ? "页面未找到" : ROUTE_TITLES[route()]}
         </Text>
         <If when={!compact()}>
@@ -297,12 +287,11 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
             value={searchQuery()}
             onChange={({ value }) => searchQuery.set(value)}
             onSubmit={() => runGlobalSearch(searchQuery())}
-            placeholder="搜索股票、代码或命令"
+            placeholder="搜索页面（如：提醒）"
             accessibilityLabel="全局搜索"
             size="sm"
             class="min-w-0 flex-1"
           />
-          <Text class="shrink-0 rounded-(--radius-sm) border border-border px-1.5 py-0.5 font-mono text-xs text-muted-foreground">⌘ K</Text>
         </View>
       </If>
 
@@ -447,57 +436,64 @@ export function RightContextPanel() {
     }
   });
   const marketPlugins = () => (plugins()?.statuses ?? []).filter(isMarketPlugin);
+  const dataSourcesOpen = signal(false);
+  const panelOpen = signal(true);
+  const healthySources = () => marketPlugins().filter((plugin) => plugin.state === "running" || plugin.state === "initialized").length;
+  if (!panelOpen()) {
+    return (
+      <View class="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-card pt-3 min-[1360px]:flex">
+        <Button variant="ghost" size="xs" iconOnly onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
+          <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
+        </Button>
+      </View>
+    );
+  }
   return (
     <View class="hidden w-80 shrink-0 flex-col border-l border-border bg-card min-[1360px]:flex">
-      <Scroll class="flex-1 min-h-0" contentClass="gap-5 p-4">
+      <View class="flex-row items-center justify-end border-b border-border px-2 py-1">
+        <Button variant="ghost" size="xs" onPress={() => panelOpen.set(false)} accessibilityLabel="收起右侧面板">
+          <Text class="text-xs text-current">收起</Text>
+        </Button>
+      </View>
+      <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
         <View class="gap-2.5">
-          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
-            系统状态
-          </Text>
-          <If when={health()}>
-            <View class="gap-1">
-              <View class="flex-row items-center justify-between gap-2">
-                <Text class="text-sm text-foreground">宿主服务</Text>
-                <Badge variant={health()?.status === "ok" ? "success" : "warning"} presentation="dot">
-                  {health()?.status}
-                </Badge>
-              </View>
-              <Text class="font-mono text-xs text-muted-foreground">
-                版本 {health()?.version || "—"} · 运行 {formatUptimeSeconds(health()?.uptimeSeconds ?? health()?.uptime_seconds)}
-              </Text>
-            </View>
-          </If>
-          <If when={!health()}>
-            <Text class="text-xs text-muted-foreground">
-              {health.error() ? "无法加载系统健康状态" : "正在检查服务健康状态…"}
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+              数据源健康度
             </Text>
-          </If>
-        </View>
-
-        <View class="h-px bg-border" />
-
-        <View class="gap-2.5">
-          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
-            数据源健康度
-          </Text>
+            <Badge variant={marketPlugins().length > 0 && healthySources() === marketPlugins().length ? "success" : "warning"}>
+              {healthySources()}/{marketPlugins().length} 正常
+            </Badge>
+          </View>
+          <Button
+            variant="ghost"
+            size="xs"
+            onPress={() => dataSourcesOpen.set(!dataSourcesOpen())}
+            accessibilityLabel={dataSourcesOpen() ? "收起数据源明细" : "展开数据源明细"}
+            class="self-start"
+          >
+            <Text class="text-xs text-current">{dataSourcesOpen() ? "收起明细" : "展开明细"}</Text>
+          </Button>
           <If when={marketPlugins().length === 0}>
             <Text class="text-xs text-muted-foreground">
               {plugins.error() ? "无法加载数据源插件状态" : "暂无数据源插件"}
             </Text>
           </If>
-          <Each of={marketPlugins()} key={(plugin) => plugin.id}>
-            {(plugin) => (
-              <View class="flex-row items-center gap-2">
-                <Icon
-                  icon={plugin().state === "running" || plugin().state === "initialized" ? CircleCheck : CircleAlert}
-                  size={14}
-                  class={plugin().state === "running" || plugin().state === "initialized" ? "text-success" : "text-warning"}
-                />
-                <Text class="flex-1 truncate text-sm text-foreground">{plugin().name || plugin().id}</Text>
-                <Text class="text-xs text-muted-foreground">{pluginStateLabel(plugin().state)}</Text>
-              </View>
-            )}
-          </Each>
+          <If when={dataSourcesOpen()}>
+            <Each of={marketPlugins()} key={(plugin) => plugin.id}>
+              {(plugin) => (
+                <View class="flex-row items-center gap-2">
+                  <Icon
+                    icon={plugin().state === "running" || plugin().state === "initialized" ? CircleCheck : CircleAlert}
+                    size={14}
+                    class={plugin().state === "running" || plugin().state === "initialized" ? "text-success" : "text-warning"}
+                  />
+                  <Text class="flex-1 truncate text-sm text-foreground">{plugin().name || plugin().id}</Text>
+                  <Text class="text-xs text-muted-foreground">{pluginStateLabel(plugin().state)}</Text>
+                </View>
+              )}
+            </Each>
+          </If>
         </View>
 
         <View class="h-px bg-border" />
@@ -534,7 +530,7 @@ export function RightContextPanel() {
           <View class="gap-1.5">
             <View class="flex-row items-center gap-2">
               <Icon icon={Sparkles} size={15} class="text-primary" />
-              <Text class="text-sm font-medium text-foreground">问一下策略助手</Text>
+              <Text class="text-sm font-medium text-foreground">问一下策略问股</Text>
             </View>
             <Text class="text-xs leading-4 text-muted-foreground">
               结合当前自选与最新报告中回答，支持行情、估值和风险追问。

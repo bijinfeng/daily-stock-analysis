@@ -18,7 +18,6 @@ import {
   AlertDescription,
   AlertTitle,
   Badge,
-  Button,
   Checkbox,
   Dialog,
   DialogContent,
@@ -69,6 +68,7 @@ import {
   toast,
   type SelectItem,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   DisabledAlert,
   EmptyState,
@@ -641,7 +641,6 @@ export function GalleryPage() {
       <PageHeader
         title="组件画廊"
         description="nsh-ui 语义 token、控件状态与共享组合的验收页面。"
-        badge={<Badge variant="secondary" presentation="dot">ui-kit</Badge>}
       />
       <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
         <TabsList variant="line" size="sm" accessibilityLabel="画廊视图">

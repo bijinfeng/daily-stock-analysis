@@ -24,7 +24,6 @@ import {
   AlertDescription,
   AlertTitle,
   Badge,
-  Button,
   Field,
   FieldDescription,
   FieldLabel,
@@ -48,6 +47,7 @@ import {
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   analyzeScreeningTop,
   checkScreeningHardFilters,
@@ -86,7 +86,7 @@ import {
   SignedNumber,
   StatTile,
 } from "../components";
-import { fmtAmount, fmtDateTime, fmtPrice } from "../format";
+import { fmtAmount, fmtDateTime, fmtPct, fmtPrice } from "../format";
 
 const DEFAULT_MARKET = "cn";
 const MARKET_ITEMS: SelectItem[] = [
@@ -1131,6 +1131,29 @@ function RunTab(props: {
 // History tab
 // ---------------------------------------------------------------------------
 
+function hotspotName(item: Record<string, unknown>): string {
+  for (const key of ["name", "topic", "title", "code", "symbol"]) {
+    const value = item[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return "热点";
+}
+
+function hotspotScore(item: Record<string, unknown>): number | null {
+  for (const key of ["score", "heat"]) {
+    const value = Number(item[key]);
+    if (Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
+function hotspotNote(item: Record<string, unknown>): string {
+  const topic = typeof item.topic === "string" && item.topic !== hotspotName(item) ? `主题 ${item.topic}` : "";
+  const reason = typeof item.reason === "string" ? item.reason : "";
+  const change = typeof item.change_pct === "number" ? `涨跌 ${fmtPct(item.change_pct)}` : "";
+  return [topic, change, reason].filter(Boolean).join(" · ");
+}
+
 function hotspotSummary(item: Record<string, unknown>): string {
   const keys = ["rank", "code", "symbol", "name", "score", "heat", "change_pct", "reason", "topic", "title"];
   const parts: string[] = [];
@@ -1672,7 +1695,6 @@ export function ScreenerPage() {
       <PageHeader
         title="智能选股"
         description="按策略包对行情+基本面快照做硬过滤、因子评分、风险与组合约束，并保存每次运行。"
-        badge={<Badge variant="secondary" presentation="dot">screening-core</Badge>}
         action={
           <Button
             variant="outline"
@@ -1772,12 +1794,12 @@ export function ScreenerPage() {
               <Badge variant={screeningStatus()!.available ? "success" : "warning"} presentation="dot">
                 {screeningStatus()!.available ? "可用" : "不可用"}
               </Badge>
-              <Badge variant="secondary">engine {screeningStatus()!.engine || "—"}</Badge>
+              <Badge variant="secondary">引擎 {screeningStatus()!.engine === "builtin" ? "内置" : screeningStatus()!.engine || "—"}</Badge>
               <Badge variant="secondary">v{screeningStatus()!.version || screeningStatus()!.contract_version || "—"}</Badge>
               <Badge variant="secondary">策略 {screeningStatus()!.strategy_count ?? "—"}</Badge>
               <Badge variant="secondary">持久化运行 {screeningStatus()!.runs_persisted ?? "—"}</Badge>
               <If when={(screeningStatus()!.supported_markets?.length ?? 0) > 0}>
-                <Badge variant="outline">{screeningStatus()!.supported_markets!.join(" / ")}</Badge>
+                <Badge variant="outline">市场 {screeningStatus()!.supported_markets!.map((m) => (m === "cn" ? "A股" : m === "us" ? "美股" : m.toUpperCase())).join(" / ")}</Badge>
               </If>
             </View>
           </If>
@@ -1829,17 +1851,23 @@ export function ScreenerPage() {
               </Badge>
               <Badge variant="secondary">共 {hotspots()!.hotspot_count ?? hotspots()!.hotspots?.length ?? 0} 条</Badge>
             </View>
-            <If when={hotspots()!.message}>
-              <Text class="text-xs text-muted-foreground">{hotspots()!.message}</Text>
-            </If>
             <If when={(hotspots()!.hotspots?.length ?? 0) === 0}>
               <Text class="text-xs text-muted-foreground">暂无热点数据。</Text>
             </If>
             <If when={(hotspots()!.hotspots?.length ?? 0) > 0}>
-              <View class="gap-1">
+              <View class="gap-1.5">
                 <Each of={hotspots()!.hotspots ?? []} key={(item, index) => `${index}-${hotspotSummary(item)}`}>
-                  {(item) => (
-                    <Text class="select-text text-xs text-foreground">· {hotspotSummary(item())}</Text>
+                  {(item, index) => (
+                    <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-sm) border border-border bg-card px-2.5 py-1.5">
+                      <Badge variant="secondary">#{index() + 1}</Badge>
+                      <Text class="text-sm font-medium text-foreground">{hotspotName(item())}</Text>
+                      <If when={hotspotScore(item()) !== null}>
+                        <Badge variant="info">热度 {hotspotScore(item())!.toFixed(1)}</Badge>
+                      </If>
+                      <If when={hotspotNote(item())}>
+                        <Text class="min-w-[120px] flex-1 truncate text-xs text-muted-foreground">{hotspotNote(item())}</Text>
+                      </If>
+                    </View>
                   )}
                 </Each>
               </View>

@@ -11,7 +11,6 @@ import {
 } from "nsh-icon-lucide";
 import {
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -24,6 +23,7 @@ import {
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
+import { Button } from "../components/ui";
 import {
   fetchUsageDashboard,
   fetchUsageSummary,
@@ -74,6 +74,20 @@ function statusTone(status: string): BadgeVariant {
   if (normalized === "success" || normalized === "ok" || normalized === "completed") return "success";
   if (normalized === "error" || normalized === "failed" || normalized === "failure") return "destructive";
   return "secondary";
+}
+
+function callTypeLabel(value: string): string {
+  const map: Record<string, string> = {
+    agent: "策略问股",
+    analysis: "个股分析",
+    chat: "对话",
+    research: "深度研究",
+    screening: "智能选股",
+    backtest: "历史回测",
+    review: "市场复盘",
+    summary: "摘要",
+  };
+  return map[value.toLowerCase()] ?? value;
 }
 
 function usageStatusLabel(status: string): string {
@@ -148,7 +162,6 @@ export function UsagePage() {
       <PageHeader
         title="Token 用量"
         description="查看 LLM 调用次数、Token 消耗与最近调用记录，用于评估分析任务的用量。"
-        badge={<Badge variant="secondary" presentation="dot">usage-core</Badge>}
       />
 
       <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
@@ -220,13 +233,13 @@ export function UsagePage() {
               <StatTile
                 label="输入 Token"
                 value={fmtCount(summary()!.total_prompt_tokens)}
-                hint="Prompt Tokens"
+                hint="提示词"
                 icon={CalendarDays}
               />
               <StatTile
                 label="输出 Token"
                 value={fmtCount(summary()!.total_completion_tokens)}
-                hint="Completion Tokens"
+                hint="生成内容"
                 icon={ChartColumn}
                 tone="success"
               />
@@ -294,7 +307,7 @@ export function UsagePage() {
                   <Each of={byCallType()} key={(item) => item.call_type}>
                     {(item) => (
                       <View class="gap-1 rounded-(--radius-md) border border-border bg-card px-3 py-2">
-                        <Text class="text-xs text-muted-foreground">{item().call_type}</Text>
+                        <Text class="text-xs text-muted-foreground">{callTypeLabel(item().call_type)}</Text>
                         <Text class="font-mono text-sm tabular-nums text-foreground">
                           {fmtCount(item().calls)} 次 · {fmtCount(item().total_tokens)} Tokens
                         </Text>

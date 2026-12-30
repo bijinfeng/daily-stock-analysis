@@ -39,7 +39,29 @@ export function fmtVolume(value: number | null | undefined): string {
 
 export function fmtDateTime(value: string | null | undefined): string {
   if (!value) return "—";
-  return value.replace("T", " ").replace(/\.\d+$/, "").replace(/(Z|\+00:00)$/, "");
+  // Normalize ISO timestamps (fractional seconds and zone suffix included) to
+  // the visible format YYYY-MM-DD HH:mm:ss.
+  return value
+    .replace("T", " ")
+    .replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/, "")
+    .slice(0, 19);
+}
+
+const SOURCE_LABEL: Record<string, string> = {
+  api: "接口规则",
+  manual: "手动",
+  premarket_scan: "盘前扫描",
+  scan: "扫描",
+  system: "系统",
+  user: "用户",
+  agent: "策略问股",
+  strategy: "策略",
+  import: "导入",
+};
+
+export function sourceLabel(value: string | null | undefined): string {
+  if (!value) return "—";
+  return SOURCE_LABEL[value] ?? value;
 }
 
 const SEVERITY_LABEL: Record<string, string> = {
