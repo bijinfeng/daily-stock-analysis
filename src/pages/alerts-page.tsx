@@ -352,7 +352,7 @@ function RuleDialog(props: {
 
   return (
     <Dialog open={props.state().open} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
-      <DialogContent accessibilityLabel={editing() ? "编辑提醒规则" : "新建提醒规则"}>
+      <DialogContent accessibilityLabel={editing() ? "编辑提醒规则对话框" : "新建提醒规则对话框"}>
         <DialogHeader>
           <DialogTitle>{editing() ? "编辑提醒规则" : "新建提醒规则"}</DialogTitle>
           <DialogDescription>

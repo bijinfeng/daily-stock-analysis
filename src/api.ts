@@ -59,16 +59,42 @@ export interface MarketSnapshot {
   history: StockHistory;
 }
 
+function isHttpUrl(url: string | undefined | null): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function configuredBase(): string {
   const fromHost = host.available() ? host.params.apiBase : undefined;
   const fromProcess = typeof process !== "undefined" ? process.env.DSA_API_BASE : undefined;
   const explicit = fromHost ?? fromProcess;
   if (explicit) return String(explicit).replace(/\/+$/, "");
   // Browser web build: same-origin by default (nginx proxies /api).
-  // Desktop / non-http hosts keep the local sidecar default.
-  const scope = globalThis as { location?: { protocol?: string } };
+  // The NSH web runtime executes the app inside an about:blank iframe, so
+  // `location.protocol` is "about:"; the real page origin lives on
+  // document.baseURI / document.referrer / parent.location. Only fall back
+  // to the local sidecar when no http(s) origin can be found.
+  const scope = globalThis as {
+    location?: { protocol?: string; href?: string };
+    document?: { baseURI?: string; referrer?: string };
+    parent?: { location?: { href?: string } };
+  };
   if (scope.location && (scope.location.protocol === "http:" || scope.location.protocol === "https:")) {
     return "";
+  }
+  if (scope.document && (isHttpUrl(scope.document.baseURI) || isHttpUrl(scope.document.referrer))) {
+    return "";
+  }
+  try {
+    const parentHref = scope.parent?.location?.href;
+    if (isHttpUrl(parentHref)) return "";
+  } catch {
+    // cross-origin parent access can throw; ignore
   }
   return DEFAULT_API_BASE;
 }

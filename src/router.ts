@@ -99,7 +99,13 @@ export function initRouter() {
 export function navigate(id: RouteId) {
   mobileNavSignal.set(false);
   unknownSignal.set(false);
-  if (id === route()) return;
-  routeSignal.set(id);
-  if (UrlScheme.url()) UrlScheme.setUrl(urlOf(id), { history: "push" });
+  if (id !== route()) routeSignal.set(id);
+  const current = UrlScheme.url();
+  const target = urlOf(id);
+  // Always mirror the route into the address, even when the in-memory page
+  // already changed (e.g. mobile sheet navigation): otherwise a reload
+  // falls back to the old path.
+  if (current && current !== target) {
+    UrlScheme.setUrl(target, { history: "push" });
+  }
 }

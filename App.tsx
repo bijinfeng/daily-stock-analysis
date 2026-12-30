@@ -1,4 +1,4 @@
-import { mount, signal } from "nsh";
+import { Text, View, mount, resource, signal } from "nsh";
 import { Toaster, toast } from "nsh-ui";
 import { NotFoundPage, Shell, PlaceholderPage } from "./src/chrome";
 import { HomePage } from "./src/workspace";
@@ -15,11 +15,49 @@ import { SignalsPage } from "./src/pages/signals-page";
 import { UsagePage } from "./src/pages/usage-page";
 import { initRouter, navigate, route, unknownRoute } from "./src/router";
 import { restorePreferences } from "./src/store";
+import { fetchAuthStatus } from "./src/api";
+import type { RouteId } from "./src/routes";
 
 function App() {
   const query = signal("");
   const refreshing = signal(false);
   const dataRefreshTick = signal(0);
+  const authTick = signal(0);
+  const authOverride = signal<boolean | null>(null);
+  const returnRoute = signal<RouteId>("home");
+
+  const auth = resource(authTick, async (_tick, { signal: abort }) => {
+    try {
+      const status = await fetchAuthStatus(abort);
+      if (status.authEnabled && !status.loggedIn && route() !== "login") {
+        const current = route();
+        if (current !== "login") returnRoute.set(current);
+        navigate("login");
+      }
+      return status;
+    } catch {
+      return null;
+    }
+  });
+
+  const authPending = () => auth.loading() && auth() === undefined;
+  const needsLogin = () =>
+    authOverride() === false ||
+    (authOverride() === null && auth()?.authEnabled === true && auth()?.loggedIn === false);
+
+  const enterFromLogin = () => {
+    authOverride.set(true);
+    const target = returnRoute();
+    returnRoute.set("home");
+    navigate(target);
+    authTick.set(authTick() + 1);
+  };
+
+  const afterLogout = () => {
+    authOverride.set(false);
+    navigate("login");
+    authTick.set(authTick() + 1);
+  };
 
   const refresh = () => {
     if (refreshing()) return;
@@ -32,6 +70,16 @@ function App() {
   };
 
   const page = () => {
+    if (authPending()) {
+      return (
+        <View class="flex-1 items-center justify-center p-6">
+          <Text class="text-sm text-muted-foreground">正在检查登录状态…</Text>
+        </View>
+      );
+    }
+    if (route() === "login" || needsLogin()) {
+      return <LoginPage onEnter={enterFromLogin} onLogout={afterLogout} />;
+    }
     if (unknownRoute()) return <NotFoundPage />;
     switch (route()) {
       case "home":
@@ -71,7 +119,7 @@ function App() {
       case "settings":
         return <SettingsPage />;
       case "login":
-        return <LoginPage onEnter={() => navigate("home")} />;
+        return <LoginPage onEnter={enterFromLogin} onLogout={afterLogout} />;
       default:
         return <PlaceholderPage route={route()} />;
     }

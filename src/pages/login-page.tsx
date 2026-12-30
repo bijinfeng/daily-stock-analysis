@@ -177,7 +177,7 @@ function NoPasswordPanel(props: { setupState: string; onRetry: () => void }) {
   );
 }
 
-export function LoginPage(props: { onEnter?: () => void }) {
+export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }) {
   const refreshTick = signal(0);
   const password = signal("");
   const setupPassword = signal("");
@@ -276,6 +276,7 @@ export function LoginPage(props: { onEnter?: () => void }) {
     try {
       await logout();
       toast("已退出登录", { kind: "success" });
+      props.onLogout?.();
       status.refetch();
     } catch (error) {
       logoutError.set(errorMessage(error));

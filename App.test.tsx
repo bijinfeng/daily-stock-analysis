@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { apiBase } from "./src/api";
 
 const API = "http://127.0.0.1:8000";
 
@@ -1832,7 +1833,8 @@ test("shows the unavailable alert and error when the agent stream answers 503", 
   await app.waitFor("分析策略");
   await app.type("label:策略问股输入", "分析 600519");
   await app.press("label:发送问题");
-  await app.waitFor("策略问股不可用 · 该功能插件已禁用");
+  await app.waitFor("尚未配置 LLM Provider");
+  expect(app.texts().join(" ")).not.toContain("策略问股不可用 · 该功能插件已禁用");
 });
 
 test("opens an existing agent chat session and restores its messages", async () => {
@@ -3434,4 +3436,177 @@ test("Round B: toggles auth protection off and on from settings overview", async
   expect(bodies.length).toBe(1);
   expect(bodies[0]?.authEnabled).toBe(false);
   expect(bodies[0]?.currentPassword).toBe("old-secret");
+});
+
+// ---------------------------------------------------------------------------
+// Round C：web API base、登录守卫、决策信号创建
+// ---------------------------------------------------------------------------
+
+test("Round C: api base resolves same-origin from document.baseURI inside about:blank iframe", async () => {
+  const scope = globalThis as {
+    location?: unknown;
+    document?: unknown;
+    parent?: unknown;
+  };
+  const previous = { location: scope.location, document: scope.document, parent: scope.parent };
+  try {
+    scope.location = { protocol: "about:", href: "about:blank" };
+    scope.document = { baseURI: "http://127.0.0.1:18080/alerts", referrer: "" };
+    scope.parent = undefined;
+    expect(apiBase()).toBe("");
+
+    scope.document = { baseURI: "about:blank", referrer: "http://127.0.0.1:18080/" };
+    expect(apiBase()).toBe("");
+
+    scope.document = { baseURI: "about:blank", referrer: "" };
+    scope.parent = { location: { href: "http://localhost:9000/home" } };
+    expect(apiBase()).toBe("");
+
+    scope.parent = undefined;
+    expect(apiBase()).toBe("http://127.0.0.1:8000");
+  } finally {
+    scope.location = previous.location;
+    scope.document = previous.document;
+    scope.parent = previous.parent;
+  }
+});
+
+test("Round C: redirects unauthenticated root to the login/setup page", async () => {
+  const authStatus = {
+    authEnabled: true,
+    loggedIn: false,
+    passwordSet: false,
+    passwordChangeable: true,
+    setupState: "enabled",
+  };
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/v1/auth/status`]: { body: authStatus },
+      [`GET ${API}/api/auth/status`]: { body: authStatus },
+    }),
+  });
+  await app.waitFor("设置管理员密码");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).not.toContain("快速分析");
+  expect(text).not.toContain("重点自选");
+  expect(text).not.toContain("无法加载首页概览");
+});
+
+test("Round C: redirects to password login when auth is enabled and unauthenticated", async () => {
+  const authStatus = {
+    authEnabled: true,
+    loggedIn: false,
+    passwordSet: true,
+    passwordChangeable: true,
+    setupState: "enabled",
+  };
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/v1/auth/status`]: { body: authStatus },
+      [`GET ${API}/api/auth/status`]: { body: authStatus },
+    }),
+  });
+  await app.waitFor("输入管理员密码");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).not.toContain("快速分析");
+  expect(text).not.toContain("无法加载首页概览");
+});
+
+test("Round C: creates a decision signal from the signals page form", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: signalRoutes({
+      [`POST ${API}/api/v1/decision-signals`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          body: {
+            item: { ...decisionSignal, id: 12, stock_code: "600000", stock_name: "浦发银行", action: "buy", action_label: "买入" },
+            created: true,
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:决策信号");
+  await app.waitFor("贵州茅台");
+  await app.press("label:新建决策信号");
+  await app.waitFor("新建决策信号对话框");
+  await app.press("label:提交新建信号");
+  await app.waitFor("请输入股票代码");
+  await app.type("label:信号股票代码", "600000");
+  await app.type("label:信号股票名称", "浦发银行");
+  await app.press("label:信号操作");
+  await app.press("买入");
+  await app.press("label:信号来源类型");
+  await app.press("手动");
+  await app.clear("label:信号触发来源");
+  await app.type("label:信号触发来源", "premarket_scan");
+  await app.type("label:信号置信度", "0.8");
+  await app.type("label:信号评分", "85");
+  await app.type("label:信号理由", "量价突破");
+  await app.press("label:提交新建信号");
+  await app.waitFor("决策信号已创建");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.market).toBe("cn");
+  expect(body?.stock_code).toBe("600000");
+  expect(body?.stock_name).toBe("浦发银行");
+  expect(body?.action).toBe("buy");
+  expect(body?.source_type).toBe("manual");
+  expect(body?.trigger_source).toBe("premarket_scan");
+  expect(body?.confidence).toBe(0.8);
+  expect(body?.score).toBe(85);
+  expect(body?.reason).toBe("量价突破");
+});
+
+test("Round C: rejects out-of-range confidence in signal form without calling API", async () => {
+  let calls = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: signalRoutes({
+      [`POST ${API}/api/v1/decision-signals`]: () => {
+        calls += 1;
+        return { body: { item: decisionSignal, created: true } };
+      },
+    }),
+  });
+  await app.press("label:决策信号");
+  await app.waitFor("贵州茅台");
+  await app.press("label:新建决策信号");
+  await app.waitFor("新建决策信号对话框");
+  await app.type("label:信号股票代码", "600000");
+  await app.type("label:信号置信度", "1.5");
+  await app.press("label:提交新建信号");
+  await app.waitFor("置信度必须在 0 到 1 之间");
+  expect(calls).toBe(0);
+});
+
+test("Round C: agent send failure shows the real llm-not-configured message", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/chat/stream`]: {
+        status: 503,
+        body: {
+          error: "service_unavailable",
+          message: "未配置可用的 LLM provider（请设置 OPENAI_API_KEY、OPENAI_BASE_URL）",
+        },
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.type("label:策略问股输入", "分析 600519");
+  await app.press("label:发送问题");
+  await app.waitFor("尚未配置 LLM Provider");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).not.toContain("策略问股不可用 · 该功能插件已禁用");
+  expect(text).toContain("未配置可用的 LLM provider");
 });

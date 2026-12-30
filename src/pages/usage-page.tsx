@@ -230,7 +230,7 @@ export function UsagePage() {
                     按模型统计
                   </Text>
                   <Text class="truncate text-xs text-muted-foreground">
-                    {RANGE_LABEL[range()]} · {summary()!.period}
+{RANGE_LABEL[range()]}
                   </Text>
                 </View>
                 <Badge variant="secondary">{byModel().length} 个模型</Badge>

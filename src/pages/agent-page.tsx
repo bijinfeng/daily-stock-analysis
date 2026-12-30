@@ -282,7 +282,13 @@ function friendlyStrategyError(message: string): string {
 function isLlmNotConfigured(error: string | null | undefined): boolean {
   if (!error) return false;
   const text = error.toLowerCase();
-  return text.includes("no configured llm provider") || text.includes("llm_not_configured");
+  return (
+    text.includes("no configured llm provider") ||
+    text.includes("no llm provider configured") ||
+    text.includes("llm_not_configured") ||
+    /未配置.*llm\s*provider/.test(text) ||
+    /llm\s*provider.*未配置/.test(text)
+  );
 }
 
 function researchSourceText(source: unknown): string {
@@ -790,7 +796,7 @@ export function AgentPage() {
           <Alert variant="warning" icon="info" role="none">
             <AlertTitle>尚未配置 LLM Provider</AlertTitle>
             <AlertDescription>
-              Agent 服务已启动，但未配置可用的 LLM Provider（例如缺少 OPENAI_API_KEY）。请在服务端配置模型凭据后重试。
+              {chatError() || status()?.message || "Agent 服务已启动，但未配置可用的 LLM Provider（例如缺少 OPENAI_API_KEY）。请在服务端配置模型凭据后重试。"}
             </AlertDescription>
           </Alert>
         </View>

@@ -21,7 +21,14 @@ import {
   AlertDialogTitle,
   Badge,
   Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Field,
+  FieldError,
   FieldLabel,
   Input,
   Select,
@@ -36,6 +43,7 @@ import {
   type SelectItem,
 } from "nsh-ui";
 import {
+  createDecisionSignal,
   errorMessage,
   fetchDecisionSignals,
   fetchOutcomeStats,
@@ -103,6 +111,231 @@ const SOURCE_ITEMS: SelectItem[] = [
   { value: "market_review", title: "市场复盘" },
   { value: "manual", title: "手动" },
 ];
+
+const HORIZON_ITEMS: SelectItem[] = [
+  { value: "", title: "默认周期" },
+  { value: "intraday", title: "盘中" },
+  { value: "1d", title: "1 日" },
+  { value: "3d", title: "3 日" },
+  { value: "5d", title: "5 日" },
+  { value: "10d", title: "10 日" },
+  { value: "swing", title: "波段" },
+  { value: "long", title: "长期" },
+];
+
+const CREATE_MARKET_ITEMS = MARKET_ITEMS.filter((item) => item.value !== "");
+const CREATE_ACTION_ITEMS = ACTION_ITEMS.filter((item) => item.value !== "");
+const CREATE_SOURCE_ITEMS = SOURCE_ITEMS.filter((item) => item.value !== "");
+
+function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void }) {
+  const market = signal("cn");
+  const stockCode = signal("");
+  const stockName = signal("");
+  const action = signal("hold");
+  const sourceType = signal("manual");
+  const triggerSource = signal("manual");
+  const horizon = signal("3d");
+  const confidence = signal("");
+  const score = signal("");
+  const reason = signal("");
+  const error = signal("");
+  const busy = signal(false);
+  const fieldError = signal("");
+
+  const submit = async () => {
+    if (busy()) return;
+    const code = stockCode().trim();
+    const trigger = triggerSource().trim();
+    if (!code) {
+      const message = "请输入股票代码";
+      error.set(message);
+      fieldError.set(message);
+      return;
+    }
+    if (!trigger) {
+      const message = "请输入触发来源";
+      error.set(message);
+      fieldError.set(message);
+      return;
+    }
+    const confidenceText = confidence().trim();
+    let confidenceValue: number | undefined;
+    if (confidenceText) {
+      const value = Number(confidenceText);
+      if (!Number.isFinite(value) || value < 0 || value > 1) {
+        const message = "置信度必须在 0 到 1 之间";
+        error.set(message);
+        fieldError.set(message);
+        return;
+      }
+      confidenceValue = value;
+    }
+    const scoreText = score().trim();
+    let scoreValue: number | undefined;
+    if (scoreText) {
+      const value = Number(scoreText);
+      if (!Number.isFinite(value) || value < 0 || value > 100) {
+        const message = "评分必须在 0 到 100 之间";
+        error.set(message);
+        fieldError.set(message);
+        return;
+      }
+      scoreValue = Math.round(value);
+    }
+    error.set("");
+    fieldError.set("");
+    busy.set(true);
+    try {
+      const result = await createDecisionSignal({
+        market: market(),
+        stock_code: code,
+        ...(stockName().trim() ? { stock_name: stockName().trim() } : {}),
+        action: action(),
+        source_type: sourceType(),
+        trigger_source: trigger,
+        ...(horizon() ? { horizon: horizon() } : {}),
+        ...(confidenceValue !== undefined ? { confidence: confidenceValue } : {}),
+        ...(scoreValue !== undefined ? { score: scoreValue } : {}),
+        ...(reason().trim() ? { reason: reason().trim() } : {}),
+      });
+      toast(result.created ? "决策信号已创建" : "已更新现有决策信号", {
+        kind: "success",
+        description: `${result.item.stock_code} · ${actionLabel(result.item.action, result.item.action_label)}`,
+      });
+      props.onCreated();
+      props.onClose();
+    } catch (err) {
+      const message = errorMessage(err);
+      error.set(message);
+      fieldError.set(message);
+      toast("创建决策信号失败", { kind: "error", description: message });
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  return (
+    <Dialog open={true} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
+      <DialogContent class="sm:max-w-[560px]" accessibilityLabel="新建决策信号对话框">
+        <DialogHeader>
+          <DialogTitle>新建决策信号</DialogTitle>
+          <DialogDescription>
+            手动写入一条决策信号；市场、股票代码、操作、来源类型与触发来源为必填项。
+          </DialogDescription>
+        </DialogHeader>
+        <View class="gap-3 py-2">
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[130px] flex-1">
+              <FieldLabel><Text>市场</Text></FieldLabel>
+              <Select
+                items={CREATE_MARKET_ITEMS}
+                value={market()}
+                onChange={({ value }) => { if (value) market.set(value); }}
+                accessibilityLabel="信号市场"
+              />
+            </Field>
+            <Field class="min-w-[170px] flex-[1.4]">
+              <FieldLabel><Text>股票代码</Text></FieldLabel>
+              <Input
+                value={stockCode()}
+                onChange={({ value }) => { stockCode.set(value); if (error()) error.set(""); }}
+                placeholder="例如 600519"
+                accessibilityLabel="信号股票代码"
+              />
+            </Field>
+            <Field class="min-w-[170px] flex-[1.4]">
+              <FieldLabel><Text>股票名称（可选）</Text></FieldLabel>
+              <Input
+                value={stockName()}
+                onChange={({ value }) => stockName.set(value)}
+                placeholder="例如 贵州茅台"
+                accessibilityLabel="信号股票名称"
+              />
+            </Field>
+          </View>
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[130px] flex-1">
+              <FieldLabel><Text>操作</Text></FieldLabel>
+              <Select
+                items={CREATE_ACTION_ITEMS}
+                value={action()}
+                onChange={({ value }) => { if (value) action.set(value); }}
+                accessibilityLabel="信号操作"
+              />
+            </Field>
+            <Field class="min-w-[130px] flex-1">
+              <FieldLabel><Text>来源类型</Text></FieldLabel>
+              <Select
+                items={CREATE_SOURCE_ITEMS}
+                value={sourceType()}
+                onChange={({ value }) => { if (value) sourceType.set(value); }}
+                accessibilityLabel="信号来源类型"
+              />
+            </Field>
+            <Field class="min-w-[130px] flex-1">
+              <FieldLabel><Text>周期</Text></FieldLabel>
+              <Select
+                items={HORIZON_ITEMS}
+                value={horizon()}
+                onChange={({ value }) => horizon.set(value ?? "")}
+                accessibilityLabel="信号周期"
+              />
+            </Field>
+          </View>
+          <Field>
+            <FieldLabel><Text>触发来源</Text></FieldLabel>
+            <Input
+              value={triggerSource()}
+              onChange={({ value }) => { triggerSource.set(value); if (error()) error.set(""); }}
+              placeholder="例如 manual / premarket_scan"
+              accessibilityLabel="信号触发来源"
+            />
+          </Field>
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[130px] flex-1">
+              <FieldLabel><Text>置信度（0-1，可选）</Text></FieldLabel>
+              <Input
+                value={confidence()}
+                onChange={({ value }) => { confidence.set(value); if (error()) error.set(""); }}
+                placeholder="例如 0.72"
+                accessibilityLabel="信号置信度"
+              />
+            </Field>
+            <Field class="min-w-[130px] flex-1">
+              <FieldLabel><Text>评分（0-100，可选）</Text></FieldLabel>
+              <Input
+                value={score()}
+                onChange={({ value }) => { score.set(value); if (error()) error.set(""); }}
+                placeholder="例如 80"
+                accessibilityLabel="信号评分"
+              />
+            </Field>
+          </View>
+          <Field>
+            <FieldLabel><Text>理由（可选）</Text></FieldLabel>
+            <Input
+              value={reason()}
+              onChange={({ value }) => reason.set(value)}
+              placeholder="例如 趋势突破且量能配合"
+              accessibilityLabel="信号理由"
+            />
+          </Field>
+          <If when={fieldError()}>
+            <FieldError>{fieldError()}</FieldError>
+          </If>
+        </View>
+        <DialogFooter>
+          <Button variant="outline" onPress={props.onClose} accessibilityLabel="取消新建信号">
+            <Text class="text-sm text-current">取消</Text>
+          </Button>
+          <Button onPress={submit} loading={busy()} accessibilityLabel="提交新建信号">
+            <Text class="text-sm text-current">创建信号</Text>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 const MARKET_LABEL: Record<string, string> = {
   cn: "A 股",
@@ -552,6 +785,7 @@ export function SignalsPage() {
   const sourceType = signal("");
   const stockCode = signal("");
   const selected = signal<DecisionSignal | null>(null);
+  const createOpen = signal(false);
 
   const query = () => ({
     market: market() || undefined,
@@ -595,15 +829,21 @@ export function SignalsPage() {
         description="汇总分析、策略问股与提醒产生的决策信号，跟踪后验结果与反馈。"
         badge={<Badge variant="secondary" presentation="dot">decision-signals-core</Badge>}
         action={
-          <Button
-            variant="outline"
-            onPress={refresh}
-            loading={signals.state() === "pending" || signals.state() === "refreshing"}
-            accessibilityLabel="刷新决策信号"
-          >
-            <Icon icon={RefreshCw} size={16} class="text-current" />
-            <Text class="text-sm text-current">刷新</Text>
-          </Button>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button onPress={() => createOpen.set(true)} accessibilityLabel="新建决策信号">
+              <Icon icon={Activity} size={16} class="text-current" />
+              <Text class="text-sm text-current">新建信号</Text>
+            </Button>
+            <Button
+              variant="outline"
+              onPress={refresh}
+              loading={signals.state() === "pending" || signals.state() === "refreshing"}
+              accessibilityLabel="刷新决策信号"
+            >
+              <Icon icon={RefreshCw} size={16} class="text-current" />
+              <Text class="text-sm text-current">刷新</Text>
+            </Button>
+          </View>
         }
       />
 
@@ -779,6 +1019,9 @@ export function SignalsPage() {
       </If>
 
       <SignalDetailSheet signal={selected()} onClose={() => selected.set(null)} onChanged={refresh} />
+      <If when={createOpen()}>
+        <CreateSignalDialog onClose={() => createOpen.set(false)} onCreated={refresh} />
+      </If>
     </Scroll>
   );
 }

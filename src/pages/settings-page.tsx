@@ -2058,12 +2058,14 @@ function LegacyImportPanel() {
 
 
 function AboutPanel() {
+  const health = resource(async ({ signal: abort }) => fetchHealth(abort));
+  const version = () => health()?.version || "—";
   return (
     <View class="gap-4">
       <SectionHeading
         title="关于"
         description="Daily Stock Analysis 的应用信息与实现说明。"
-        badge={<Badge variant="secondary">v1.0.0</Badge>}
+        badge={<Badge variant="secondary">v{version()}</Badge>}
       />
       <View class="gap-4 rounded-(--radius-md) border border-border bg-card p-4">
         <View class="flex-row items-center gap-3">
@@ -2083,7 +2085,7 @@ function AboutPanel() {
           </View>
           <View class="min-w-[148px] flex-1 gap-1">
             <Text class="text-xs text-muted-foreground">版本</Text>
-            <Text class="font-mono text-sm text-foreground">1.0.0</Text>
+            <Text class="font-mono text-sm text-foreground">{version()}</Text>
           </View>
           <View class="min-w-[188px] flex-1 gap-1">
             <Text class="text-xs text-muted-foreground">技术栈</Text>
