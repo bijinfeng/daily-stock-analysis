@@ -242,11 +242,13 @@ async fn sentiment_api_persists_snapshot_and_narrative_and_lists_trend() {
     let (status, body) = call(
         &app,
         "GET",
-        "/api/v1/market-sentiment/trend?end_date=2026-11-11&limit=10",
+        "/api/v1/market-sentiment/trend?end_date=2026-11-12&limit=10",
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window_sessions"], 10);
+    assert_eq!(body["session_dates"].as_array().unwrap().len(), 10);
 }
 
 #[tokio::test]
@@ -604,4 +606,125 @@ async fn narrative_falls_back_to_deterministic_summary_without_llm() {
             .as_str()
             .is_some_and(|value| !value.is_empty())
     );
+}
+
+
+#[tokio::test]
+async fn history_delete_by_ids_and_by_code_removes_rows() {
+    let (app, db, _) = app();
+    seed_history(&db);
+    {
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO analysis_history (query_id, code, name, report_type, created_at) \
+             VALUES ('q2', '000001', '平安银行', 'detailed', '2024-01-02T12:00:00')",
+            [],
+        )
+        .unwrap();
+    }
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history",
+        Some(json!({"record_ids": [1]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 1);
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history",
+        Some(json!({"record_ids": [1]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 0);
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history",
+        Some(json!({"record_ids": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history",
+        Some(json!({"record_ids": [-3]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history/by-code/000001",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 1);
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history/by-code/999999",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 0);
+}
+
+#[tokio::test]
+async fn trend_derives_sessions_from_stock_daily_and_weekday_fallback() {
+    let (app_bars, db, _) = app();
+    seed_bars(&db);
+    {
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO stock_daily(code, date, close, volume, pct_chg, volume_ratio) \
+             VALUES ('600519', '2025-12-31', 9.8, 1000, 1.0, 1.2)",
+            [],
+        )
+        .unwrap();
+    }
+    let (status, body) = call(
+        &app_bars,
+        "GET",
+        "/api/v1/market-sentiment/trend?end_date=2026-01-10&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["session_dates"].as_array().unwrap().len(), 10);
+    assert_eq!(body["session_dates"][0], "2025-12-31");
+    assert_eq!(body["session_dates"][1], "2026-01-01");
+    assert_eq!(body["session_dates"][9], "2026-01-09");
+
+    let (app_empty, _db_empty, _) = app();
+    let (status, body) = call(
+        &app_empty,
+        "GET",
+        "/api/v1/market-sentiment/trend?end_date=2026-11-12&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dates: Vec<&str> = body["session_dates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(dates.len(), 10);
+    assert_eq!(dates[9], "2026-11-11");
+    assert!(dates.iter().all(|date| {
+        let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .unwrap()
+            .format("%a")
+            .to_string();
+        day != "Sat" && day != "Sun"
+    }));
 }

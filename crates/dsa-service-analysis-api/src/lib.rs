@@ -338,32 +338,54 @@ async fn delete_history_by_code(
     State(state): State<Arc<ApiState>>,
     Path(stock_code): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _service = service(&state)?;
-    if stock_code.trim().is_empty() {
-        return Err(ApiError::bad_request_code(
-            "invalid_stock_code",
-            "stock code must not be empty",
-        ));
+    let service = service(&state)?;
+    let code = stock_code.trim().to_owned();
+    if code.is_empty() {
+        return Err(ApiError::unprocessable("stock code must not be empty"));
     }
-    Err(ApiError::service_unavailable(
-        "history deletion is owned by the storage mutation plugin and not attached in phase 1",
-    ))
+    let conn = service
+        .database()
+        .connection()
+        .map_err(storage_error)?;
+    let deleted = conn
+        .execute(
+            "DELETE FROM analysis_history WHERE code = ?1",
+            rusqlite::params![code],
+        )
+        .map_err(storage_error)?;
+    Ok(Json(json!({"deleted": deleted, "stock_code": code})))
 }
 
 async fn delete_history(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<HistoryWriteRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let _service = service(&state)?;
-    if request.record_ids.iter().any(|id| *id <= 0) {
-        return Err(ApiError::bad_request_code(
-            "invalid_record_id",
-            "record ids must be positive",
-        ));
+    let service = service(&state)?;
+    if request.record_ids.is_empty() {
+        return Err(ApiError::unprocessable("record_ids must not be empty"));
     }
-    Err(ApiError::service_unavailable(
-        "history deletion is owned by the storage mutation plugin and not attached in phase 1",
-    ))
+    if request.record_ids.iter().any(|id| *id <= 0) {
+        return Err(ApiError::unprocessable("record ids must be positive"));
+    }
+    let mut ids = request.record_ids.clone();
+    ids.sort_unstable();
+    ids.dedup();
+    let placeholders = std::iter::repeat_n("?", ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let conn = service
+        .database()
+        .connection()
+        .map_err(storage_error)?;
+    let sql = format!("DELETE FROM analysis_history WHERE id IN ({placeholders})");
+    let params: Vec<&dyn rusqlite::ToSql> = ids
+        .iter()
+        .map(|id| id as &dyn rusqlite::ToSql)
+        .collect();
+    let deleted = conn
+        .execute(&sql, params.as_slice())
+        .map_err(storage_error)?;
+    Ok(Json(json!({"deleted": deleted, "record_ids": ids})))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -607,6 +629,57 @@ struct TrendQuery {
     sessions: Option<String>,
 }
 
+fn derive_trend_sessions(
+    db: &dsa_service_storage::Database,
+    end_date: &str,
+    window: usize,
+) -> Result<Vec<String>, ApiError> {
+    let needed = window + 1;
+    let conn = db.connection().map_err(storage_error)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT date FROM stock_daily WHERE date <= ?1 \
+             AND date IS NOT NULL AND date != '' ORDER BY date DESC LIMIT ?2",
+        )
+        .map_err(storage_error)?;
+    let rows = stmt
+        .query_map(rusqlite::params![end_date, needed as i64], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(storage_error)?;
+    let mut sessions = Vec::new();
+    for row in rows {
+        sessions.push(row.map_err(storage_error)?);
+    }
+    sessions.reverse();
+    if sessions.len() == needed && sessions.last().is_some_and(|date| date == end_date) {
+        return Ok(sessions);
+    }
+    drop(stmt);
+    drop(conn);
+    // Weekday fallback: walk backwards from end_date (inclusive) for `needed` weekdays.
+    use chrono::Datelike;
+    let end = NaiveDate::parse_from_str(end_date, "%Y-%m-%d")
+        .map_err(|_| ApiError::unprocessable(format!("invalid_trade_date: {end_date}")))?;
+    if matches!(end.weekday().number_from_monday(), 6 | 7) {
+        return Err(ApiError::unprocessable(format!(
+            "invalid_trade_date: {end_date} is not a trading session and no verified calendar data is available"
+        )));
+    }
+    let mut cursor = end;
+    let mut fallback: Vec<String> = Vec::new();
+    while fallback.len() < needed {
+        if !matches!(cursor.weekday().number_from_monday(), 6 | 7) {
+            fallback.push(cursor.format("%Y-%m-%d").to_string());
+        }
+        cursor = cursor
+            .pred_opt()
+            .ok_or_else(|| ApiError::unprocessable("date out of range"))?;
+    }
+    fallback.reverse();
+    Ok(fallback)
+}
+
 async fn get_trend(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<TrendQuery>,
@@ -619,7 +692,7 @@ async fn get_trend(
             "invalid_trend_window: use 10, 30 or 60 trading sessions",
         ));
     }
-    let sessions: Vec<String> = query
+    let explicit: Vec<String> = query
         .sessions
         .as_deref()
         .map(|value| {
@@ -630,12 +703,12 @@ async fn get_trend(
                 .map(str::to_owned)
                 .collect()
         })
-        .filter(|values: &Vec<String>| !values.is_empty())
-        .ok_or_else(|| {
-            ApiError::service_unavailable(
-                "trade calendar provider is owned by the market-calendar plugin; pass a verified sessions list or attach a provider",
-            )
-        })?;
+        .unwrap_or_default();
+    let sessions = if explicit.is_empty() {
+        derive_trend_sessions(service.database(), &query.end_date, limit)?
+    } else {
+        explicit
+    };
     for session in &sessions {
         validate_date(session, "invalid_trade_date")?;
     }
