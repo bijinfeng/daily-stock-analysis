@@ -58,7 +58,7 @@
     "nsh-icon-lucide": "^0.2.6"
   },
   "updater": {
-    "url": "https://updates.dailystockanalysis.app/latest.json",
-    "publicKey": "keys/update.pub"
+    "github": "bijinfeng/daily-stock-analysis",
+    "publicKey": "jaRTPQzVR1VbzQHBD5BuhEpx0j1fP/l3rRnZdpzUuk4="
   }
 }

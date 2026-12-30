@@ -1,0 +1,312 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0); defaults to v<nsh.json version>"
+        required: false
+        type: string
+      push:
+        description: "Push the Docker image to GHCR"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.97.1"
+  NSH_VERSION: "0.11.1"
+  REGISTRY: ghcr.io
+  IMAGE_NAME: bijinfeng/daily-stock-analysis
+
+jobs:
+  validate:
+    name: Validate version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      prev_tag: ${{ steps.meta.outputs.prev_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: meta
+        name: Check tag matches nsh.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json; print(json.load(open('nsh.json'))['version'])")
+          BUILD=$(python3 -c "import json; print(json.load(open('nsh.json'))['build'])")
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then TAG="v${VERSION}"; fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [ "$TAG" != "v${VERSION}" ]; then
+            echo "tag '$TAG' does not match nsh.json version '${VERSION}' (expected v${VERSION})" >&2
+            exit 1
+          fi
+          PREV_TAG=$(git tag --sort=-v:refname | grep -vx "$TAG" | head -n 1 || true)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Release ${TAG} (build ${BUILD}), previous tag: ${PREV_TAG:-<none>}"
+
+  desktop:
+    name: Desktop (${{ matrix.target }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux
+          - os: macos-latest
+            target: macos
+          - os: windows-latest
+            target: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libwebkit2gtk-4.1-dev \
+            libssl-dev \
+            pkg-config \
+            clang
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Import macOS signing certificate
+        if: matrix.target == 'macos'
+        env:
+          P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$P12_BASE64" ]; then
+            echo "MACOS_CERTIFICATE_P12_BASE64 not set; skipping certificate import"
+            exit 0
+          fi
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security import "$RUNNER_TEMP/cert.p12" -k build.keychain -P "$P12_PASSWORD" -A
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" build.keychain
+      - name: Package desktop app
+        shell: bash
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            macos)
+              if [ -n "$MACOS_SIGNING_IDENTITY" ]; then
+                nsh package --target macos --sign "$MACOS_SIGNING_IDENTITY"
+              else
+                nsh package --target macos --sign -
+              fi
+              ;;
+            *)
+              nsh package --target "${{ matrix.target }}"
+              ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: .nsh/out/
+          if-no-files-found: error
+
+  server:
+    name: Server binary and web bundle
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build server (standard)
+        run: cargo build --release --locked -p dsa-server
+      - name: Package web bundle
+        run: nsh package --target web
+      - name: Create tarballs
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/dsa-server dist/dsa-server
+          tar -C dist -czf "dsa-server-${VERSION}-linux-x86_64.tar.gz" dsa-server
+          WEB_DIR=$(find .nsh/out -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          if [ -z "$WEB_DIR" ]; then echo "web bundle not found in .nsh/out" >&2; exit 1; fi
+          tar -C "$WEB_DIR" -czf "dsa-web-${VERSION}.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server
+          path: |
+            dsa-server-*.tar.gz
+            dsa-web-*.tar.gz
+          if-no-files-found: error
+
+  docker:
+    name: Docker image (GHCR)
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name != 'workflow_dispatch' || inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+            type=semver,pattern={{version}}
+            type=sha,prefix=,format=short
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            DSA_FEATURES=standard
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: GitHub Release
+    needs: [validate, desktop, server, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: dist/desktop
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: server
+          path: dist/server
+      - name: Write signing key
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then echo "UPDATE_SIGNING_KEY secret is not set" >&2; exit 1; fi
+          mkdir -p keys
+          printf '%s' "$UPDATE_SIGNING_KEY" | base64 --decode > keys/update.secret
+          chmod 600 keys/update.secret
+      - name: Prepare release notes
+        env:
+          PREV_TAG: ${{ needs.validate.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+          if [ -f CHANGES.md ]; then
+            cp CHANGES.md release-notes.md
+          elif [ -n "$PREV_TAG" ]; then
+            git log --pretty=format:'- %s' "${PREV_TAG}..HEAD" > release-notes.md
+          else
+            git log --pretty=format:'- %s' > release-notes.md
+          fi
+          echo "" >> release-notes.md
+      - name: Download previous release archives
+        if: needs.validate.outputs.prev_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREV_TAG: ${{ needs.validate.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+          PREV_VERSION="${PREV_TAG#v}"
+          mkdir -p previous
+          gh release download "$PREV_TAG" -p "*-${PREV_VERSION}-*" -D previous || true
+          ls -la previous
+      - name: Generate signed update manifest
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          PREV_TAG: ${{ needs.validate.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.tar.zst' -o -name '*.dmg' \) | sort)
+          if [ "${#ARCHIVES[@]}" -eq 0 ]; then echo "no desktop archives found" >&2; exit 1; fi
+          ARGS=("${ARCHIVES[@]}"
+            --notes release-notes.md
+            --key keys/update.secret
+            --base-url "https://github.com/bijinfeng/daily-stock-analysis/releases/download/${TAG}")
+          if [ -n "$PREV_TAG" ] && [ -d previous ]; then
+            mapfile -t PREV < <(find previous -type f | sort)
+            for archive in "${PREV[@]}"; do
+              ARGS+=(--previous "$archive")
+            done
+          fi
+          nsh update-manifest "${ARGS[@]}"
+          ls -la latest.json latest.json.sig
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.tar.zst' -o -name '*.dmg' \) | sort)
+          ASSETS=("${ARCHIVES[@]}" latest.json latest.json.sig)
+          shopt -s nullglob
+          for file in *.patch notes*.md; do
+            ASSETS+=("$file")
+          done
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --title "Daily Stock Analysis ${TAG}" \
+            --notes-file release-notes.md \
+            --target "${GITHUB_SHA}"
