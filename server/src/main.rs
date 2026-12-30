@@ -75,11 +75,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     builtin.bot.start();
 
     let ui = Arc::new(RwLock::new(default_ui_registry()));
+    let initial_credential = std::env::var("DSA_ADMIN_PASSWORD")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| match dsa_service_security::create_credential(&value) {
+            Ok(credential) => Some(credential),
+            Err(error) => {
+                tracing::warn!(%error, "ignoring invalid DSA_ADMIN_PASSWORD");
+                None
+            }
+        });
     let state = AuthState {
         enabled: std::env::var("DSA_ADMIN_AUTH_ENABLED")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false),
-        credential: None,
+        credential: initial_credential,
         sessions: SessionCodec::random_secret(),
         rate_limit: Default::default(),
     };

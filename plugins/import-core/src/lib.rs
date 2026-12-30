@@ -15,7 +15,7 @@ use chrono::Utc;
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result as PluginResult};
 use dsa_service_config::{common_schema, load_system_config, save_system_config};
 use dsa_service_storage::{Database, StorageError};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -57,15 +57,15 @@ const INTERNAL_TABLES: &[&str] = &[
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
-    #[error("legacy import path not found: {}", .0.display())]
+    #[error("旧数据目录不存在：{}", .0.display())]
     PathNotFound(PathBuf),
-    #[error("legacy import path is not a directory: {}", .0.display())]
+    #[error("旧数据路径不是目录：{}", .0.display())]
     InvalidPath(PathBuf),
-    #[error("unknown legacy import kind: {0}")]
+    #[error("未知的旧数据导入类型：{0}")]
     InvalidKind(String),
-    #[error("confirm must be true to apply legacy import")]
+    #[error("应用旧数据导入需要 confirm=true")]
     ConfirmRequired,
-    #[error("legacy import validation failed: {}", .0.join("; "))]
+    #[error("旧数据校验失败：{}", .0.join("; "))]
     Validation(Vec<String>),
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
@@ -274,8 +274,41 @@ struct DbCandidate {
 #[derive(Debug, Clone)]
 struct StrategyFile {
     name: String,
+    strategy_name: Option<String>,
+    yaml: Option<String>,
     valid: bool,
     error: Option<String>,
+}
+
+/// Validates a legacy strategy YAML with the same rules agent-core applies
+/// when loading custom strategies: a non-empty `name` without whitespace and
+/// either `description` or `analysis_prompt`.
+fn parse_strategy_yaml(content: &str) -> std::result::Result<(String, String), String> {
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(content).map_err(|error| format!("YAML 无效：{error}"))?;
+    if value.is_null() {
+        return Err("YAML 文档为空".into());
+    }
+    let map = value
+        .as_mapping()
+        .ok_or_else(|| "策略 YAML 必须是映射对象".to_owned())?;
+    let text = |key: &str| {
+        map.get(serde_yaml::Value::String(key.to_owned()))
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    let name = text("name");
+    if name.is_empty() {
+        return Err("缺少 name 字段".into());
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err("策略名称不能包含空白字符".into());
+    }
+    if text("description").is_empty() && text("analysis_prompt").is_empty() {
+        return Err("策略必须定义 description 或 analysis_prompt".into());
+    }
+    Ok((name.to_owned(), content.to_owned()))
 }
 
 #[derive(Debug, Clone)]
@@ -308,12 +341,12 @@ fn parse_env_content(content: &str) -> (Vec<EnvEntry>, Vec<String>) {
         }
         let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
         let Some((raw_key, raw_value)) = trimmed.split_once('=') else {
-            issues.push(format!("env line {line_no}: missing '='"));
+            issues.push(format!("env 第 {line_no} 行缺少 '='"));
             continue;
         };
         let original_key = raw_key.trim().to_owned();
         if original_key.is_empty() {
-            issues.push(format!("env line {line_no}: empty key"));
+            issues.push(format!("env 第 {line_no} 行键名为空"));
             continue;
         }
         let mut raw_value = raw_value.trim();
@@ -337,7 +370,7 @@ fn parse_env_content(content: &str) -> (Vec<EnvEntry>, Vec<String>) {
                 "false" | "0" | "no" | "off" => Value::Bool(false),
                 _ => {
                     issues.push(format!(
-                        "env: key {original_key} expects boolean, got '{raw_value}'"
+                        "env 键 {original_key} 需要布尔值，实际为 '{raw_value}'"
                     ));
                     Value::String(raw_value.to_owned())
                 }
@@ -348,7 +381,7 @@ fn parse_env_content(content: &str) -> (Vec<EnvEntry>, Vec<String>) {
                 .or_else(|_| raw_value.parse::<f64>().map(|n| json!(n)))
                 .unwrap_or_else(|_| {
                     issues.push(format!(
-                        "env: key {original_key} expects number, got '{raw_value}'"
+                        "env 键 {original_key} 需要数字，实际为 '{raw_value}'"
                     ));
                     Value::String(raw_value.to_owned())
                 }),
@@ -381,7 +414,7 @@ fn inspect_env(dir: &Path) -> Option<EnvInfo> {
             return Some(EnvInfo {
                 path,
                 entries: Vec::new(),
-                issues: vec![format!("env: failed to read file: {error}")],
+                issues: vec![format!("env 读取文件失败：{error}")],
             });
         }
     };
@@ -412,14 +445,14 @@ fn inspect_database_candidate(path: &Path) -> DbCandidate {
             let tables = match list_tables(&conn) {
                 Ok(tables) => tables,
                 Err(error) => {
-                    issues.push(format!("database: failed to list tables: {error}"));
+                    issues.push(format!("database 读取表列表失败：{error}"));
                     Vec::new()
                 }
             };
             match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
                 Ok(result) if result == "ok" => {}
-                Ok(result) => issues.push(format!("database: integrity_check failed: {result}")),
-                Err(error) => issues.push(format!("database: integrity_check error: {error}")),
+                Ok(result) => issues.push(format!("database 完整性检查失败：{result}")),
+                Err(error) => issues.push(format!("database 完整性检查出错：{error}")),
             }
             let known_tables = tables
                 .iter()
@@ -437,7 +470,7 @@ fn inspect_database_candidate(path: &Path) -> DbCandidate {
             path: path.to_path_buf(),
             tables: Vec::new(),
             known_tables: Vec::new(),
-            issues: vec![format!("database: failed to open read-only: {error}")],
+            issues: vec![format!("database 以只读方式打开失败：{error}")],
         },
     }
 }
@@ -496,25 +529,26 @@ fn inspect_strategies(dir: &Path) -> Option<(PathBuf, Vec<StrategyFile>)> {
                     .to_string_lossy()
                     .into_owned();
                 match fs::read_to_string(&path) {
-                    Ok(content) => match serde_yaml::from_str::<Value>(&content) {
-                        Ok(value) if value.is_null() => StrategyFile {
+                    Ok(content) => match parse_strategy_yaml(&content) {
+                        Ok((strategy_name, yaml)) => StrategyFile {
                             name,
-                            valid: false,
-                            error: Some("empty YAML document".into()),
-                        },
-                        Ok(_) => StrategyFile {
-                            name,
+                            strategy_name: Some(strategy_name),
+                            yaml: Some(yaml),
                             valid: true,
                             error: None,
                         },
                         Err(error) => StrategyFile {
                             name,
+                            strategy_name: None,
+                            yaml: None,
                             valid: false,
-                            error: Some(error.to_string()),
+                            error: Some(error),
                         },
                     },
                     Err(error) => StrategyFile {
                         name,
+                        strategy_name: None,
+                        yaml: None,
                         valid: false,
                         error: Some(error.to_string()),
                     },
@@ -597,7 +631,7 @@ fn inspect_oauth(dir: &Path) -> Vec<OAuthFile> {
                             path,
                             name,
                             parsed: None,
-                            error: Some("empty token file".into()),
+                            error: Some("token 文件为空".into()),
                         };
                     }
                     match serde_json::from_str::<Value>(trimmed) {
@@ -686,7 +720,7 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                 kind: (*kind).to_owned(),
                 path: path.to_string_lossy().into_owned(),
                 found: false,
-                summary: "source directory not found".into(),
+                summary: "源目录不存在".into(),
                 details: vec![format!("looked in {}", path.display())],
             })
             .collect();
@@ -719,7 +753,7 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                             }
                         })
                         .collect();
-                    details.extend(env.issues.iter().map(|issue| format!("issue: {issue}")));
+                    details.extend(env.issues.iter().map(|issue| format!("问题：{issue}")));
                     ScanItem {
                         kind: KIND_ENV.to_owned(),
                         path: env.path.to_string_lossy().into_owned(),
@@ -736,7 +770,7 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                         kind: KIND_ENV.to_owned(),
                         path: path.join(".env").to_string_lossy().into_owned(),
                         found: false,
-                        summary: "not found".into(),
+                        summary: "未找到".into(),
                         details: vec![format!(
                             "looked in {} and {}",
                             path.join(".env").display(),
@@ -758,7 +792,7 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                             }
                         })
                         .collect();
-                    details.extend(db.issues.iter().map(|issue| format!("issue: {issue}")));
+                    details.extend(db.issues.iter().map(|issue| format!("问题：{issue}")));
                     for other in &inspection.database_candidates {
                         if other.path != db.path {
                             details.push(format!(
@@ -784,8 +818,8 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                         kind: KIND_DATABASE.to_owned(),
                         path: path.to_string_lossy().into_owned(),
                         found: false,
-                        summary: "not found".into(),
-                        details: vec![format!("no *.db/*.sqlite files under {}", path.display())],
+                        summary: "未找到".into(),
+                        details: vec![format!("{} 下没有 *.db/*.sqlite 文件", path.display())],
                     }
                 }
             }
@@ -799,9 +833,9 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                                 file.name.clone()
                             } else {
                                 format!(
-                                    "{} (invalid: {})",
+                                    "{}（无效：{}）",
                                     file.name,
-                                    file.error.as_deref().unwrap_or("parse error")
+                                    file.error.as_deref().unwrap_or("解析失败")
                                 )
                             }
                         })
@@ -818,8 +852,8 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                         kind: KIND_STRATEGIES.to_owned(),
                         path: path.join("strategies").to_string_lossy().into_owned(),
                         found: false,
-                        summary: "not found".into(),
-                        details: vec![format!("no strategies/ YAML directory under {}", path.display())],
+                        summary: "未找到".into(),
+                        details: vec![format!("{} 下没有 strategies/ YAML 目录", path.display())],
                     }
                 }
             }
@@ -834,13 +868,13 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                         .oauth
                         .iter()
                         .map(|file| match &file.error {
-                            Some(error) => format!("{} (invalid: {error})", file.name),
+                            Some(error) => format!("{}（无效：{error}）", file.name),
                             None => {
                                 let keys = match &file.parsed {
                                     Some(Value::Object(map)) => map.keys().cloned().collect::<Vec<_>>().join(", "),
                                     _ => "opaque token".into(),
                                 };
-                                format!("{} (keys: {keys})", file.name)
+                                format!("{}（字段：{keys}）", file.name)
                             }
                         })
                         .collect();
@@ -856,8 +890,8 @@ pub fn scan(path: &Path) -> Result<ScanResult> {
                         kind: KIND_OAUTH.to_owned(),
                         path: path.join("token.json").to_string_lossy().into_owned(),
                         found: false,
-                        summary: "not found".into(),
-                        details: vec![format!("no token/oauth JSON files under {}", path.display())],
+                        summary: "未找到".into(),
+                        details: vec![format!("{} 下没有 token/oauth JSON 文件", path.display())],
                     }
                 }
             }
@@ -886,13 +920,13 @@ fn collect_issues(inspection: &Inspection, kinds: &[String]) -> (Vec<String>, Ve
                     for entry in &env.entries {
                         match schema.get(&entry.key) {
                             None => warnings.push(format!(
-                                "warning: env: unrecognized key {} will be imported as string",
+                                "警告：env 未识别的键 {} 将按字符串导入",
                                 entry.original_key
                             )),
                             Some(KeyKind::Boolean) | Some(KeyKind::Number) => {
                                 if !(entry.value.is_boolean() || entry.value.is_number()) {
                                     blocking.push(format!(
-                                        "env: key {} has invalid value '{}'",
+                                        "env 键 {} 的值 '{}' 无效",
                                         entry.original_key, entry.raw
                                     ));
                                 }
@@ -902,7 +936,7 @@ fn collect_issues(inspection: &Inspection, kinds: &[String]) -> (Vec<String>, Ve
                     }
                 }
                 None => warnings.push(format!(
-                    "warning: env: .env not found under {}",
+                    "警告：{} 下未找到 .env",
                     inspection.dir.display()
                 )),
             },
@@ -912,13 +946,13 @@ fn collect_issues(inspection: &Inspection, kinds: &[String]) -> (Vec<String>, Ve
                     blocking.extend(db.issues.iter().cloned());
                     if db.known_tables.is_empty() {
                         blocking.push(format!(
-                            "database: {} has no known tables",
+                            "database {} 没有已知表",
                             db.path.display()
                         ));
                     }
                 }
                 None => warnings.push(format!(
-                    "warning: database: no SQLite database found under {}",
+                    "警告：{} 下未找到 SQLite 数据库",
                     inspection.dir.display()
                 )),
             },
@@ -927,27 +961,23 @@ fn collect_issues(inspection: &Inspection, kinds: &[String]) -> (Vec<String>, Ve
                     any_found = true;
                     for file in files {
                         if !file.valid {
-                            blocking.push(format!(
-                                "strategies: {} is not valid YAML: {}",
+                            warnings.push(format!(
+                                "警告：策略文件 {} 无效，导入时将跳过：{}",
                                 file.name,
-                                file.error.as_deref().unwrap_or("parse error")
+                                file.error.as_deref().unwrap_or("解析失败")
                             ));
                         }
                     }
-                    warnings.push(format!(
-                        "warning: strategies: no custom strategy store is attached; {} file(s) will be skipped on apply",
-                        files.len()
-                    ));
                 }
                 _ => warnings.push(format!(
-                    "warning: strategies: no strategy YAML found under {}",
+                    "警告：{} 下未找到策略 YAML",
                     inspection.dir.display()
                 )),
             },
             KIND_OAUTH => {
                 if inspection.oauth.is_empty() {
                     warnings.push(format!(
-                        "warning: oauth: no token files found under {}",
+                        "警告：{} 下未找到 token 文件",
                         inspection.dir.display()
                     ));
                 } else {
@@ -955,21 +985,21 @@ fn collect_issues(inspection: &Inspection, kinds: &[String]) -> (Vec<String>, Ve
                     for file in &inspection.oauth {
                         if file.parsed.is_none() {
                             blocking.push(format!(
-                                "oauth: {} is not valid JSON: {}",
+                                "oauth {} 不是有效的 JSON：{}",
                                 file.name,
-                                file.error.as_deref().unwrap_or("parse error")
+                                file.error.as_deref().unwrap_or("解析失败")
                             ));
                         }
                     }
                 }
             }
-            other => blocking.push(format!("unknown import kind: {other}")),
+            other => blocking.push(format!("未知的导入类型：{other}")),
         }
     }
 
     if !any_found {
         blocking.push(format!(
-            "no importable legacy data found under {}",
+            "{} 下没有可导入的旧数据",
             inspection.dir.display()
         ));
     }
@@ -1164,7 +1194,7 @@ pub fn apply(
                     imported.env_keys = keys;
                 }
                 None => skipped.push(format!(
-                    "env: .env not found under {}",
+                    "env：{} 下未找到 .env",
                     path.display()
                 )),
             },
@@ -1179,18 +1209,51 @@ pub fn apply(
                     });
                 }
                 None => skipped.push(format!(
-                    "database: no SQLite database found under {}",
+                    "database：{} 下未找到 SQLite 数据库",
                     path.display()
                 )),
             },
             KIND_STRATEGIES => match &inspection.strategies {
-                Some((dir, files)) if !files.is_empty() => skipped.push(format!(
-                    "strategies: no custom strategy store is available; {} file(s) left untouched in {}",
-                    files.len(),
-                    dir.display()
-                )),
+                Some((_, files)) if !files.is_empty() => {
+                    let now = Utc::now().to_rfc3339();
+                    let conn = db.connection()?;
+                    for file in files {
+                        if !file.valid {
+                            skipped.push(format!(
+                                "策略文件 {} 无效，已跳过：{}",
+                                file.name,
+                                file.error.as_deref().unwrap_or("解析失败")
+                            ));
+                            continue;
+                        }
+                        let Some(name) = file.strategy_name.as_deref() else {
+                            skipped.push(format!("策略文件 {} 缺少名称，已跳过", file.name));
+                            continue;
+                        };
+                        let Some(yaml) = file.yaml.as_deref() else {
+                            skipped.push(format!("策略文件 {} 缺少内容，已跳过", file.name));
+                            continue;
+                        };
+                        let exists: Option<String> = conn
+                            .query_row(
+                                "SELECT name FROM agent_custom_strategies WHERE name = ?1",
+                                [name],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if exists.is_some() {
+                            skipped.push(format!("策略 {name} 已存在，未覆盖"));
+                            continue;
+                        }
+                        conn.execute(
+                            "INSERT INTO agent_custom_strategies(name, yaml, created_at) VALUES (?1, ?2, ?3)",
+                            rusqlite::params![name, yaml, now],
+                        )?;
+                        imported.strategies.push(name.to_owned());
+                    }
+                }
                 _ => skipped.push(format!(
-                    "strategies: no strategy YAML found under {}",
+                    "{} 下未找到策略 YAML",
                     path.display()
                 )),
             },
@@ -1202,7 +1265,7 @@ pub fn apply(
                     .collect();
                 if parsed.is_empty() {
                     skipped.push(format!(
-                        "oauth: no token files found under {}",
+                        "oauth：{} 下未找到 token 文件",
                         path.display()
                     ));
                 } else {
@@ -1296,7 +1359,7 @@ mod tests {
         fs::create_dir_all(root.join("strategies")).unwrap();
         fs::write(
             root.join("strategies").join("momentum.yaml"),
-            "id: momentum\nname: Momentum\nrules:\n  - ma_cross\n",
+            "name: momentum\ndisplay_name: Momentum\ndescription: 动量策略\nanalysis_prompt: 结合均线交叉分析\n",
         )
         .unwrap();
         fs::write(
@@ -1363,15 +1426,15 @@ mod tests {
             .map(|name| fs::read(fixture.path().join(name)).unwrap())
             .collect();
         let result = validate(fixture.path(), None).unwrap();
-        assert!(!result.valid, "{:?}", result.issues);
+        assert!(result.valid, "{:?}", result.issues);
         assert!(result
             .issues
             .iter()
-            .any(|issue| issue.contains("broken.yaml") && issue.contains("not valid YAML")));
+            .any(|issue| issue.contains("broken.yaml") && issue.contains("无效")));
         assert!(result
             .issues
             .iter()
-            .any(|issue| issue.contains("CUSTOM_FEATURE") && issue.contains("unrecognized")));
+            .any(|issue| issue.contains("CUSTOM_FEATURE") && issue.contains("未识别")));
         assert_eq!(result.will_import.env_keys, 5);
         assert_eq!(result.will_import.database_tables, 2);
         assert_eq!(result.will_import.strategies, 1);
@@ -1478,10 +1541,18 @@ mod tests {
         };
         assert_eq!(count, 2);
 
-        assert_eq!(result.skipped.len(), 1);
-        assert!(result.skipped[0].contains("strategies"));
-        assert!(result.skipped[0].contains("no custom strategy store"));
-        assert!(result.imported.strategies.is_empty());
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+        assert_eq!(result.imported.strategies, vec!["momentum".to_string()]);
+        let stored_yaml: String = {
+            let conn = db.connection().unwrap();
+            conn.query_row(
+                "SELECT yaml FROM agent_custom_strategies WHERE name = 'momentum'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(stored_yaml.contains("description: 动量策略"));
 
         let backup = PathBuf::from(&result.backup_path);
         assert!(backup.join("database.sqlite").is_file());
@@ -1493,15 +1564,41 @@ mod tests {
         let after: Vec<_> = source_files.iter().map(|p| fs::read(p).unwrap()).collect();
         assert_eq!(before, after);
 
-        // Re-apply is idempotent for DB rows (INSERT OR IGNORE) and config.
+        // Re-apply is idempotent for DB rows, config and custom strategies.
         let again = apply(&db, fixture.path(), None, true).unwrap();
         assert_eq!(again.imported.database.unwrap().rows_total, 0);
+        assert!(again.imported.strategies.is_empty());
+        assert!(again
+            .skipped
+            .iter()
+            .any(|item| item.contains("momentum") && item.contains("已存在")));
         let count: i64 = db
             .connection()
             .unwrap()
             .query_row("SELECT COUNT(*) FROM analysis_history", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn apply_imports_valid_strategies_and_skips_invalid_files() {
+        let fixture = fixture();
+        let (_db_dir, db) = current_db_in_temp();
+        let result = apply(&db, fixture.path(), Some(&["strategies".to_string()]), true).unwrap();
+        assert_eq!(result.imported.strategies, vec!["momentum".to_string()]);
+        assert_eq!(result.skipped.len(), 1);
+        assert!(result.skipped[0].contains("broken.yaml"));
+        assert!(result.skipped[0].contains("无效"));
+        let count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_custom_strategies WHERE name = 'momentum'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -1525,6 +1622,11 @@ mod tests {
     #[test]
     fn apply_rejects_invalid_source_without_backup() {
         let fixture = fixture();
+        fs::write(
+            fixture.path().join(".env"),
+            "DSA_LOG_LEVEL=debug\nBROKEN_LINE\n",
+        )
+        .unwrap();
         let (db_dir, db) = current_db_in_temp();
         let err = apply(&db, fixture.path(), None, true).unwrap_err();
         assert!(matches!(err, ImportError::Validation(_)));

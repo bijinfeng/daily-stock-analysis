@@ -10,6 +10,7 @@ async-trait.workspace = true
 chrono.workspace = true
 dsa-plugin-api = { path = "../../crates/dsa-plugin-api" }
 dsa-service-storage = { path = "../../crates/dsa-service-storage" }
+llm-core = { path = "../llm-core" }
 futures-util.workspace = true
 rig-agent = { workspace = true }
 rig-core = { workspace = true }

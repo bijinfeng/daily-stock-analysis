@@ -23,6 +23,8 @@ uuid.workspace = true
 [dev-dependencies]
 agent-core = { path = "../../plugins/agent-core", features = ["test-utils"] }
 dsa-plugin-host = { path = "../dsa-plugin-host" }
+dsa-service-usage-api = { path = "../dsa-service-usage-api" }
+usage-core = { path = "../../plugins/usage-core" }
 dsa-ui-api = { path = "../dsa-ui-api" }
 http-body-util.workspace = true
 tokio.workspace = true

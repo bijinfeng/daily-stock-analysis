@@ -102,7 +102,7 @@ mod tests {
             "https://example.test/hook"
         };
         transport.add(format!("POST {body}"), ok());
-        let channel = PushoverChannel::new(transport, HttpChannelConfig::new(body));
+        let channel = PushoverChannel::new(transport, HttpChannelConfig::new(body).with_token("app-token").with_chat_id("user-key"));
         let outcome = channel
             .send(&NotificationMessage::new("标题", "内容"))
             .await

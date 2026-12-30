@@ -34,6 +34,7 @@ dependencies = [
  "dsa-plugin-api",
  "dsa-service-storage",
  "futures-util",
+ "llm-core",
  "rig-agent",
  "rig-core",
  "rmcp",
@@ -915,6 +916,7 @@ dependencies = [
  "dsa-plugin-host",
  "dsa-service-api",
  "dsa-service-storage",
+ "dsa-service-usage-api",
  "dsa-ui-api",
  "futures-util",
  "http-body-util",
@@ -925,6 +927,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "usage-core",
  "uuid",
 ]
 
@@ -1096,6 +1099,7 @@ dependencies = [
 name = "dsa-service-llm-api"
 version = "0.1.0"
 dependencies = [
+ "agent-core",
  "axum",
  "chrono",
  "dsa-plugin-api",

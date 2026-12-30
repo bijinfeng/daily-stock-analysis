@@ -314,14 +314,22 @@ impl NotificationChannel for HttpChannel {
     }
 
     fn is_configured(&self) -> bool {
-        self.config.is_configured()
+        if !self.config.is_configured() {
+            return false;
+        }
+        let nonempty = |value: Option<&String>| value.is_some_and(|v| !v.trim().is_empty());
+        match self.format {
+            WireFormat::Pushover => nonempty(self.config.token.as_ref()) && nonempty(self.config.chat_id.as_ref()),
+            WireFormat::Pushplus | WireFormat::Serverchan => nonempty(self.config.token.as_ref()),
+            _ => true,
+        }
     }
 
     async fn send(&self, message: &NotificationMessage) -> ChannelResult {
         if message.title.trim().is_empty() && message.content.trim().is_empty() {
             return Err(NotifyError::Validation("empty notification".into()));
         }
-        if !self.config.is_configured() {
+        if !self.is_configured() {
             return Err(NotifyError::NotConfigured(self.id.clone()));
         }
         let now_ms = std::time::SystemTime::now()
@@ -438,6 +446,63 @@ mod tests {
         assert!(!outcome.success);
         assert!(outcome.retryable);
         assert_eq!(outcome.error_code.as_deref(), Some("http_503"));
+    }
+
+    #[test]
+    fn default_urls_do_not_mark_credential_channels_configured() {
+        let transport: Arc<dyn HttpClient> = Arc::new(FixtureTransport::default());
+        let pushover = HttpChannel::new(
+            "pushover",
+            "Pushover",
+            WireFormat::Pushover,
+            HttpChannelConfig::new("https://api.pushover.net/1/messages.json"),
+            transport.clone(),
+        );
+        assert!(!pushover.is_configured());
+        let configured = HttpChannel::new(
+            "pushover",
+            "Pushover",
+            WireFormat::Pushover,
+            HttpChannelConfig::new("https://api.pushover.net/1/messages.json")
+                .with_token("app-token")
+                .with_chat_id("user-key"),
+            transport.clone(),
+        );
+        assert!(configured.is_configured());
+
+        let pushplus = HttpChannel::new(
+            "pushplus",
+            "PushPlus",
+            WireFormat::Pushplus,
+            HttpChannelConfig::new("https://www.pushplus.plus/send"),
+            transport.clone(),
+        );
+        assert!(!pushplus.is_configured());
+        let pushplus_ok = HttpChannel::new(
+            "pushplus",
+            "PushPlus",
+            WireFormat::Pushplus,
+            HttpChannelConfig::new("https://www.pushplus.plus/send").with_token("token"),
+            transport.clone(),
+        );
+        assert!(pushplus_ok.is_configured());
+
+        let serverchan = HttpChannel::new(
+            "serverchan3",
+            "Server酱",
+            WireFormat::Serverchan,
+            HttpChannelConfig::new("https://sctapi.ftqq.com/.send").with_token(""),
+            transport.clone(),
+        );
+        assert!(!serverchan.is_configured());
+        let serverchan_ok = HttpChannel::new(
+            "serverchan3",
+            "Server酱",
+            WireFormat::Serverchan,
+            HttpChannelConfig::new("https://sctapi.ftqq.com/SCTkey.send").with_token("SCTkey"),
+            transport,
+        );
+        assert!(serverchan_ok.is_configured());
     }
 
     #[allow(dead_code)]

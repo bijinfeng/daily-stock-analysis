@@ -415,12 +415,14 @@ pub fn register_builtin_plugins_with(
         }
     }
     let usage_sink: Arc<dyn llm_core::UsageSink> = Arc::new(usage_service.clone());
-    let llm_registry = llm::register_llm_plugins(host, transport.clone(), Some(usage_sink));
+    let llm_registry =
+        llm::register_llm_plugins(host, transport.clone(), Some(usage_sink.clone()));
     let llm_registry_for_runtime = llm_registry.clone();
     let search_registry = search::register_search_plugins(host, transport.clone());
     #[cfg(feature = "agent-core")]
     let agent_service = {
-        let agent = agent_core::AgentService::new(database.clone());
+        let agent = agent_core::AgentService::new(database.clone())
+            .with_usage_sink(usage_sink.clone());
         if let Err(error) = host.register(Box::new(agent.clone())) {
             tracing::warn!(%error, "failed to register agent-core");
         }
@@ -529,9 +531,14 @@ fn api_state(
     if let Some(database) = database {
         state.extensions.insert_arc(database.clone());
         #[cfg(feature = "agent-core")]
-        state
-            .extensions
-            .insert(agent_core::AgentService::new(database));
+        {
+            let mut agent = agent_core::AgentService::new(database);
+            if let Some(usage) = usage.as_ref() {
+                let sink: Arc<dyn llm_core::UsageSink> = Arc::new(usage.clone());
+                agent = agent.with_usage_sink(sink);
+            }
+            state.extensions.insert(agent);
+        }
     }
     state
         .extensions
@@ -1397,6 +1404,44 @@ mod tests {
         assert!(body["models"].as_array().is_some());
         assert!(!body["models"].as_array().unwrap().is_empty());
 
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["backend"], "agent-core");
+        assert_eq!(body["available"], false);
+        assert_eq!(body["error_code"], "llm_not_configured");
+    }
+
+    #[tokio::test]
+    async fn agent_status_falls_back_to_llm_core_without_agent_service() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(runtime.llm),
+            None,
+            None,
+        );
         let response = app
             .oneshot(
                 Request::builder()

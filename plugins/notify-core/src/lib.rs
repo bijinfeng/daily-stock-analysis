@@ -76,15 +76,15 @@ pub type ChannelResult = std::result::Result<ChannelOutcome, NotifyError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NotifyError {
-    #[error("channel is not configured: {0}")]
+    #[error("通知渠道未配置：{0}")]
     NotConfigured(String),
-    #[error("invalid notification: {0}")]
+    #[error("通知内容无效：{0}")]
     Validation(String),
-    #[error("transport error: {0}")]
+    #[error("传输错误：{0}")]
     Transport(String),
-    #[error("storage error: {0}")]
+    #[error("存储错误：{0}")]
     Storage(String),
-    #[error("channel not found: {0}")]
+    #[error("通知渠道不存在：{0}")]
     NotFound(String),
 }
 

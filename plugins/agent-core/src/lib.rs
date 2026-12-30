@@ -95,20 +95,20 @@ pub fn strategy_packs() -> Vec<StrategyPack> {
 pub fn validate_custom_strategy(expected_name: &str, yaml: &str) -> Result<StrategyPack, String> {
     let name = expected_name.trim();
     if name.is_empty() {
-        return Err("name is required".into());
+        return Err("策略名称不能为空".into());
     }
     if name.chars().any(char::is_whitespace) {
-        return Err("name must not contain whitespace".into());
+        return Err("策略名称不能包含空白字符".into());
     }
-    let mut pack: StrategyPack = serde_yaml::from_str(yaml).map_err(|error| format!("invalid YAML: {error}"))?;
+    let mut pack: StrategyPack = serde_yaml::from_str(yaml).map_err(|error| format!("YAML 无效：{error}"))?;
     if pack.name.trim() != name {
         return Err(format!(
-            "strategy name '{}' does not match requested name '{name}'",
+            "策略名称 '{}' 与请求名称 '{name}' 不一致",
             pack.name.trim()
         ));
     }
     if pack.description.trim().is_empty() && pack.analysis_prompt.trim().is_empty() {
-        return Err("strategy must define description or analysis_prompt".into());
+        return Err("策略必须定义 description 或 analysis_prompt".into());
     }
     if pack.display_name.trim().is_empty() {
         pack.display_name = name.to_owned();
@@ -641,6 +641,7 @@ pub struct AgentService {
     config: AgentConfig,
     packs: Arc<Vec<StrategyPack>>,
     mcp: Arc<mcp::McpRegistry>,
+    usage_sink: Option<Arc<dyn llm_core::UsageSink>>,
     #[cfg(feature = "test-utils")]
     test_model: Option<(DynModel<Completion>, &'static str, String)>,
 }
@@ -662,9 +663,57 @@ impl AgentService {
             config,
             packs: Arc::new(strategy_packs()),
             mcp: Arc::new(mcp::McpRegistry::from_env()),
+            usage_sink: None,
             #[cfg(feature = "test-utils")]
             test_model: None,
         }
+    }
+
+    /// Attach the shared usage sink (server composition wires `usage-core` here).
+    pub fn with_usage_sink(mut self, sink: Arc<dyn llm_core::UsageSink>) -> Self {
+        self.usage_sink = Some(sink);
+        self
+    }
+
+    fn usage_identity(&self) -> (String, String) {
+        if let Ok(resolved) = self.resolve_model() {
+            return (resolved.provider.to_owned(), resolved.model);
+        }
+        (
+            self.config.provider.clone().unwrap_or_else(|| "agent".into()),
+            self.config.model.clone().unwrap_or_else(|| "unknown".into()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_usage(
+        &self,
+        provider: &str,
+        model: &str,
+        session_id: Option<&str>,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        latency_ms: u64,
+        status: &str,
+        error_code: Option<&str>,
+    ) {
+        let Some(sink) = &self.usage_sink else {
+            return;
+        };
+        sink.record(&llm_core::UsageEvent {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            call_type: "agent".into(),
+            stock_code: None,
+            session_id: session_id.map(str::to_owned),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            latency_ms,
+            status: status.to_owned(),
+            error_code: error_code.map(str::to_owned),
+        });
     }
 
     /// Install a scripted model for tests (requires the `test-utils` feature).
@@ -783,8 +832,7 @@ impl AgentService {
                 .map(|(name, _, _)| *name)
                 .ok_or_else(|| {
                     AgentError::Unavailable(
-                        "no configured LLM provider for agent-core (set OPENAI_API_KEY, \
-                         ANTHROPIC_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY, ...)"
+                        "未配置可用的 LLM provider（请设置 OPENAI_API_KEY、ANTHROPIC_API_KEY、GEMINI_API_KEY、DEEPSEEK_API_KEY 等）"
                             .to_owned(),
                     )
                 })?,
@@ -817,14 +865,24 @@ impl AgentService {
                 error_code: None,
                 message: format!("{} / {}", resolved.provider, resolved.model),
             },
-            Err(error) => AgentStatus {
-                backend: "agent-core",
-                available: false,
-                provider: self.config.provider.clone(),
-                model: self.config.model.clone(),
-                error_code: Some("agent_unavailable".into()),
-                message: error.to_string(),
-            },
+            Err(error) => {
+                let message = error.to_string();
+                let error_code = if message.contains("未配置可用的 LLM provider")
+                    || message.contains("no configured LLM provider")
+                {
+                    "llm_not_configured"
+                } else {
+                    "agent_unavailable"
+                };
+                AgentStatus {
+                    backend: "agent-core",
+                    available: false,
+                    provider: self.config.provider.clone(),
+                    model: self.config.model.clone(),
+                    error_code: Some(error_code.into()),
+                    message,
+                }
+            }
         }
     }
 
@@ -884,6 +942,8 @@ impl AgentService {
     where
         M: Into<DynModel<Completion>>,
     {
+        let started = std::time::Instant::now();
+        let (provider_name, model_name) = self.usage_identity();
         let (max_turns, token_budget) = self.run_params(&request);
         let preamble = request
             .preamble_override
@@ -897,22 +957,46 @@ impl AgentService {
         match runner.await {
             Ok(response) => {
                 let usage = response.usage;
+                let input = usage.input_tokens.unwrap_or(0);
+                let output = usage.output_tokens.unwrap_or(0);
+                let total = usage.total_tokens.unwrap_or(input + output);
+                self.record_usage(
+                    &provider_name,
+                    &model_name,
+                    Some(&request.thread_id),
+                    input,
+                    output,
+                    total,
+                    started.elapsed().as_millis() as u64,
+                    "success",
+                    None,
+                );
                 Ok(RunOutcome {
                     content: response.output(),
                     total_steps: response.requests().max(1),
-                    input_tokens: usage.input_tokens.unwrap_or(0),
-                    output_tokens: usage.output_tokens.unwrap_or(0),
-                    total_tokens: usage.total_tokens.unwrap_or(
-                        usage.input_tokens.unwrap_or(0) + usage.output_tokens.unwrap_or(0),
-                    ),
+                    input_tokens: input,
+                    output_tokens: output,
+                    total_tokens: total,
                 })
             }
             Err(error) => {
-                if budget.exceeded() {
-                    Err(AgentError::BudgetExceeded(budget.reason()))
+                let (agent_error, code) = if budget.exceeded() {
+                    (AgentError::BudgetExceeded(budget.reason()), "budget_exceeded")
                 } else {
-                    Err(AgentError::Run(error.to_string()))
-                }
+                    (AgentError::Run(error.to_string()), "agent_error")
+                };
+                self.record_usage(
+                    &provider_name,
+                    &model_name,
+                    Some(&request.thread_id),
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    "error",
+                    Some(code),
+                );
+                Err(agent_error)
             }
         }
     }
@@ -1048,6 +1132,8 @@ impl AgentService {
         let (agent, budget) = self.build_agent(model, preamble, max_turns, token_budget);
         let (tx, rx) = mpsc::channel(32);
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let mut usage_recorded = false;
             let mut encoder = AgUiEncoder::new(request.thread_id.clone(), request.run_id.clone());
             if tx.send(encoder.run_started()).await.is_err() {
                 return;
@@ -1137,6 +1223,18 @@ impl AgentService {
                             .total_tokens
                             .or(usage.total_tokens)
                             .unwrap_or(input + output);
+                        service.record_usage(
+                            provider,
+                            &model_name,
+                            Some(&request.thread_id),
+                            input,
+                            output,
+                            total,
+                            started.elapsed().as_millis() as u64,
+                            "success",
+                            None,
+                        );
+                        usage_recorded = true;
                         let surface = build_surface_message(
                             &request.run_id,
                             &SurfaceInfo {
@@ -1166,6 +1264,20 @@ impl AgentService {
                         } else {
                             (error.to_string(), "agent_error")
                         };
+                        if !usage_recorded {
+                            service.record_usage(
+                                provider,
+                                &model_name,
+                                Some(&request.thread_id),
+                                0,
+                                0,
+                                0,
+                                started.elapsed().as_millis() as u64,
+                                "error",
+                                Some(code),
+                            );
+                            usage_recorded = true;
+                        }
                         let _ = tx.send(encoder.run_error(&message, code)).await;
                         return;
                     }
@@ -1175,10 +1287,36 @@ impl AgentService {
                 let _ = tx.send(end).await;
             }
             if budget.exceeded() {
+                if !usage_recorded {
+                    service.record_usage(
+                        provider,
+                        &model_name,
+                        Some(&request.thread_id),
+                        0,
+                        0,
+                        0,
+                        started.elapsed().as_millis() as u64,
+                        "error",
+                        Some("budget_exceeded"),
+                    );
+                }
                 let _ = tx
                     .send(encoder.run_error(&budget.reason(), "budget_exceeded"))
                     .await;
             } else {
+                if !usage_recorded {
+                    service.record_usage(
+                        provider,
+                        &model_name,
+                        Some(&request.thread_id),
+                        0,
+                        0,
+                        0,
+                        started.elapsed().as_millis() as u64,
+                        "error",
+                        Some("agent_error"),
+                    );
+                }
                 let _ = tx.send(encoder.run_error("agent stream ended without a final response", "agent_error")).await;
             }
         });
@@ -1260,11 +1398,23 @@ mod tests {
             let status = service.status();
             assert!(!status.available);
             assert_eq!(status.backend, "agent-core");
+            assert_eq!(status.error_code.as_deref(), Some("llm_not_configured"));
             assert!(matches!(
                 service.resolve_model(),
                 Err(AgentError::Unavailable(_))
             ));
         }
+    }
+
+    #[test]
+    fn status_reports_available_for_injected_model() {
+        let model = MockCompletionModel::from_turns([MockTurn::text("ok")]);
+        let service = service().with_test_model(model, "mock", "mock-model");
+        let status = service.status();
+        assert!(status.available);
+        assert_eq!(status.provider.as_deref(), Some("mock"));
+        assert_eq!(status.model.as_deref(), Some("mock-model"));
+        assert_eq!(status.error_code, None);
     }
 
     #[tokio::test]

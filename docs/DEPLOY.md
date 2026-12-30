@@ -34,6 +34,7 @@ PROTOC=/tmp/protoc/bin/protoc cargo check -p dsa-server --features full
 | `DSA_LISTEN_ADDR` | `127.0.0.1:8000` | 监听地址；容器内设为 `0.0.0.0:8000` |
 | `DSA_DATABASE_PATH` | 未设置（内存库） | SQLite 文件路径；生产环境指向持久卷，如 `/data/dsa.db` |
 | `DSA_ADMIN_AUTH_ENABLED` | `false` | 设为 `true` 开启管理端登录与会话校验 |
+| `DSA_ADMIN_PASSWORD` | 空 | 可选，启动时作为初始管理员密码凭据；未设置时可在认证设置页首次设置密码 |
 | `RUST_LOG` | `info` | tracing 日志级别 |
 | 各 provider 凭据 | 空 | 见 `docs/baseline/catalog.json` 与各插件 `from_env()`；未配置的 provider 保持禁用/未配置状态 |
 

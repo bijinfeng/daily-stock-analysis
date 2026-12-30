@@ -313,6 +313,8 @@ pub async fn require_auth(
             | "/api/v1/auth/login"
             | "/api/auth/logout"
             | "/api/v1/auth/logout"
+            | "/api/auth/settings"
+            | "/api/v1/auth/settings"
     );
     if public {
         return next.run(request).await;
@@ -321,10 +323,10 @@ pub async fn require_auth(
         return next.run(request).await;
     }
     let Some(value) = session_cookie(request.headers()) else {
-        return ApiError::unauthorized("missing session cookie").into_response();
+        return ApiError::unauthorized("缺少登录会话 cookie").into_response();
     };
     if !state.auth.sessions.verify(value) {
-        return ApiError::unauthorized("invalid or expired session").into_response();
+        return ApiError::unauthorized("登录会话无效或已过期").into_response();
     }
     next.run(request).await
 }
@@ -373,10 +375,10 @@ async fn login(
         return Ok(Json(serde_json::json!({"ok": true, "authEnabled": false})).into_response());
     }
     let Some(credential) = effective_credential(&state) else {
-        return Err(ApiError::bad_request("admin password is not configured"));
+        return Err(ApiError::bad_request("尚未设置管理员密码"));
     };
     if !dsa_service_security::verify_password(&credential, &body.password) {
-        return Err(ApiError::unauthorized("invalid password"));
+        return Err(ApiError::unauthorized("密码错误"));
     }
     let token = state.auth.sessions.create();
     let mut response = Json(serde_json::json!({"ok": true, "authEnabled": true})).into_response();
@@ -443,13 +445,26 @@ async fn auth_settings(
     let current = body.current_password.trim().to_owned();
 
     if target_enabled {
-        if !password.is_empty() || !confirm.is_empty() {
-            if current_credential.is_some() {
+        if let Some(existing) = current_credential.as_deref() {
+            if current.is_empty() {
                 return Err(ApiError::bad_request_code(
-                    "password_already_set",
-                    "已存在管理员密码，请启用认证后通过修改密码功能更新",
+                    "current_required",
+                    "请输入当前密码",
                 ));
             }
+            if !dsa_service_security::verify_password(existing, &current) {
+                return Err(ApiError::bad_request_code(
+                    "invalid_password",
+                    "当前密码错误",
+                ));
+            }
+            if !password.is_empty() || !confirm.is_empty() {
+                return Err(ApiError::bad_request_code(
+                    "password_already_set",
+                    "已存在管理员密码，请通过修改密码功能更新",
+                ));
+            }
+        } else {
             if password.is_empty() {
                 return Err(ApiError::bad_request_code(
                     "password_required",
@@ -466,27 +481,6 @@ async fn auth_settings(
                 ApiError::bad_request_code("invalid_password", error.to_string())
             })?;
             set_runtime_credential(&state, Some(credential));
-        } else if current_credential.is_none() {
-            return Err(ApiError::bad_request_code(
-                "password_required",
-                "开启密码登录前请先设置密码",
-            ));
-        } else if !current_enabled {
-            if current.is_empty() {
-                return Err(ApiError::bad_request_code(
-                    "current_required",
-                    "重新开启认证前请输入当前密码",
-                ));
-            }
-            if !dsa_service_security::verify_password(
-                current_credential.as_deref().unwrap_or(""),
-                &current,
-            ) {
-                return Err(ApiError::bad_request_code(
-                    "invalid_password",
-                    "当前密码错误",
-                ));
-            }
         }
     } else if current_enabled {
         if current.is_empty() {
@@ -546,7 +540,7 @@ async fn auth_change_password(
     let Some(credential) = effective_credential(&state) else {
         return Err(ApiError::bad_request_code(
             "not_changeable",
-            "Password cannot be changed via web",
+            "当前无法通过网页修改密码",
         ));
     };
     let current = body.current_password.trim();
@@ -808,22 +802,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_settings_and_change_password_are_not_public() {
+    async fn auth_change_password_is_not_public() {
         let app = router(auth_state("secret1"));
-        for uri in ["/api/auth/settings", "/api/auth/change-password"] {
-            let response = app
-                .clone()
-                .oneshot(
-                    HttpRequest::builder()
-                        .method("POST")
-                        .uri(uri)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
-        }
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/change-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn auth_settings_public_bootstrap_sets_password_when_missing() {
+        let state = Arc::new(ApiState::new(
+            Arc::new(PluginHost::new()),
+            Arc::new(std::sync::RwLock::new(UiRegistry::default())),
+            Arc::new(AuthState {
+                enabled: true,
+                credential: None,
+                sessions: SessionCodec::random_secret(),
+                rate_limit: LoginRateLimit::default(),
+            }),
+            Arc::new(DesktopProof::disabled()),
+        ));
+        let app = router(state);
+        let status = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let status_body = body_json(status).await;
+        assert_eq!(status_body["authEnabled"], true);
+        assert_eq!(status_body["passwordSet"], false);
+
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"password":"secret1","passwordConfirm":"secret1"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = body_json(response).await;
+        assert_eq!(body["authEnabled"], true);
+        assert_eq!(body["passwordSet"], true);
+        assert_eq!(body["loggedIn"], true);
+
+        let protected = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/plugins")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(protected.status(), StatusCode::OK);
+
+        let login = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"secret1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+
+        // Public settings must not mint a session without the current password.
+        let empty = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(empty).await["error"], "current_required");
     }
 
     #[tokio::test]

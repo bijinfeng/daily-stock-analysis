@@ -91,6 +91,19 @@ async fn models(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiEr
 }
 
 async fn status(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    if let Some(service) = state.extension::<agent_core::AgentService>() {
+        let status = service.status();
+        return Ok(Json(json!({
+            "backend": "agent-core",
+            "available": status.available,
+            "experimental": false,
+            "version": env!("CARGO_PKG_VERSION"),
+            "error_code": status.error_code,
+            "message": status.message,
+            "provider": status.provider,
+            "model": status.model,
+        })));
+    }
     let registry = registry(&state)?;
     let descriptors = registry.descriptors();
     let configured: Vec<&llm_core::ProviderDescriptor> = descriptors

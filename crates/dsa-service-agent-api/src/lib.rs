@@ -139,19 +139,19 @@ async fn create_strategy(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let name = body.name.trim().to_owned();
     if name.is_empty() {
-        return Err(ApiError::bad_request_code("validation_error", "name is required"));
+        return Err(ApiError::bad_request_code("validation_error", "策略名称不能为空"));
     }
     let yaml = body
         .yaml
         .or(body.content)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad_request_code("validation_error", "yaml is required"))?;
+        .ok_or_else(|| ApiError::bad_request_code("validation_error", "YAML 内容不能为空"))?;
     let pack = agent_core::validate_custom_strategy(&name, &yaml)
         .map_err(|message| ApiError::bad_request_code("validation_error", message))?;
     if agent_core::strategy_packs().iter().any(|builtin| builtin.name == name) {
         return Err(ApiError::conflict(format!(
-            "strategy name clashes with a builtin strategy: {name}"
+            "策略名称与内置策略冲突：{name}"
         )));
     }
     let db = database(&state)?;
@@ -167,7 +167,7 @@ async fn create_strategy(
             .map_err(storage_error)?;
         if exists.is_some() {
             return Err(ApiError::conflict(format!(
-                "custom strategy already exists: {name}"
+                "自定义策略已存在：{name}"
             )));
         }
         conn.execute(
@@ -186,7 +186,7 @@ async fn delete_strategy(
     if agent_core::strategy_packs().iter().any(|builtin| builtin.name == name) {
         return Err(ApiError::bad_request_code(
             "builtin_strategy",
-            format!("builtin strategy cannot be deleted: {name}"),
+            format!("内置策略不可删除：{name}"),
         ));
     }
     let db = database(&state)?;
@@ -200,7 +200,7 @@ async fn delete_strategy(
     };
     if deleted == 0 {
         return Err(ApiError::not_found(format!(
-            "custom strategy not found: {name}"
+            "自定义策略不存在：{name}"
         )));
     }
     Ok(Json(json!({ "deleted": deleted })))
@@ -475,7 +475,7 @@ fn session_state(
         if let (Some(expected), Some(actual)) = (requested_generation, generation.as_deref()) {
             if expected != actual {
                 return Err(ApiError::conflict(
-                    "session generation does not match the current session state",
+                    "会话版本与当前状态不一致",
                 ));
             }
         }
@@ -1760,4 +1760,105 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
+
+    #[tokio::test]
+    async fn agent_run_records_usage_event_visible_in_usage_routes() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let host = Arc::new(PluginHost::new());
+        let usage_core = usage_core::UsageCore::new(db.clone());
+        let usage = usage_core.service();
+        host.register(Box::new(usage_core)).unwrap();
+        let state = ApiState::new(
+            host,
+            Arc::new(RwLock::new(UiRegistry::default())),
+            Arc::new(AuthState::disabled()),
+            Arc::new(DesktopProof::disabled()),
+        );
+        state.extensions.insert_arc(db.clone());
+        state.extensions.insert(usage.clone());
+        let model = MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("usage "),
+            MockStreamEvent::text("tracked"),
+            MockStreamEvent::final_response_with_total_tokens(42),
+        ]]);
+        let service = AgentService::with_config(
+            db,
+            AgentConfig {
+                provider: None,
+                model: None,
+                max_turns: 4,
+                token_budget: 10_000,
+            },
+        )
+        .with_test_model(model, "mock", "mock-model")
+        .with_usage_sink(Arc::new(usage.clone()));
+        state.extensions.insert(service);
+        let state = Arc::new(state);
+        let app = router_with(state, routes().merge(dsa_service_usage_api::routes()));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/agent/chat/stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"message": "analyze 600519", "session_id": "sess-usage"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+
+        let summary = usage.summary("today");
+        assert_eq!(summary.total_calls, 1);
+        assert_eq!(summary.total_tokens, 42);
+        let call_type = summary
+            .by_call_type
+            .iter()
+            .find(|item| item.call_type == "agent")
+            .expect("agent call type recorded");
+        assert_eq!(call_type.calls, 1);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/usage/summary?period=today")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let summary_body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(summary_body["total_calls"], 1);
+        assert_eq!(summary_body["total_tokens"], 42);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/usage/dashboard?period=today&limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let dashboard: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(dashboard["total_calls"], 1);
+        assert_eq!(dashboard["recent_calls"][0]["call_type"], "agent");
+        assert_eq!(dashboard["recent_calls"][0]["model"], "mock-model");
+        assert_eq!(dashboard["recent_calls"][0]["provider"], "mock");
+        assert_eq!(dashboard["recent_calls"][0]["status"], "success");
+    }
+
 }

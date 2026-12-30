@@ -14,6 +14,7 @@ SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数�
 - 错误响应：统一 `{ "error": "<code>", "message": "<可读信息>" }`；
   `validation_error`、`unsupported_alert_type`、`service_unavailable`、
   `unauthorized`、`not_found`、`unprocessable` 为常见 code。
+- 通知渠道 `configured`：pushover 需同时配置 token 与 user(chat_id)，pushplus/serverchan3 需配置 token；仅默认 URL 不算已配置。
 - 插件禁用语义：服务端返回 `503` + `{"error":"service_unavailable"}`。
   页面必须把 503 渲染为「该功能插件已禁用」降级态，而不是崩溃或空表。
 - 分页：`page` (>=1), `page_size`/`limit` (1..=100)，响应包含
@@ -27,6 +28,9 @@ SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数�
 | GET | `/api/health` | 健康检查，公开 | `{status,timestamp,version,uptime_seconds}` |
 | GET | `/api/auth/status` | 登录状态，公开 | `{authEnabled,loggedIn,passwordSet,passwordChangeable,setupState}` |
 | POST | `/api/auth/login` | `{password}`，公开 | `{ok,authEnabled}` + `Set-Cookie` |
+| GET | `/api/auth/settings`（同 `/api/v1/auth/settings`） | 认证设置状态，公开 | `{authEnabled,passwordSet,passwordChangeable,setupState}` |
+| POST | `/api/auth/settings`（同 `/api/v1/auth/settings`） | 认证设置，公开 | body `{authEnabled?,password?,passwordConfirm?,currentPassword?}`；开启认证且尚未设置密码时用 `{password,passwordConfirm}` 设置初始密码并返回 200 + `Set-Cookie`；已存在密码时修改设置必须提供正确 `currentPassword`；错误 code：`current_required`、`invalid_password`、`password_mismatch`、`password_required`、`password_already_set` |
+| POST | `/api/auth/change-password`（同 `/api/v1/auth/change-password`） | 修改密码，需已登录 | body `{currentPassword,newPassword,newPasswordConfirm}`（亦接受 snake_case `current_password` 等）；成功 204；错误 code：`current_required`、`invalid_password`、`password_mismatch`、`not_changeable` |
 | POST | `/api/auth/logout` | 退出，公开 | `{ok}` |
 | GET | `/api/v1/plugins` | 插件宿主报告 | `{statuses:[PluginStatus],startup_order}` |
 | GET | `/api/v1/ui/manifest` | 页面/导航贡献 | `{navigation:[...],pages:[...]}` |
@@ -214,7 +218,8 @@ data_timestamp,triggered_at,status,diagnostics`。
 
 - 旧目录默认值：`DSA_LEGACY_IMPORT_DIR`，否则 `$HOME/.daily_stock_analysis`；传入 `path` 时以传入值为准，源目录全程只读。
 - 扫描项：`.env`（或 `config/.env`）、`*.db/*.sqlite`（识别 `analysis_history`、`stock_daily` 等已知表）、`strategies/` 下 `*.yaml/*.yml`、`token*/oauth*` JSON 文件。
-- `apply` 先备份当前数据库与系统配置到 `<当前 DB 所在目录>/backups/legacy-import-<时间戳>/`（`database.sqlite` + `system_config.json`；内存库落系统临时目录），再导入：env 键（`DSA_` 前缀去除并小写，按 schema 转换布尔/数字）写入系统配置；SQLite 对公共表按公共列 `INSERT OR IGNORE` 合并；OAuth token 存 `legacy_oauth_tokens`（配置接口脱敏）；当前无自定义策略存储，策略 YAML 在 `skipped` 中明确说明且源文件不动。
+- `apply` 先备份当前数据库与系统配置到 `<当前 DB 所在目录>/backups/legacy-import-<时间戳>/`（`database.sqlite` + `system_config.json`；内存库落系统临时目录），再导入：env 键（`DSA_` 前缀去除并小写，按 schema 转换布尔/数字）写入系统配置；SQLite 对公共表按公共列 `INSERT OR IGNORE` 合并；OAuth token 存 `legacy_oauth_tokens`（配置接口脱敏）；策略 YAML 校验通过后写入 `agent_custom_strategies`（同名不覆盖并计入 `skipped`，无效文件跳过并给出中文原因）；源文件不动。
+- 校验/扫描/应用返回的 issues 与 skipped 均为中文可读信息；策略文件校验规则与自定义策略接口一致（`name` 非空且无空白，需有 `description` 或 `analysis_prompt`）。
 - 错误形状：`{error,message}`；缺失路径 404 `legacy_import_path_not_found`，路径非目录 400 `invalid_legacy_import_path`，未知 kind 400 `invalid_import_kind`，`confirm` 缺失或校验失败 422 `unprocessable`。
 
 ## Agent 策略问股（`agent-core` + `dsa-service-agent-api`）
@@ -231,6 +236,8 @@ data_timestamp,triggered_at,status,diagnostics`。
 | POST | `/api/v1/agent/orchestrate` | body `{message,session_id?,skills?,roles?:[{name,instruction?}]}`；默认 bull/bear/judge（可用 `AGENT_ORCHESTRATOR_MODE` 逗号角色列表覆盖），顺序执行各角色再综合；返回 `{synthesis,rounds:[{role,content,error?}],session_id}` 并持久化到会话消息；无 provider 503 |
 
 - 自定义策略 YAML 结构同内置策略（`name/display_name/description/analysis_prompt/category/version`），选中该 id 时 preamble 使用自定义内容。
+- `GET /api/v1/agent/status` 在挂载 `AgentService` 时返回其真实可用性（无可用 LLM provider 时 `available:false,error_code:"llm_not_configured"`）；未挂载 agent-core 时回退到 llm-core 注册表状态。
+- Agent 每次运行/流式回复通过 `UsageSink` 记录一条 `call_type="agent"` 的用量事件（provider/model/tokens/latency/status），可在 `/api/v1/usage/summary` 与用量看板 `recent_calls` 中看到。
 - 只读 MCP：环境变量 `MCP_SERVERS` 为 JSON 数组（`{name?,command|cmd,args?,env?}` / `["cmd","arg"...]` / 命令字符串）；agent 仅暴露 `mcp_list_tools`（tools/list）与 `mcp_call_tool`（tools/call）两个只读工具。
 
 ## 阶段 4/5 接口状态

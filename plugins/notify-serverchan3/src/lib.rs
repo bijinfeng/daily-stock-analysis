@@ -102,7 +102,7 @@ mod tests {
             "https://example.test/hook"
         };
         transport.add(format!("POST {body}"), ok());
-        let channel = Serverchan3Channel::new(transport, HttpChannelConfig::new(body));
+        let channel = Serverchan3Channel::new(transport, HttpChannelConfig::new(body).with_token("SCTkey"));
         let outcome = channel
             .send(&NotificationMessage::new("标题", "内容"))
             .await

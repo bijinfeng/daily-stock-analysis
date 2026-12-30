@@ -671,7 +671,7 @@ fn legacy_import_error(error: import_core::ImportError) -> ApiError {
             ApiError::bad_request_code("invalid_import_kind", error.to_string())
         }
         import_core::ImportError::ConfirmRequired => {
-            ApiError::unprocessable("confirm must be true to apply legacy import")
+            ApiError::unprocessable("应用旧数据导入需要 confirm=true")
         }
         import_core::ImportError::Validation(_) => {
             ApiError::unprocessable(error.to_string())
@@ -1471,7 +1471,7 @@ mod tests {
         std::fs::create_dir_all(root.join("strategies")).unwrap();
         std::fs::write(
             root.join("strategies").join("momentum.yaml"),
-            "id: momentum\nname: Momentum\n",
+            "name: momentum\ndisplay_name: Momentum\ndescription: 动量策略\n",
         )
         .unwrap();
         std::fs::write(
@@ -1561,8 +1561,8 @@ mod tests {
         assert_eq!(applied["imported"]["env_keys"], json!(["llm_api_key", "log_level"]));
         assert_eq!(applied["imported"]["database"]["rows_total"], 1);
         assert_eq!(applied["imported"]["oauth_tokens"], json!(["token.json"]));
-        assert_eq!(applied["skipped"].as_array().unwrap().len(), 1);
-        assert!(applied["skipped"][0].as_str().unwrap().contains("strategies"));
+        assert_eq!(applied["imported"]["strategies"], json!(["momentum"]));
+        assert_eq!(applied["skipped"].as_array().unwrap().len(), 0);
         let backup = std::path::PathBuf::from(applied["backup_path"].as_str().unwrap());
         assert!(backup.join("database.sqlite").is_file());
         assert!(backup.join("system_config.json").is_file());
