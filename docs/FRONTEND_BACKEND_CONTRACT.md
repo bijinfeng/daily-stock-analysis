@@ -60,8 +60,16 @@ SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数�
 | GET | `/api/v1/market-sentiment/snapshots/{trade_date}` | 指定日快照 |
 | GET | `/api/v1/market-sentiment/trend` | 情绪趋势 |
 | POST | `/api/v1/market-sentiment/narratives` | 创建叙事 |
-| POST | `/api/v1/analysis/analyze` | 尚未接入 LLM，返回 503 |
-| GET | `/api/v1/analysis/tasks` | 尚未接入，返回 503 |
+| GET | `/api/v1/history/{record_id}/share-image-html` | 报告分享页 HTML（`text/html`），记录不存在 404 |
+| GET | `/api/v1/history/{record_id}/share-image` | 报告分享图 SVG（`image/svg+xml`），记录不存在 404 |
+| GET | `/api/v1/history/{record_id}/export?format=markdown\|json` | 报告导出下载（`Content-Disposition: attachment`） |
+| POST | `/api/v1/analysis/analyze` | `{stock_code\|stock_codes\|symbols, report_type?, language?}` → 确定性分析报告并落库 `analysis_history`（返回 `task_id/record_id/report` 及报告字段）；配置 LLM provider 时附加叙事，否则降级为确定性报告；空输入 422 |
+| POST | `/api/v1/analysis/market-review` | `{region?, trade_date?, language?}` → 市场复盘报告并落库（`report_type=market_review`）；LLM 可选 |
+| GET | `/api/v1/analysis/tasks` | 分析/复盘任务列表（`dsa_jobs`，`?limit&status`） |
+| GET | `/api/v1/analysis/status/{task_id}` | 任务状态 `{status,progress,message,error,result,flow}`，不存在 404 |
+| GET | `/api/v1/analysis/tasks/{task_id}/flow` | 任务流程步骤 |
+| GET | `/api/v1/analysis/tasks/stream` | 任务列表 SSE 快照（`data: {"type":"tasks",...}`） |
+| GET | `/api/v1/market-sentiment/tasks/{task_id}` | 市场复盘/情绪任务状态 |
 
 ## 决策信号（`decision-signals-core`）
 

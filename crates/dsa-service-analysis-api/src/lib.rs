@@ -8,16 +8,25 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use analysis_core::error::AnalysisError;
+use analysis_core::export::{ExportFormat, export_filename, export_report};
+use analysis_core::pipeline::{self, AnalysisArtifact};
 use analysis_core::sentiment::{Breadth, NarrativeFields, PoolSnapshot, extract_narrative_fields};
 use analysis_core::service::AnalysisService;
+use analysis_core::share::{render_share_html, render_share_svg};
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::NaiveDate;
 use dsa_service_api::{ApiError, ApiState};
+use dsa_service_jobs::JobQueue;
+use llm_core::{ChatMessage, ChatRequest as LlmChatRequest, LlmRegistry};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 fn service(state: &ApiState) -> Result<AnalysisService, ApiError> {
     let registered = state
@@ -35,6 +44,10 @@ fn service(state: &ApiState) -> Result<AnalysisService, ApiError> {
         .extension::<AnalysisService>()
         .map(|service| (*service).clone())
         .ok_or_else(|| ApiError::service_unavailable("analysis service is not attached"))
+}
+
+fn storage_error(error: impl std::fmt::Display) -> ApiError {
+    ApiError::internal_error(format!("storage: {error}"))
 }
 
 fn map_error(error: AnalysisError) -> ApiError {
@@ -153,32 +166,66 @@ async fn history_news(
     Ok(Json(serde_json::to_value(response).unwrap_or(Value::Null)))
 }
 
-async fn unavailable_share_image_html(
+async fn share_image_html(
     State(state): State<Arc<ApiState>>,
     Path(record_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let service = service(&state)?;
-    service
-        .find_history(&record_id)
+    let report = service
+        .detail(&record_id)
         .map_err(map_error)?
         .ok_or_else(|| ApiError::not_found("analysis record not found"))?;
-    Err(ApiError::service_unavailable(
-        "share-image HTML rendering is owned by the phase-4 share-image plugin and not attached in phase 1",
-    ))
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(render_share_html(&report)))
+        .map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
-async fn unavailable_share_image(
+async fn share_image(
     State(state): State<Arc<ApiState>>,
     Path(record_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let service = service(&state)?;
-    service
-        .find_history(&record_id)
+    let report = service
+        .detail(&record_id)
         .map_err(map_error)?
         .ok_or_else(|| ApiError::not_found("analysis record not found"))?;
-    Err(ApiError::service_unavailable(
-        "PNG share-image rendering is owned by the phase-4 share-image plugin and not attached in phase 1",
-    ))
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+        .body(Body::from(render_share_svg(&report)))
+        .map_err(|error| ApiError::internal_error(error.to_string()))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ExportQuery {
+    format: Option<String>,
+}
+
+async fn history_export(
+    State(state): State<Arc<ApiState>>,
+    Path(record_id): Path<String>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let service = service(&state)?;
+    let report = service
+        .detail(&record_id)
+        .map_err(map_error)?
+        .ok_or_else(|| ApiError::not_found("analysis record not found"))?;
+    let format = ExportFormat::parse(query.format.as_deref().unwrap_or("markdown"))
+        .ok_or_else(|| ApiError::unprocessable("format must be markdown or json"))?;
+    let filename = export_filename(&report, format);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, format.content_type())
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(export_report(&report, format)))
+        .map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
 async fn history_comparison(
@@ -489,61 +536,820 @@ async fn create_narrative(
     Ok(Json(result))
 }
 
-async fn unavailable_analysis() -> Result<Json<Value>, ApiError> {
-    Err(ApiError::service_unavailable(
-        "stock analysis execution belongs to the phase-4 analysis plugin (LLM, news and market providers are not attached)",
-    ))
+fn job_queue(state: &ApiState) -> JobQueue {
+    state
+        .extension::<JobQueue>()
+        .map(|queue| (*queue).clone())
+        .unwrap_or_default()
 }
 
-async fn unavailable_market_review() -> Result<Json<Value>, ApiError> {
-    Err(ApiError::service_unavailable(
-        "market review execution belongs to the phase-4 analysis and provider plugins and is not attached in phase 1",
-    ))
+fn llm_registry(state: &ApiState) -> Option<LlmRegistry> {
+    let registry = state
+        .extension::<LlmRegistry>()
+        .map(|registry| (*registry).clone())?;
+    registry
+        .descriptors()
+        .iter()
+        .any(|provider| provider.enabled && provider.configured)
+        .then_some(registry)
 }
 
-async fn unavailable_tasks() -> Result<Json<Value>, ApiError> {
-    Err(ApiError::service_unavailable(
-        "analysis task execution and progress streaming belong to the phase-4 jobs/provider plugins",
-    ))
+fn insert_job(
+    db: &dsa_service_storage::Database,
+    task_id: &str,
+    kind: &str,
+    state: &str,
+    payload: &Value,
+) -> Result<(), ApiError> {
+    let conn = db.connection().map_err(storage_error)?;
+    let now = chrono::Utc::now().timestamp();
+    conn.execute(
+        "INSERT INTO dsa_jobs(id, kind, state, attempts, payload, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5)",
+        rusqlite::params![task_id, kind, state, payload.to_string(), now],
+    )
+    .map_err(storage_error)?;
+    Ok(())
 }
 
-async fn unavailable_task_status(
+fn update_job(
+    db: &dsa_service_storage::Database,
+    task_id: &str,
+    state: &str,
+    payload: &Value,
+) -> Result<(), ApiError> {
+    let conn = db.connection().map_err(storage_error)?;
+    let now = chrono::Utc::now().timestamp();
+    conn.execute(
+        "UPDATE dsa_jobs SET state = ?2, payload = ?3, updated_at = ?4, \
+         attempts = CASE WHEN attempts = 0 THEN 1 ELSE attempts END WHERE id = ?1",
+        rusqlite::params![task_id, state, payload.to_string(), now],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+fn load_job(
+    db: &dsa_service_storage::Database,
+    task_id: &str,
+) -> Result<Option<(String, String, Value)>, ApiError> {
+    let conn = db.connection().map_err(storage_error)?;
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT kind, state, payload FROM dsa_jobs WHERE id = ?1 \
+             AND kind IN ('analysis', 'market_review', 'sentiment')",
+            rusqlite::params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    Ok(row.map(|(kind, state, payload)| {
+        (
+            kind,
+            state,
+            serde_json::from_str(&payload).unwrap_or(Value::Null),
+        )
+    }))
+}
+
+fn job_status(state: &str) -> &'static str {
+    match state {
+        "pending" | "queued" => "pending",
+        "running" => "running",
+        "completed" | "succeeded" => "completed",
+        "cancelled" => "cancelled",
+        "failed" | "timeout" | "timed_out" => "failed",
+        _ => "pending",
+    }
+}
+
+fn rfc3339(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|value| value.to_rfc3339())
+        .unwrap_or_default()
+}
+
+fn list_task_rows(
+    db: &dsa_service_storage::Database,
+    limit: i64,
+) -> Result<Vec<Value>, ApiError> {
+    let conn = db.connection().map_err(storage_error)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, state, payload, created_at, updated_at FROM dsa_jobs \
+             WHERE kind IN ('analysis', 'market_review') \
+             ORDER BY created_at DESC, updated_at DESC LIMIT ?1",
+        )
+        .map_err(storage_error)?;
+    let rows = stmt
+        .query_map([limit], |row| {
+            let id: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            let state: String = row.get(2)?;
+            let payload_raw: String = row.get(3)?;
+            let created_at: i64 = row.get(4)?;
+            let updated_at: i64 = row.get(5)?;
+            Ok((id, kind, state, payload_raw, created_at, updated_at))
+        })
+        .map_err(storage_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, state, payload_raw, created_at, updated_at)| {
+            let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+            let status = job_status(&state);
+            let stock_code = payload
+                .get("stock_code")
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .get("stock_codes")
+                        .and_then(Value::as_array)
+                        .and_then(|items| items.first().cloned())
+                })
+                .unwrap_or(Value::Null);
+            json!({
+                "task_id": id,
+                "trace_id": payload.get("trace_id").cloned().unwrap_or(json!(id)),
+                "kind": kind,
+                "task_type": payload.get("task_type").cloned().unwrap_or(json!(kind)),
+                "status": status,
+                "progress": payload.get("progress").cloned().unwrap_or(json!(if status == "completed" { 100 } else { 0 })),
+                "message": payload.get("message").cloned().unwrap_or(Value::Null),
+                "error": payload.get("error").cloned().unwrap_or(Value::Null),
+                "stock_code": stock_code,
+                "record_id": payload.get("record_id").cloned().unwrap_or(Value::Null),
+                "created_at": rfc3339(created_at),
+                "updated_at": rfc3339(updated_at),
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Default)]
+struct AnalyzeRequest {
+    codes: Vec<String>,
+    report_type: String,
+    language: String,
+}
+
+fn collect_codes(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(code) => out.push(code.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_codes(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for key in ["stock_code", "code", "symbol", "stock"] {
+                if let Some(code) = map.get(key).and_then(Value::as_str) {
+                    out.push(code.to_owned());
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_analyze_body(body: &Bytes) -> Result<AnalyzeRequest, ApiError> {
+    let value: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|error| ApiError::unprocessable(format!("invalid JSON body: {error}")))?
+    };
+    let mut raw_codes = Vec::new();
+    let mut report_type = None;
+    let mut language = None;
+    match &value {
+        Value::Object(map) => {
+            for key in [
+                "stock_codes",
+                "codes",
+                "symbols",
+                "stock_code_list",
+                "stocks",
+                "stock_code",
+                "code",
+                "symbol",
+                "stock",
+            ] {
+                if let Some(entry) = map.get(key) {
+                    collect_codes(entry, &mut raw_codes);
+                }
+            }
+            report_type = map
+                .get("report_type")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            language = map
+                .get("language")
+                .or_else(|| map.get("report_language"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        other => collect_codes(other, &mut raw_codes),
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut codes = Vec::new();
+    for code in raw_codes {
+        let code = code.trim().to_owned();
+        if !code.is_empty() && seen.insert(code.clone()) {
+            codes.push(code);
+        }
+    }
+    if codes.is_empty() {
+        return Err(ApiError::unprocessable(
+            "validation_error: stock_code, stock_codes or symbols is required",
+        ));
+    }
+    codes.truncate(20);
+    let report_type = report_type
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "detailed".to_owned());
+    let language = match language.as_deref().map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("en") => "en".to_owned(),
+        _ => "zh".to_owned(),
+    };
+    Ok(AnalyzeRequest {
+        codes,
+        report_type,
+        language,
+    })
+}
+
+async fn llm_narrative(
+    registry: &LlmRegistry,
+    prompt: String,
+    call_type: &str,
+    stock_code: Option<String>,
+) -> Option<(String, String)> {
+    let request = LlmChatRequest {
+        model: String::new(),
+        messages: vec![
+            ChatMessage::system(
+                "You are a disciplined equity analyst. Summarize the supplied deterministic \
+                 analysis in 3-4 sentences without inventing prices or fundamentals.",
+            ),
+            ChatMessage::user(prompt),
+        ],
+        temperature: Some(0.3),
+        max_tokens: Some(800),
+        stream: false,
+        call_type: Some(call_type.to_owned()),
+        stock_code,
+        session_id: None,
+    };
+    let registry = registry.clone();
+    match tokio::task::spawn_blocking(move || registry.chat(None, &request)).await {
+        Ok(Ok(response)) if !response.content.trim().is_empty() => {
+            Some((response.content, response.model))
+        }
+        _ => None,
+    }
+}
+
+fn stock_narrative_prompt(artifact: &AnalysisArtifact, language: &str) -> String {
+    let lang = if language == "en" { "English" } else { "Chinese" };
+    format!(
+        "Write the narrative summary in {lang}.\nStock: {}\nScore: {:?}\nAdvice: {:?}\nTrend: {:?}\nSummary: {}",
+        artifact.code,
+        artifact.sentiment_score,
+        artifact.operation_advice,
+        artifact.trend_prediction,
+        artifact.analysis_summary.as_deref().unwrap_or("")
+    )
+}
+
+async fn execute_analysis(
+    service: AnalysisService,
+    registry: Option<LlmRegistry>,
+    request: AnalyzeRequest,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let mut results = Vec::new();
+    let mut flow = vec![
+        json!({"step": "validate", "status": "completed"}),
+        json!({"step": "load_market_data", "status": "completed"}),
+    ];
+    for code in &request.codes {
+        let mut artifact = {
+            let conn = service.connection().map_err(|error| error.to_string())?;
+            pipeline::analyze_stock(
+                &conn,
+                code,
+                &request.report_type,
+                &request.language,
+                None,
+            )
+            .map_err(|error| error.to_string())?
+        };
+        if let Some(registry) = registry.as_ref() {
+            let prompt = stock_narrative_prompt(&artifact, &request.language);
+            if let Some((text, model)) =
+                llm_narrative(registry, prompt, "analysis", Some(code.clone())).await
+            {
+                pipeline::apply_narrative(&mut artifact, &text, Some(&model));
+                flow.push(json!({"step": "llm_narrative", "status": "completed", "model": model}));
+            } else {
+                flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "llm_error"}));
+            }
+        } else {
+            flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "no_provider"}));
+        }
+        let (record_id, report) = {
+            let conn = service.connection().map_err(|error| error.to_string())?;
+            let id = pipeline::save_artifact(&conn, &artifact).map_err(|error| error.to_string())?;
+            drop(conn);
+            let report = service
+                .detail(&id.to_string())
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "saved report missing".to_owned())?;
+            (id, report)
+        };
+        results.push(json!({
+            "stock_code": code,
+            "record_id": record_id,
+            "query_id": artifact.query_id,
+            "report": report,
+        }));
+    }
+    flow.push(json!({"step": "persist_history", "status": "completed"}));
+    Ok((results, flow))
+}
+
+async fn analyze(
     State(state): State<Arc<ApiState>>,
-    Path(_task_id): Path<String>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let _service = service(&state)?;
-    Err(ApiError::service_unavailable(
-        "analysis task status belongs to the phase-4 jobs/provider plugins; no task was executed in phase 1",
-    ))
+    let service = service(&state)?;
+    let request = parse_analyze_body(&body)?;
+    let db = service.database().clone();
+    let queue = job_queue(&state);
+    let initial = json!({
+        "task_type": "analysis",
+        "stock_codes": request.codes,
+        "report_type": request.report_type,
+        "language": request.language,
+        "status": "pending",
+        "progress": 0,
+        "flow": [],
+    });
+    let task_id = queue.enqueue("analysis", initial.clone());
+    let mut stored = initial;
+    stored["task_id"] = json!(task_id);
+    insert_job(&db, &task_id, "analysis", "pending", &stored)?;
+    let registry = llm_registry(&state);
+    let service_for_job = service.clone();
+    let db_for_job = db.clone();
+    let task_for_job = task_id.clone();
+    let request_for_job = request.clone();
+    let outcome = queue
+        .run(&task_id, 1, Duration::from_secs(30), move |ctx, _| {
+            let service = service_for_job.clone();
+            let db = db_for_job.clone();
+            let task_id = task_for_job.clone();
+            let request = request_for_job.clone();
+            let registry = registry.clone();
+            Box::pin(async move {
+                ctx.set_progress(0.1);
+                let running = json!({
+                    "task_id": task_id,
+                    "task_type": "analysis",
+                    "stock_codes": request.codes,
+                    "report_type": request.report_type,
+                    "language": request.language,
+                    "status": "running",
+                    "progress": 10,
+                    "flow": [{"step": "validate", "status": "completed"}],
+                });
+                let _ = update_job(&db, &task_id, "running", &running);
+                match execute_analysis(service, registry, request).await {
+                    Ok((results, flow)) => {
+                        let record_id = results
+                            .first()
+                            .and_then(|item| item.get("record_id"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let query_id = results
+                            .first()
+                            .and_then(|item| item.get("query_id"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let report = results
+                            .first()
+                            .and_then(|item| item.get("report"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let payload = json!({
+                            "task_id": task_id,
+                            "task_type": "analysis",
+                            "status": "completed",
+                            "progress": 100,
+                            "message": format!("分析完成，共 {} 条", results.len()),
+                            "record_id": record_id,
+                            "query_id": query_id,
+                            "report": report,
+                            "results": results,
+                            "flow": flow,
+                        });
+                        let _ = update_job(&db, &task_id, "completed", &payload);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let payload = json!({
+                            "task_id": task_id,
+                            "task_type": "analysis",
+                            "status": "failed",
+                            "progress": 100,
+                            "error": error,
+                        });
+                        let _ = update_job(&db, &task_id, "failed", &payload);
+                        Err(error)
+                    }
+                }
+            })
+        })
+        .await;
+    if let Err(error) = outcome {
+        return Err(ApiError::internal_error(format!(
+            "analysis task failed: {error}"
+        )));
+    }
+    let (_, _, payload) = load_job(&db, &task_id)?
+        .ok_or_else(|| ApiError::internal_error("analysis task vanished"))?;
+    let results = payload["results"].as_array().cloned().unwrap_or_default();
+    let report = payload["report"].clone();
+    let mut response = json!({
+        "task_id": task_id,
+        "trace_id": task_id,
+        "status": "completed",
+        "message": payload["message"],
+        "record_id": payload["record_id"],
+        "query_id": payload["query_id"],
+        "results": results,
+        "report": report,
+        "flow": payload["flow"],
+    });
+    if let (Some(object), Some(report_object)) =
+        (response.as_object_mut(), report.as_object())
+    {
+        for (key, value) in report_object {
+            object.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    Ok(Json(response))
 }
 
-async fn unavailable_task_stream(
-    State(state): State<Arc<ApiState>>,
-) -> Result<Json<Value>, ApiError> {
-    let _service = service(&state)?;
-    Err(ApiError::service_unavailable(
-        "analysis task SSE streaming belongs to the phase-4 jobs/provider plugins",
-    ))
+#[derive(Debug, Clone, Default)]
+struct MarketReviewRequest {
+    region: String,
+    trade_date: Option<String>,
+    language: String,
 }
 
-async fn unavailable_task_flow(
-    State(state): State<Arc<ApiState>>,
-    Path(_task_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let _service = service(&state)?;
-    Err(ApiError::service_unavailable(
-        "analysis task run-flow belongs to the phase-4 run-flow plugin",
-    ))
+fn parse_market_review_body(body: &Bytes) -> Result<MarketReviewRequest, ApiError> {
+    let value: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|error| ApiError::unprocessable(format!("invalid JSON body: {error}")))?
+    };
+    let map = value.as_object();
+    let region = map
+        .and_then(|map| {
+            map.get("region")
+                .or_else(|| map.get("market"))
+                .or_else(|| map.get("market_region"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_else(|| "cn".to_owned());
+    let trade_date = map
+        .and_then(|map| map.get("trade_date").or_else(|| map.get("date")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(date) = trade_date.as_deref() {
+        validate_date(date, "invalid_trade_date")?;
+    }
+    let language = match map
+        .and_then(|map| map.get("language").or_else(|| map.get("report_language")))
+        .and_then(Value::as_str)
+    {
+        Some(value) if value.eq_ignore_ascii_case("en") => "en".to_owned(),
+        _ => "zh".to_owned(),
+    };
+    Ok(MarketReviewRequest {
+        region,
+        trade_date,
+        language,
+    })
 }
 
-async fn unavailable_sentiment_task(
+async fn market_review(
     State(state): State<Arc<ApiState>>,
-    Path(_task_id): Path<String>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let _service = service(&state)?;
-    Err(ApiError::service_unavailable(
-        "market sentiment task lookup belongs to the phase-4 jobs plugin; no task was executed in phase 1",
-    ))
+    let service = service(&state)?;
+    let request = parse_market_review_body(&body)?;
+    let db = service.database().clone();
+    let queue = job_queue(&state);
+    let initial = json!({
+        "task_type": "market_review",
+        "region": request.region,
+        "trade_date": request.trade_date,
+        "language": request.language,
+        "status": "pending",
+        "progress": 0,
+        "flow": [],
+    });
+    let task_id = queue.enqueue("market_review", initial.clone());
+    let mut stored = initial;
+    stored["task_id"] = json!(task_id);
+    insert_job(&db, &task_id, "market_review", "pending", &stored)?;
+    let registry = llm_registry(&state);
+    let service_for_job = service.clone();
+    let db_for_job = db.clone();
+    let task_for_job = task_id.clone();
+    let request_for_job = request.clone();
+    let outcome = queue
+        .run(&task_id, 1, Duration::from_secs(30), move |ctx, _| {
+            let service = service_for_job.clone();
+            let db = db_for_job.clone();
+            let task_id = task_for_job.clone();
+            let request = request_for_job.clone();
+            let registry = registry.clone();
+            Box::pin(async move {
+                ctx.set_progress(0.1);
+                let running = json!({
+                    "task_id": task_id,
+                    "task_type": "market_review",
+                    "region": request.region,
+                    "trade_date": request.trade_date,
+                    "language": request.language,
+                    "status": "running",
+                    "progress": 10,
+                    "flow": [{"step": "validate", "status": "completed"}],
+                });
+                let _ = update_job(&db, &task_id, "running", &running);
+                let mut flow = vec![
+                    json!({"step": "validate", "status": "completed"}),
+                    json!({"step": "load_sentiment_snapshot", "status": "completed"}),
+                ];
+                let mut artifact = {
+                    let conn = match service.connection() {
+                        Ok(conn) => conn,
+                        Err(error) => {
+                            let message = error.to_string();
+                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
+                            return Err(message);
+                        }
+                    };
+                    match pipeline::market_review(
+                        &conn,
+                        &request.region,
+                        request.trade_date.as_deref(),
+                        &request.language,
+                        None,
+                    ) {
+                        Ok(artifact) => artifact,
+                        Err(error) => {
+                            let message = error.to_string();
+                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
+                            return Err(message);
+                        }
+                    }
+                };
+                if let Some(registry) = registry.as_ref() {
+                    let prompt = format!(
+                        "Write the market review narrative in {}.\nRegion: {}\nSummary: {}",
+                        if request.language == "en" { "English" } else { "Chinese" },
+                        request.region,
+                        artifact.analysis_summary.as_deref().unwrap_or("")
+                    );
+                    if let Some((text, model)) =
+                        llm_narrative(registry, prompt, "market_review", None).await
+                    {
+                        pipeline::apply_narrative(&mut artifact, &text, Some(&model));
+                        flow.push(json!({"step": "llm_narrative", "status": "completed", "model": model}));
+                    } else {
+                        flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "llm_error"}));
+                    }
+                } else {
+                    flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "no_provider"}));
+                }
+                let (record_id, report) = {
+                    let conn = match service.connection() {
+                        Ok(conn) => conn,
+                        Err(error) => {
+                            let message = error.to_string();
+                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
+                            return Err(message);
+                        }
+                    };
+                    let id = match pipeline::save_artifact(&conn, &artifact) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            let message = error.to_string();
+                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
+                            return Err(message);
+                        }
+                    };
+                    drop(conn);
+                    let report = match service.detail(&id.to_string()) {
+                        Ok(Some(report)) => report,
+                        Ok(None) => {
+                            let message = "saved report missing".to_owned();
+                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
+                            return Err(message);
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
+                            return Err(message);
+                        }
+                    };
+                    (id, report)
+                };
+                flow.push(json!({"step": "persist_history", "status": "completed"}));
+                let results = vec![json!({
+                    "region": request.region,
+                    "record_id": record_id,
+                    "query_id": artifact.query_id,
+                    "report": report,
+                })];
+                let payload = json!({
+                    "task_id": task_id,
+                    "task_type": "market_review",
+                    "status": "completed",
+                    "progress": 100,
+                    "message": "市场复盘完成",
+                    "region": request.region,
+                    "record_id": record_id,
+                    "query_id": artifact.query_id,
+                    "report": report,
+                    "results": results,
+                    "flow": flow,
+                });
+                let _ = update_job(&db, &task_id, "completed", &payload);
+                Ok(())
+            })
+        })
+        .await;
+    if let Err(error) = outcome {
+        return Err(ApiError::internal_error(format!(
+            "market review task failed: {error}"
+        )));
+    }
+    let (_, _, payload) = load_job(&db, &task_id)?
+        .ok_or_else(|| ApiError::internal_error("market review task vanished"))?;
+    let report = payload["report"].clone();
+    let mut response = json!({
+        "task_id": task_id,
+        "trace_id": task_id,
+        "status": "completed",
+        "message": payload["message"],
+        "region": payload["region"],
+        "record_id": payload["record_id"],
+        "query_id": payload["query_id"],
+        "results": payload["results"],
+        "report": report,
+        "flow": payload["flow"],
+    });
+    if let (Some(object), Some(report_object)) =
+        (response.as_object_mut(), report.as_object())
+    {
+        for (key, value) in report_object {
+            object.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    Ok(Json(response))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TaskListQuery {
+    limit: Option<i64>,
+    status: Option<String>,
+}
+
+async fn list_tasks(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<TaskListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let mut tasks = list_task_rows(service.database(), limit)?;
+    if let Some(status) = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        tasks.retain(|task| task["status"].as_str() == Some(status));
+    }
+    let total = tasks.len();
+    Ok(Json(json!({ "tasks": tasks, "items": tasks, "total": total })))
+}
+
+async fn task_status(
+    State(state): State<Arc<ApiState>>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let (kind, state_str, payload) = load_job(service.database(), &task_id)?
+        .ok_or_else(|| {
+            ApiError::not_found_code(
+                "analysis_task_not_found",
+                format!("分析任务 {task_id} 不存在或已过期"),
+            )
+        })?;
+    let status = job_status(&state_str);
+    let flow = payload.get("flow").cloned().unwrap_or(json!([]));
+    let result = payload
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first().cloned())
+        .unwrap_or_else(|| {
+            if payload.get("report").is_some() {
+                json!({
+                    "record_id": payload.get("record_id"),
+                    "report": payload.get("report"),
+                })
+            } else {
+                Value::Null
+            }
+        });
+    Ok(Json(json!({
+        "task_id": task_id,
+        "trace_id": payload.get("trace_id").cloned().unwrap_or(json!(task_id)),
+        "kind": kind,
+        "task_type": payload.get("task_type").cloned().unwrap_or(json!(kind)),
+        "status": status,
+        "progress": payload.get("progress").cloned().unwrap_or(json!(if status == "completed" { 100 } else { 0 })),
+        "message": payload.get("message").cloned().unwrap_or(Value::Null),
+        "error": payload.get("error").cloned().unwrap_or(Value::Null),
+        "record_id": payload.get("record_id").cloned().unwrap_or(Value::Null),
+        "result": result,
+        "flow": flow,
+    })))
+}
+
+async fn task_flow(
+    State(state): State<Arc<ApiState>>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let (_, state_str, payload) = load_job(service.database(), &task_id)?
+        .ok_or_else(|| {
+            ApiError::not_found_code(
+                "analysis_task_not_found",
+                format!("分析任务 {task_id} 不存在或已过期"),
+            )
+        })?;
+    let status = job_status(&state_str);
+    let mut steps = payload
+        .get("flow")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if steps.is_empty() {
+        steps = vec![
+            json!({"step": "queued", "status": "completed"}),
+            json!({"step": "analysis", "status": if status == "completed" { "completed" } else { status }}),
+        ];
+    }
+    Ok(Json(json!({
+        "task_id": task_id,
+        "status": status,
+        "steps": steps,
+        "flow": steps,
+    })))
+}
+
+async fn tasks_stream(State(state): State<Arc<ApiState>>) -> Result<Response, ApiError> {
+    let service = service(&state)?;
+    let tasks = list_task_rows(service.database(), 100)?;
+    let snapshot = json!({"type": "tasks", "tasks": tasks});
+    let body = format!(
+        "data: {}\n\ndata: {}\n\n",
+        serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into()),
+        serde_json::to_string(&json!({"type": "done"})).unwrap_or_else(|_| "{}".into())
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(Body::from(body))
+        .map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
 /// Router fragment merged under the authenticated API surface.
@@ -569,12 +1375,10 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/api/v1/history/{record_id}/news", get(history_news))
         .route(
             "/api/v1/history/{record_id}/share-image-html",
-            get(unavailable_share_image_html),
+            get(share_image_html),
         )
-        .route(
-            "/api/v1/history/{record_id}/share-image",
-            get(unavailable_share_image),
-        )
+        .route("/api/v1/history/{record_id}/share-image", get(share_image))
+        .route("/api/v1/history/{record_id}/export", get(history_export))
         .route(
             "/api/v1/history/{record_id}/markdown",
             get(history_markdown),
@@ -594,23 +1398,14 @@ pub fn routes() -> Router<Arc<ApiState>> {
         )
         .route(
             "/api/v1/market-sentiment/tasks/{task_id}",
-            get(unavailable_sentiment_task),
+            get(task_status),
         )
-        .route("/api/v1/analysis/analyze", post(unavailable_analysis))
-        .route(
-            "/api/v1/analysis/market-review",
-            post(unavailable_market_review),
-        )
-        .route(
-            "/api/v1/analysis/status/{task_id}",
-            get(unavailable_task_status),
-        )
-        .route("/api/v1/analysis/tasks", get(unavailable_tasks))
-        .route("/api/v1/analysis/tasks/stream", get(unavailable_task_stream))
-        .route(
-            "/api/v1/analysis/tasks/{task_id}/flow",
-            get(unavailable_task_flow),
-        )
+        .route("/api/v1/analysis/analyze", post(analyze))
+        .route("/api/v1/analysis/market-review", post(market_review))
+        .route("/api/v1/analysis/status/{task_id}", get(task_status))
+        .route("/api/v1/analysis/tasks", get(list_tasks))
+        .route("/api/v1/analysis/tasks/stream", get(tasks_stream))
+        .route("/api/v1/analysis/tasks/{task_id}/flow", get(task_flow))
 }
 
 #[derive(Debug, Deserialize, Default)]

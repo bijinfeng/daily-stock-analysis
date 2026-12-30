@@ -24,6 +24,14 @@ impl AnalysisService {
         Self { database }
     }
 
+    pub fn database(&self) -> &Arc<Database> {
+        &self.database
+    }
+
+    pub fn connection(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
+        self.conn()
+    }
+
     fn conn(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
         self.database
             .connection()

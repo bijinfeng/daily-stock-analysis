@@ -6,12 +6,18 @@
 //! and background task execution remain ports owned by phase-4 plugins.
 
 pub mod action;
+pub mod cross_asset;
 pub mod diagnostics;
 pub mod error;
+pub mod etf_rotation;
+pub mod export;
+pub mod fundamentals;
 pub mod history;
+pub mod pipeline;
 pub mod report;
 pub mod sentiment;
 pub mod service;
+pub mod share;
 
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result};

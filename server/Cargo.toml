@@ -156,6 +156,7 @@ dsa-service-decision-signals-api = { path = "../crates/dsa-service-decision-sign
 dsa-service-alert-api = { path = "../crates/dsa-service-alert-api" }
 dsa-service-backtest-api = { path = "../crates/dsa-service-backtest-api" }
 dsa-service-http = { path = "../crates/dsa-service-http" }
+dsa-service-jobs = { path = "../crates/dsa-service-jobs" }
 dsa-service-market-api = { path = "../crates/dsa-service-market-api" }
 dsa-service-portfolio-api = { path = "../crates/dsa-service-portfolio-api" }
 dsa-service-security = { path = "../crates/dsa-service-security" }

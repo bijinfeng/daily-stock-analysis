@@ -12,6 +12,21 @@ use serde_json::{Value, json};
 use std::sync::{Arc, RwLock};
 use tower::ServiceExt;
 
+fn seed_bars(db: &Database) {
+    let conn = db.connection().unwrap();
+    for (index, close) in [10.0, 10.2, 10.5, 10.8, 11.0, 11.4, 11.8, 12.2, 12.6, 13.0]
+        .iter()
+        .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO stock_daily(code, date, close, volume, pct_chg, volume_ratio) \
+             VALUES ('600519', ?1, ?2, 1000, 2.0, 1.6)",
+            params![format!("2026-01-{:02}", index + 1), close],
+        )
+        .unwrap();
+    }
+}
+
 fn app() -> (axum::Router, Arc<Database>, Arc<PluginHost>) {
     let db = Arc::new(Database::in_memory().unwrap());
     db.migrate().unwrap();
@@ -24,7 +39,11 @@ fn app() -> (axum::Router, Arc<Database>, Arc<PluginHost>) {
         Arc::new(AuthState::disabled()),
         Arc::new(DesktopProof::disabled()),
     );
-    let state = Arc::new(state.with_extension(AnalysisService::new(db.clone())));
+    let state = Arc::new(
+        state
+            .with_extension(AnalysisService::new(db.clone()))
+            .with_extension(dsa_service_jobs::JobQueue::default()),
+    );
     (router_with(state, routes()), db, host)
 }
 
@@ -243,17 +262,248 @@ async fn no_provider_and_stage_four_routes_fail_explicitly_and_disabled_plugin_i
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body["message"].as_str().unwrap().contains("phase-4"));
 
-    let (status, _) = call(
+    let (status, body) = call(
         &app,
         "POST",
         "/api/v1/analysis/analyze",
         Some(json!({"stock_code":"600519"})),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["stock_code"], "600519");
 
     host.set_enabled("analysis-core", false).unwrap();
     let (status, body) = call(&app, "GET", "/api/v1/history", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body["message"].as_str().unwrap().contains("disabled"));
+}
+
+
+async fn call_raw(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut request = Request::builder().method(method).uri(uri);
+    let body = if let Some(body) = body {
+        request = request.header("content-type", "application/json");
+        Body::from(body.to_string())
+    } else {
+        Body::empty()
+    };
+    let response = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[tokio::test]
+async fn analyze_persists_report_and_task_endpoints_expose_it() {
+    let (app, db, _) = app();
+    seed_bars(&db);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/analysis/analyze",
+        Some(json!({"stock_codes": ["600519"], "report_type": "detailed", "language": "zh"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["meta"]["stock_code"], "600519");
+    assert_eq!(body["summary"]["operation_advice"], "买入");
+    assert_eq!(body["summary"]["action"], "buy");
+    assert!(body["strategy"]["ideal_buy"].is_string());
+    let task_id = body["task_id"].as_str().unwrap().to_owned();
+    let record_id = body["record_id"].as_i64().unwrap();
+
+    // Persisted report is listed by history.
+    let (status, history) = call(
+        &app,
+        "GET",
+        "/api/v1/history?stock_code=600519&page=1&limit=20",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["id"], record_id);
+
+    // Task list, status, flow.
+    let (status, tasks) = call(&app, "GET", "/api/v1/analysis/tasks", None).await;
+    assert_eq!(status, StatusCode::OK, "{tasks}");
+    assert_eq!(tasks["total"], 1);
+    assert_eq!(tasks["tasks"][0]["task_id"], task_id);
+    assert_eq!(tasks["tasks"][0]["status"], "completed");
+    let (status, status_body) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/analysis/status/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{status_body}");
+    assert_eq!(status_body["status"], "completed");
+    assert_eq!(status_body["progress"], 100);
+    assert_eq!(status_body["record_id"], record_id);
+    assert!(status_body["result"]["report"]["meta"].is_object());
+    let (status, flow) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/analysis/tasks/{task_id}/flow"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    let steps: Vec<&str> = flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["step"].as_str().unwrap())
+        .collect();
+    assert!(steps.contains(&"validate"));
+    assert!(steps.contains(&"persist_history"));
+    assert!(steps.contains(&"llm_narrative"));
+
+    // SSE task stream snapshot.
+    let (status, headers, stream_body) =
+        call_raw(&app, "GET", "/api/v1/analysis/tasks/stream", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    assert!(stream_body.contains("\"type\":\"tasks\""));
+    assert!(stream_body.contains(&task_id));
+
+    // Missing task -> 404.
+    let (status, _) = call(&app, "GET", "/api/v1/analysis/status/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Validation: empty input -> 422.
+    let (status, body) = call(&app, "POST", "/api/v1/analysis/analyze", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/v1/analysis/analyze",
+        Some(json!({"stock_codes": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn analyze_accepts_aliases_and_multiple_codes() {
+    let (app, db, _) = app();
+    seed_bars(&db);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/analysis/analyze",
+        Some(json!({"symbols": ["600519", "000001"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"].as_array().unwrap().len(), 2);
+    assert_eq!(body["results"][1]["stock_code"], "000001");
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/analysis/analyze",
+        Some(json!({"code": "600519", "language": "en"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["report_language"], "en");
+    assert_eq!(body["summary"]["action_label"], "Buy");
+}
+
+#[tokio::test]
+async fn market_review_builds_and_persists_report_and_sentiment_task_lookup() {
+    let (app, db, _) = app();
+    seed_bars(&db);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/analysis/market-review",
+        Some(json!({"region": "cn", "trade_date": "2026-12-31"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["meta"]["report_type"], "market_review");
+    assert_eq!(body["meta"]["stock_code"], "MARKET");
+    assert!(body["summary"]["analysis_summary"].as_str().unwrap().contains("上涨"));
+    let task_id = body["task_id"].as_str().unwrap().to_owned();
+    let (status, task) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/market-sentiment/tasks/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    assert_eq!(task["status"], "completed");
+    assert_eq!(task["task_type"], "market_review");
+
+    // Empty body defaults to cn region.
+    let (status, _, body) = call_raw(&app, "POST", "/api/v1/analysis/market-review", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("market_review"));
+}
+
+#[tokio::test]
+async fn share_image_and_export_render_report_or_404() {
+    let (app, db, _) = app();
+    seed_history(&db);
+    let (status, headers, html) =
+        call_raw(&app, "GET", "/api/v1/history/1/share-image-html", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    assert!(html.starts_with("<!doctype html>"));
+    assert!(html.contains("贵州茅台"));
+
+    let (status, headers, svg) =
+        call_raw(&app, "GET", "/api/v1/history/1/share-image", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("image/svg+xml"));
+    assert!(svg.starts_with("<svg"));
+    assert!(svg.contains("600519"));
+
+    let (status, headers, markdown) =
+        call_raw(&app, "GET", "/api/v1/history/1/export?format=markdown", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("attachment"));
+    assert!(markdown.starts_with("# 📊"));
+    let (status, _, json_body) =
+        call_raw(&app, "GET", "/api/v1/history/1/export?format=json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json_body.contains("\"stock_code\": \"600519\""));
+
+    let (status, _) = call(&app, "GET", "/api/v1/history/999/share-image-html", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, "GET", "/api/v1/history/999/share-image", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

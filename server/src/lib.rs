@@ -465,6 +465,9 @@ fn api_state(
             .extensions
             .insert(agent_core::AgentService::new(database));
     }
+    state
+        .extensions
+        .insert(dsa_service_jobs::JobQueue::default());
     if let Some(registry) = market {
         state.extensions.insert_arc(registry);
     }
