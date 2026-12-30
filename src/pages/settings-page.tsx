@@ -1030,6 +1030,25 @@ function SystemConfigPanel() {
   );
 }
 
+function doctorMessage(message: string | null | undefined): string {
+  const text = (message ?? "").trim();
+  if (!text) return "—";
+  if (text === "SQLite integrity check passed") return "SQLite 完整性检查通过";
+  if (text === "SQLite integrity check failed") return "SQLite 完整性检查失败";
+  const providers = text.match(/^(\d+) provider\(s\) ready$/i);
+  if (providers) return `${providers[1]} 个 LLM 提供商已就绪`;
+  if (text === "no enabled and configured LLM provider") return "未启用或配置可用的 LLM 提供商";
+  if (text === "llm registry is not attached") return "LLM 注册表未挂载";
+  if (text === "no notification channel configured" || text === "no notification channel is configured") {
+    return "未配置通知渠道";
+  }
+  const channels = text.match(/^(\d+) notification channel\(s\) available$/i);
+  if (channels) return `${channels[1]} 个通知渠道可用`;
+  const symbols = text.match(/^(\d+) watchlist symbol\(s\)$/i);
+  if (symbols) return `${symbols[1]} 只自选股票`;
+  return text;
+}
+
 function doctorStatusLabel(status: string): string {
   if (status === "ok") return "正常";
   if (status === "warn") return "警告";
@@ -1107,7 +1126,7 @@ function SystemOpsPanel() {
               <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
                 <Badge variant={doctorStatusTone(check().status)}>{doctorStatusLabel(check().status)}</Badge>
                 <Text class="w-[104px] font-mono text-xs text-foreground">{check().id}</Text>
-                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">{check().message}</Text>
+                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">{doctorMessage(check().message)}</Text>
               </View>
             )}
           </Each>

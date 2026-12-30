@@ -76,6 +76,15 @@ function statusTone(status: string): BadgeVariant {
   return "secondary";
 }
 
+function usageStatusLabel(status: string): string {
+  const normalized = status.toLowerCase();
+  if (normalized === "success" || normalized === "ok" || normalized === "completed") return "成功";
+  if (normalized === "error" || normalized === "failed" || normalized === "failure") return "失败";
+  if (normalized === "pending" || normalized === "running") return "进行中";
+  if (normalized === "cancelled" || normalized === "canceled") return "已取消";
+  return status;
+}
+
 function EmptyUsage(props: { range: UsagePeriod; onRetry: () => void }) {
   return (
     <Empty class="border border-dashed border-border">
@@ -321,7 +330,7 @@ export function UsagePage() {
                             <Text class="truncate text-sm font-medium text-foreground">
                               {item().model}
                             </Text>
-                            <Badge variant={statusTone(item().status)}>{item().status}</Badge>
+                            <Badge variant={statusTone(item().status)}>{usageStatusLabel(item().status)}</Badge>
                           </View>
                           <Text class="truncate text-xs text-muted-foreground">
                             {item().call_type} · {item().provider ?? "—"}

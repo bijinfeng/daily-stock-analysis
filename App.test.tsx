@@ -2208,6 +2208,7 @@ test("loads usage summary, models and recent calls from the API", async () => {
   expect(text).toContain("420 ms");
   expect(text).toContain("2026-12-30 10:15:00");
   expect(text).toContain("600519");
+  expect(text).toContain("成功");
 });
 
 test("shows the usage empty state", async () => {
@@ -2899,8 +2900,9 @@ test("Round B: shows doctor, scheduler busy conflict and successful run", async 
           ok: true,
           storage: { path: "/data/dsa.db", migrations_applied: 5, integrity_ok: true },
           checks: [
-            { id: "sqlite", status: "ok", message: "database ready" },
-            { id: "llm", status: "warn", message: "no provider" },
+            { id: "storage", status: "ok", message: "SQLite integrity check passed" },
+            { id: "llm", status: "ok", message: "2 provider(s) ready" },
+            { id: "watchlist", status: "warn", message: "0 watchlist symbol(s)" },
           ],
         },
       },
@@ -2944,7 +2946,9 @@ test("Round B: shows doctor, scheduler busy conflict and successful run", async 
   await app.waitFor("系统诊断");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("整体正常");
-  expect(text).toContain("sqlite");
+  expect(text).toContain("SQLite 完整性检查通过");
+  expect(text).toContain("2 个 LLM 提供商已就绪");
+  expect(text).toContain("0 只自选股票");
   expect(text).toContain("/data/dsa.db");
   expect(text).toContain("in-process");
   await app.press("label:立即运行调度");

@@ -97,7 +97,6 @@ export function initRouter() {
 
 /** Shows page `id`, as a new entry of the browser's history on the web. */
 export function navigate(id: RouteId) {
-  mobileNavSignal.set(false);
   unknownSignal.set(false);
   if (id !== route()) routeSignal.set(id);
   const current = UrlScheme.url();
@@ -108,4 +107,7 @@ export function navigate(id: RouteId) {
   if (current && current !== target) {
     UrlScheme.setUrl(target, { history: "push" });
   }
+  // Close the mobile sheet only after the URL is pushed. Closing first can
+  // unmount the sheet (and its handler tree) before the address update runs.
+  mobileNavSignal.set(false);
 }
