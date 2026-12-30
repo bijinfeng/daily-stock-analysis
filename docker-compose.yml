@@ -1,0 +1,31 @@
+services:
+  api:
+    build:
+      context: .
+      args:
+        DSA_FEATURES: ${DSA_FEATURES:-standard}
+    image: dsa-server:${DSA_FEATURES:-standard}
+    environment:
+      DSA_LISTEN_ADDR: 0.0.0.0:8000
+      DSA_DATABASE_PATH: /data/dsa.db
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - dsa-data:/data
+    expose:
+      - "8000"
+    restart: unless-stopped
+
+  web:
+    image: nginx:1.27-alpine
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${DSA_WEB_PORT:-8080}:80"
+    volumes:
+      - "./.nsh/out/Daily Stock Analysis:/usr/share/nginx/html:ro"
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
+
+volumes:
+  dsa-data:

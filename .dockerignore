@@ -1,0 +1,20 @@
+# Build context for the Rust server image: only workspace sources are needed.
+target
+**/target
+.git
+.gitignore
+.nsh
+screenshots
+src
+node_modules
+docs
+App.tsx
+App.test.tsx
+nsh.json
+nsh.lock
+theme.json
+tsconfig.json
+DESIGN.md
+README.md
+vendor
+ext/dsa-native/target
