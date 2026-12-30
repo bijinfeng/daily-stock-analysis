@@ -636,6 +636,89 @@ async fn import_config(
     .into_response())
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct LegacyScanQuery {
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct LegacyValidateRequest {
+    path: Option<String>,
+    kinds: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct LegacyApplyRequest {
+    path: Option<String>,
+    kinds: Option<Vec<String>>,
+    confirm: bool,
+}
+
+fn legacy_import_error(error: import_core::ImportError) -> ApiError {
+    match error {
+        import_core::ImportError::PathNotFound(_) => ApiError::not_found_code(
+            "legacy_import_path_not_found",
+            error.to_string(),
+        ),
+        import_core::ImportError::InvalidPath(_) => ApiError::bad_request_code(
+            "invalid_legacy_import_path",
+            error.to_string(),
+        ),
+        import_core::ImportError::InvalidKind(_) => {
+            ApiError::bad_request_code("invalid_import_kind", error.to_string())
+        }
+        import_core::ImportError::ConfirmRequired => {
+            ApiError::unprocessable("confirm must be true to apply legacy import")
+        }
+        import_core::ImportError::Validation(_) => {
+            ApiError::unprocessable(error.to_string())
+        }
+        other => ApiError::internal_error(format!("legacy import: {other}")),
+    }
+}
+
+async fn legacy_import_scan(
+    Query(query): Query<LegacyScanQuery>,
+) -> Result<Json<import_core::ScanResult>, ApiError> {
+    let path = import_core::resolve_source_path(query.path.as_deref());
+    let result = import_core::scan(&path).map_err(legacy_import_error)?;
+    Ok(Json(result))
+}
+
+async fn legacy_import_validate(
+    Json(request): Json<LegacyValidateRequest>,
+) -> Result<Json<import_core::ValidateResult>, ApiError> {
+    let path = import_core::resolve_source_path(request.path.as_deref());
+    let result = import_core::validate(&path, request.kinds.as_deref())
+        .map_err(legacy_import_error)?;
+    Ok(Json(result))
+}
+
+async fn legacy_import_apply(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<LegacyApplyRequest>,
+) -> Result<Json<import_core::ApplyResult>, ApiError> {
+    if !request.confirm {
+        return Err(legacy_import_error(import_core::ImportError::ConfirmRequired));
+    }
+    let db = database(&state)?;
+    let path = import_core::resolve_source_path(request.path.as_deref());
+    let result = import_core::apply(
+        &db,
+        &path,
+        request.kinds.as_deref(),
+        request.confirm,
+    )
+    .map_err(legacy_import_error)?;
+    if let Some(scheduler) = state.extension::<Scheduler>() {
+        scheduler.wake();
+    }
+    Ok(Json(result))
+}
+
 fn llm_status(registry: Option<&LlmRegistry>) -> Value {
     let descriptors = registry.map(|registry| registry.descriptors()).unwrap_or_default();
     let configured: Vec<&llm_core::ProviderDescriptor> = descriptors
@@ -1058,6 +1141,18 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/api/v1/system/config/validate", post(validate_config))
         .route("/api/v1/system/config/export", get(export_config))
         .route("/api/v1/system/config/import", post(import_config))
+        .route(
+            "/api/v1/system/config/legacy-import/scan",
+            get(legacy_import_scan),
+        )
+        .route(
+            "/api/v1/system/config/legacy-import/validate",
+            post(legacy_import_validate),
+        )
+        .route(
+            "/api/v1/system/config/legacy-import/apply",
+            post(legacy_import_apply),
+        )
         .route("/api/v1/system/config/setup/status", get(setup_status))
         .route(
             "/api/v1/system/config/agent-backends/status",
@@ -1352,5 +1447,173 @@ mod tests {
         release.notify_waiters();
         let (status, _) = first.await.unwrap();
         assert_eq!(status, StatusCode::OK);
+    }
+
+    fn state_with_db(db: Arc<Database>) -> Arc<ApiState> {
+        let state = ApiState::new(
+            Arc::new(PluginHost::new()),
+            Arc::new(RwLock::new(UiRegistry::default())),
+            Arc::new(AuthState::disabled()),
+            Arc::new(DesktopProof::disabled()),
+        );
+        state.extensions.insert_arc(db);
+        Arc::new(state)
+    }
+
+    fn legacy_fixture() -> (tempfile::TempDir, tempfile::TempDir, Arc<Database>) {
+        let legacy = tempfile::tempdir().unwrap();
+        let root = legacy.path();
+        std::fs::write(
+            root.join(".env"),
+            "DSA_LLM_API_KEY=sk-legacy\nDSA_LOG_LEVEL=debug\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("strategies")).unwrap();
+        std::fs::write(
+            root.join("strategies").join("momentum.yaml"),
+            "id: momentum\nname: Momentum\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("token.json"),
+            r#"{"access_token":"abc"}"#,
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(root.join("stock_analysis.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE analysis_history (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, name TEXT, created_at TEXT);\n\
+             INSERT INTO analysis_history (code, name, created_at) VALUES ('600519', '贵州茅台', '2026-01-02T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(db_dir.path().join("current.db")).unwrap());
+        db.migrate().unwrap();
+        (legacy, db_dir, db)
+    }
+
+    #[tokio::test]
+    async fn legacy_import_scan_validate_apply_roundtrip() {
+        let (legacy, db_dir, db) = legacy_fixture();
+        let state = state_with_db(db);
+        let path = legacy.path().to_string_lossy().into_owned();
+        let encoded = path.replace('/', "%2F");
+
+        let (status, scan) = call(
+            state.clone(),
+            "GET",
+            &format!("/api/v1/system/config/legacy-import/scan?path={encoded}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{scan}");
+        assert_eq!(scan["exists"], true);
+        assert_eq!(scan["items"].as_array().unwrap().len(), 4);
+        assert!(scan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["found"] == true));
+
+        let (status, missing_scan) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/system/config/legacy-import/scan?path=%2Fno%2Fsuch%2Flegacy%2Fdir",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(missing_scan["exists"], false);
+
+        let (status, validated) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/legacy-import/validate",
+            Some(json!({"path": path})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{validated}");
+        assert_eq!(validated["valid"], true, "{validated}");
+        assert_eq!(validated["will_import"]["env_keys"], 2);
+        assert_eq!(validated["will_import"]["database_tables"], 1);
+        assert_eq!(validated["will_import"]["strategies"], 1);
+        assert_eq!(validated["will_import"]["oauth"], 1);
+
+        let (status, unconfirmed) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/legacy-import/apply",
+            Some(json!({"path": path})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(unconfirmed["error"], "unprocessable");
+        assert!(!db_dir.path().join("backups").exists());
+
+        let (status, applied) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/legacy-import/apply",
+            Some(json!({"path": path, "confirm": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert_eq!(applied["imported"]["env_keys"], json!(["llm_api_key", "log_level"]));
+        assert_eq!(applied["imported"]["database"]["rows_total"], 1);
+        assert_eq!(applied["imported"]["oauth_tokens"], json!(["token.json"]));
+        assert_eq!(applied["skipped"].as_array().unwrap().len(), 1);
+        assert!(applied["skipped"][0].as_str().unwrap().contains("strategies"));
+        let backup = std::path::PathBuf::from(applied["backup_path"].as_str().unwrap());
+        assert!(backup.join("database.sqlite").is_file());
+        assert!(backup.join("system_config.json").is_file());
+
+        let (status, config) = call(state.clone(), "GET", "/api/v1/system/config", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = config["items"].as_array().unwrap();
+        let api_key = items
+            .iter()
+            .find(|item| item["key"] == "llm_api_key")
+            .unwrap();
+        assert_eq!(api_key["value"], "***");
+        assert_eq!(api_key["is_masked"], true);
+        let log_level = items
+            .iter()
+            .find(|item| item["key"] == "log_level")
+            .unwrap();
+        assert_eq!(log_level["value"], "debug");
+
+        let (status, not_found) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/legacy-import/validate",
+            Some(json!({"path": "/no/such/legacy/dir"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(not_found["error"], "legacy_import_path_not_found");
+
+        let file_path = legacy.path().join(".env");
+        let (status, invalid_path) = call(
+            state.clone(),
+            "GET",
+            &format!(
+                "/api/v1/system/config/legacy-import/scan?path={}",
+                file_path.to_string_lossy().replace('/', "%2F")
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_path["error"], "invalid_legacy_import_path");
+
+        let (status, invalid_kind) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/legacy-import/validate",
+            Some(json!({"path": path, "kinds": ["bogus"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_kind["error"], "invalid_import_kind");
     }
 }

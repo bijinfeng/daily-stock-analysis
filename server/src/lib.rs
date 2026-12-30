@@ -363,6 +363,13 @@ pub fn register_builtin_plugins_with(
     if let Err(error) = host.register(Box::new(usage_core)) {
         tracing::warn!(%error, "failed to register usage-core");
     }
+    #[cfg(feature = "import-core")]
+    {
+        let import = import_core::ImportCore::new();
+        if let Err(error) = host.register(Box::new(import)) {
+            tracing::warn!(%error, "failed to register import-core");
+        }
+    }
     let usage_sink: Arc<dyn llm_core::UsageSink> = Arc::new(usage_service.clone());
     let llm_registry = llm::register_llm_plugins(host, transport.clone(), Some(usage_sink));
     let llm_registry_for_runtime = llm_registry.clone();
@@ -749,6 +756,8 @@ mod tests {
         #[cfg(feature = "full")]
         assert!(ids.contains(&"market.futu".into()));
         assert!(host.report().statuses.iter().any(|s| s.id == "market-core"));
+        #[cfg(feature = "import-core")]
+        assert!(host.report().statuses.iter().any(|s| s.id == "import-core"));
     }
 
     #[tokio::test]

@@ -22,15 +22,15 @@
 | 组合 FIFO / 导入 / 风控 | `portfolio-core` | `/api/v1/portfolio/*` | 真实持仓 | `[~]` 账户/交易/现金/公司行动 CRUD、FIFO+AVG 重放、同日事件顺序、拆股分红、快照、基础风险、华泰/中信/招商 CSV 解析与去重导入；界面含持仓与风险、交易流水分页/删除、CSV 解析与导入、3 个对话框与 5 个界面测试；FX 在线刷新、180 日回撤序列、持仓分析任务、watchlist 待补 | `cargo test -p portfolio-core -p dsa-service-portfolio-api`、`nsh test`、`screenshots/holdings-*.png` |
 | 回测 | `backtest-core` | `/api/v1/backtest/*` | 历史回测 | `[x]` 参数化回测（MA 交叉/买入持有/RSI 均值回归）、结果分页、整体/个股绩效汇总、策略目录，golden 与 API 契约通过 | `cargo test -p backtest-core -p dsa-service-backtest-api` |
 | 告警 | `alert-core` | `/api/v1/alerts/*` | 提醒 | `[~]` 规则 CRUD/启停/PATCH 语义、价格/涨跌/成交量/技术指标/组合/市场类型、dry-run、触发与通知历史、同日去重、冷却与 worker 评估器；worker 尚未接入 server 调度任务 | `cargo test -p alert-core -p dsa-service-alert-api` |
-| 通知 15 渠道 | `notify-core` + `notify-*` | `/api/v1/system/config/notification/*` | 系统设置 | `[ ]` | 待阶段 4 |
+| 通知 16 渠道 | `notify-core` + `notify-*` | `/api/v1/notify/channels`、`/api/v1/notify/test`、`/api/v1/system/config/notification/test-channel` | 系统设置 | `[x]` notify-core 与 16 个 notify-* 插件（含 wecom-aibot）接入 server standard；渠道列表、发送测试与系统设置测试通道可用 | `cargo test -p notify-core -p dsa-service-notify-api -p dsa-server` |
 | Bot 长连接 4 平台 | `bot-*` | — | 系统设置 | `[ ]` | 待阶段 4 |
-| Token 用量 / doctor | `usage-core` / `system-core` | `/api/v1/usage/*`、`/api/v1/system/doctor` | Token 用量 / 系统设置 | `[ ]` | 待阶段 4 |
+| Token 用量 / doctor | `usage-core` / `system-core` | `/api/v1/usage/summary`、`/api/v1/usage/dashboard`、`/api/v1/system/doctor` | Token 用量 / 系统设置 | `[~]` usage-core 记录 LLM 调用并提供汇总/仪表盘，doctor 返回存储完整性与插件/配置诊断；Token 用量页面仍为静态空态 | `cargo test -p usage-core -p dsa-service-usage-api -p dsa-service-system-api` |
 | UI 页面 12 个 | `dsa-ui-api` + UI 插件 | `/api/ui/manifest` | 全部 | `[~]` 11 个工作区入口 + UiRegistry 契约；已接真实页面：今日概览、数据中心、提醒、决策信号、智能选股、真实持仓、Token 用量（静态空态）、系统设置、登录；待做：策略问股（阶段 4）、历史回测、组件画廊 | `nsh check && nsh test`、`screenshots/*.png` |
 | 路由系统（导航/地址同步/深链） | `src/routes.ts` + `src/router.ts` | — | 全部页面 | `[x]` 采用 NSH 官方 gallery 写法：路由表 + `route` signal + `UrlScheme` 同步地址、后退/前进、深链与未知路径回落；Web 页面标题随路由变化尚未做，见 `docs/UI_REDESIGN.md` 11.1 | `nsh check && nsh test`、`nsh test --target web` |
-| 旧数据导入向导 | `import-core` | `/api/v1/system/config/import` | 系统设置 | `[ ]` | 待阶段 5 |
+| 旧数据导入向导 | `import-core` | `/api/v1/system/config/legacy-import/{scan,validate,apply}` | 系统设置 | `[x]` 只读扫描旧目录 `.env`/SQLite/策略 YAML/OAuth token；校验不落盘；apply 需 `confirm=true`，先备份当前 DB 与系统配置再导入（env 键入系统配置、SQLite 公共列 `INSERT OR IGNORE` 合并、OAuth token 存 `legacy_oauth_tokens` 脱敏配置；无自定义策略存储时策略文件明确 skipped）；默认目录 `DSA_LEGACY_IMPORT_DIR` 或 `~/.daily_stock_analysis` | `cargo test -p import-core -p dsa-service-system-api` |
 | 桌面 / Web / Docker / 裁剪 | `server` + 打包脚本 | `/api/health` | — | `[~]` 进程内 Axum + 随机 loopback 端口 + 143 路由基线；打包和 Web 静态包待做 | `cargo test -p dsa-server` |
 | 桌面安全令牌 / 健康挑战 | `dsa-service-api` | `/api/health` | — | `[~]` loopback 绑定、HMAC 健康证明头和常量时间令牌比较已完成；桌面会话 cookie 门禁待接 | `cargo test -p dsa-service-api -p dsa-server` |
-| 导入/导出配置 | `system-core` | `/api/v1/system/config/export|import` | 系统设置 | `[ ]` | 待阶段 5 |
+| 导入/导出配置 | `system-core` | `/api/v1/system/config/export|import` | 系统设置 | `[x]` 导出 `.env` 文本 + `config_version`；导入支持版本冲突检测、类型校验与密钥脱敏 | `cargo test -p dsa-service-system-api` |
 
 ## 当前阶段的验收底线
 

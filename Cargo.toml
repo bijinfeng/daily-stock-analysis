@@ -51,6 +51,7 @@ members = [
   "plugins/search-searxng",
   "plugins/search-sentiment",
   "plugins/usage-core",
+  "plugins/import-core",
   "plugins/llm-aihubmix",
   "plugins/llm-anspire",
   "plugins/llm-anthropic",

@@ -14,6 +14,7 @@ default = ["standard"]
 lite = ["market-tencent", "llm-ollama", "llm-local-cli"]
 standard = [
   "lite",
+  "import-core",
   "notify-wecom",
   "notify-wecom-aibot",
   "notify-wechat",
@@ -152,6 +153,7 @@ search-minimax = ["dep:search-minimax"]
 search-searxng = ["dep:search-searxng"]
 search-sentiment = ["dep:search-sentiment"]
 agent-core = ["dep:agent-core"]
+import-core = ["dep:import-core"]
 
 [dependencies]
 axum.workspace = true
@@ -203,6 +205,7 @@ notify-serverchan3 = { path = "../plugins/notify-serverchan3", optional = true }
 llm-core = { path = "../plugins/llm-core" }
 agent-core = { path = "../plugins/agent-core", optional = true }
 usage-core = { path = "../plugins/usage-core" }
+import-core = { path = "../plugins/import-core", optional = true }
 llm-aihubmix = { path = "../plugins/llm-aihubmix", optional = true }
 llm-anspire = { path = "../plugins/llm-anspire", optional = true }
 llm-anthropic = { path = "../plugins/llm-anthropic", optional = true }

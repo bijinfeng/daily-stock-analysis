@@ -11,6 +11,7 @@ chrono.workspace = true
 dsa-service-api = { path = "../dsa-service-api" }
 dsa-service-config = { path = "../dsa-service-config" }
 dsa-service-storage = { path = "../dsa-service-storage" }
+import-core = { path = "../../plugins/import-core" }
 llm-core = { path = "../../plugins/llm-core" }
 notify-core = { path = "../../plugins/notify-core" }
 serde.workspace = true
@@ -22,5 +23,7 @@ uuid.workspace = true
 dsa-plugin-host = { path = "../dsa-plugin-host" }
 dsa-ui-api = { path = "../dsa-ui-api" }
 http-body-util.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tower.workspace = true

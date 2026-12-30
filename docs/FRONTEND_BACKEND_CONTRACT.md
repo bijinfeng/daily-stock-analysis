@@ -177,11 +177,25 @@ source,cooldown_policy,notification_policy,last_triggered_at,cooldown_active,cre
 data_timestamp,triggered_at,status,diagnostics`。
 `AlertNotification`：`id,trigger_id,channel,attempt,success,error_code,retryable,latency_ms,created_at`。
 
-## 尚未实现（阶段 4/5，接口见 `docs/baseline/api-routes.json`）
+## 系统配置 / 旧数据导入（`import-core` + `dsa-service-system-api`）
 
-- `/api/v1/llm/*`、`/api/v1/agent/*`、`/api/v1/usage/*`
-- `/api/v1/system/config*`、`/api/v1/system/doctor`、`/api/v1/system/scheduler/*`
-- `/api/v1/intelligence/*`、`/api/v1/data/*`
-- 登录改密 `/api/v1/auth/change-password`、认证设置 `/api/v1/auth/settings`
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/system/config` | 当前系统配置（密钥字段脱敏为 `***`，返回 `config_version`） |
+| PUT | `/api/v1/system/config` | 更新配置（`config_version` 乐观锁冲突返回 409） |
+| GET | `/api/v1/system/config/schema` | 配置字段 schema |
+| POST | `/api/v1/system/config/validate` | 校验配置值 |
+| GET | `/api/v1/system/config/export` | 导出 `.env` 文本（`{config_version,content,exported_at}`） |
+| POST | `/api/v1/system/config/import` | 导入 `.env` 文本（版本冲突 409，校验失败 400） |
+| GET | `/api/v1/system/config/legacy-import/scan?path=` | 只读扫描旧数据目录，返回 `{source_path,exists,items:[{kind,path,found,summary,details?}]}`；`kind` 为 `env\|database\|strategies\|oauth`；目录不存在返回 200 且 `exists:false` |
+| POST | `/api/v1/system/config/legacy-import/validate` | body `{path?,kinds?}` → `{valid,issues:[string],will_import:{env_keys,database_tables,strategies,oauth,database_path,details}}`；只读校验，不写入 |
+| POST | `/api/v1/system/config/legacy-import/apply` | body `{path?,kinds?,confirm:true}` → `{imported:{env_keys,database,strategies,oauth_tokens},skipped:[string],backup_path}`；`confirm` 非 `true` 返回 422 `unprocessable` |
 
-界面在这些接口可用前，使用明确的静态/占位态，并用 `503`/`501` 降级渲染。
+- 旧目录默认值：`DSA_LEGACY_IMPORT_DIR`，否则 `$HOME/.daily_stock_analysis`；传入 `path` 时以传入值为准，源目录全程只读。
+- 扫描项：`.env`（或 `config/.env`）、`*.db/*.sqlite`（识别 `analysis_history`、`stock_daily` 等已知表）、`strategies/` 下 `*.yaml/*.yml`、`token*/oauth*` JSON 文件。
+- `apply` 先备份当前数据库与系统配置到 `<当前 DB 所在目录>/backups/legacy-import-<时间戳>/`（`database.sqlite` + `system_config.json`；内存库落系统临时目录），再导入：env 键（`DSA_` 前缀去除并小写，按 schema 转换布尔/数字）写入系统配置；SQLite 对公共表按公共列 `INSERT OR IGNORE` 合并；OAuth token 存 `legacy_oauth_tokens`（配置接口脱敏）；当前无自定义策略存储，策略 YAML 在 `skipped` 中明确说明且源文件不动。
+- 错误形状：`{error,message}`；缺失路径 404 `legacy_import_path_not_found`，路径非目录 400 `invalid_legacy_import_path`，未知 kind 400 `invalid_import_kind`，`confirm` 缺失或校验失败 422 `unprocessable`。
+
+## 阶段 4/5 接口状态
+
+`/api/v1/llm/*`、`/api/v1/agent/*`、`/api/v1/usage/*`、`/api/v1/system/*`、`/api/v1/intelligence/*`、`/api/v1/data/*` 与认证改密/设置路由均已接入 server；字段以各 API crate 的序列化结果和 `docs/baseline/api-routes.json` 为准。

@@ -779,6 +779,7 @@ dependencies = [
  "dsa-service-usage-api",
  "dsa-ui-api",
  "http-body-util",
+ "import-core",
  "llm-aihubmix",
  "llm-anspire",
  "llm-anthropic",
@@ -1184,10 +1185,13 @@ dependencies = [
  "dsa-service-storage",
  "dsa-ui-api",
  "http-body-util",
+ "import-core",
  "llm-core",
  "notify-core",
+ "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower",
  "uuid",
@@ -1851,6 +1855,23 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "import-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "dsa-plugin-api",
+ "dsa-service-config",
+ "dsa-service-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
