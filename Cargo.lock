@@ -889,6 +889,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-appender",
  "tracing-subscriber",
  "usage-core",
 ]

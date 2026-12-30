@@ -18,6 +18,20 @@ pub enum StorageError {
     Integrity(String),
     #[error("unknown migration {0}")]
     UnknownMigration(u32),
+    #[error("migration failed: {message}; restored from pre-migration backup {backup}")]
+    MigrationRolledBack { message: String, backup: String },
+    #[error("migration failed: {message}; restore from {backup} also failed: {restore_error}")]
+    MigrationRestoreFailed {
+        message: String,
+        backup: String,
+        restore_error: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MigrationOutcome {
+    pub applied: Vec<AppliedMigration>,
+    pub backup_path: Option<PathBuf>,
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -657,6 +671,92 @@ impl Database {
         Ok(applied)
     }
 
+    /// Lists migrations that have not been recorded in `schema_migrations`
+    /// yet. Read-only: does not create the ledger table.
+    pub fn pending_migrations(&self) -> Result<Vec<(u32, String)>> {
+        let conn = self.connection()?;
+        let has_ledger: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut applied = std::collections::BTreeSet::new();
+        if has_ledger.is_some() {
+            let mut stmt = conn.prepare("SELECT version FROM schema_migrations")?;
+            let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+            for version in rows {
+                applied.insert(version? as u32);
+            }
+        }
+        Ok(MIGRATIONS
+            .iter()
+            .filter(|migration| !applied.contains(&migration.version))
+            .map(|migration| (migration.version, migration.name.to_owned()))
+            .collect())
+    }
+
+    /// Startup-safe migration: checks integrity first, takes an online backup
+    /// before applying pending migrations, and restores that backup if a
+    /// migration fails so the database is never left half-migrated.
+    ///
+    /// In-memory databases skip backups and just migrate.
+    pub fn migrate_with_backup(&self, backup_dir: Option<&Path>) -> Result<MigrationOutcome> {
+        if self.path == Path::new(":memory:") {
+            let applied = self.migrate()?;
+            return Ok(MigrationOutcome {
+                applied,
+                backup_path: None,
+            });
+        }
+        self.integrity_check()?;
+        let pending = self.pending_migrations()?;
+        if pending.is_empty() {
+            return Ok(MigrationOutcome::default());
+        }
+        let base = backup_dir.map(Path::to_path_buf).unwrap_or_else(|| {
+            self.path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("backups")
+        });
+        std::fs::create_dir_all(&base)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        let mut backup_path = base.join(format!("pre-migrate-{stamp}.sqlite"));
+        let mut suffix = 1u32;
+        while backup_path.exists() {
+            backup_path = base.join(format!("pre-migrate-{stamp}-{suffix}.sqlite"));
+            suffix += 1;
+        }
+        self.backup_to(&backup_path)?;
+        match self.migrate() {
+            Ok(applied) => Ok(MigrationOutcome {
+                applied,
+                backup_path: Some(backup_path),
+            }),
+            Err(error) => {
+                let message = error.to_string();
+                match self.restore_from(&backup_path) {
+                    Ok(()) => Err(StorageError::MigrationRolledBack {
+                        message,
+                        backup: backup_path.display().to_string(),
+                    }),
+                    Err(restore_error) => Err(StorageError::MigrationRestoreFailed {
+                        message,
+                        backup: backup_path.display().to_string(),
+                        restore_error: restore_error.to_string(),
+                    }),
+                }
+            }
+        }
+    }
+
     pub fn applied_migrations(&self) -> Result<Vec<AppliedMigration>> {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(
@@ -710,8 +810,15 @@ impl Database {
             return Err(StorageError::Integrity(check));
         }
         let mut target = self.connection()?;
-        let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
-        backup.run_to_completion(32, Duration::from_millis(10), None)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
+            backup.run_to_completion(32, Duration::from_millis(10), None)?;
+        }
+        let restored: String =
+            target.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if restored != "ok" {
+            return Err(StorageError::Integrity(restored));
+        }
         Ok(())
     }
 }
@@ -751,5 +858,109 @@ mod tests {
             .unwrap();
         assert_eq!(value, "ok");
     }
-}
 
+    #[test]
+    fn pending_migrations_tracks_ledger_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("fresh.sqlite")).unwrap();
+        let pending = db.pending_migrations().unwrap();
+        assert_eq!(pending.len(), MIGRATIONS.len());
+        let conn = db.connection().unwrap();
+        let ledger: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ledger, 0, "pending_migrations must not create the ledger");
+        drop(conn);
+        db.migrate().unwrap();
+        assert!(db.pending_migrations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrate_with_backup_creates_backup_only_when_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("app.sqlite");
+        let db = Database::open(&db_path).unwrap();
+        let backup_dir = dir.path().join("custom-backups");
+        let outcome = db.migrate_with_backup(Some(&backup_dir)).unwrap();
+        assert_eq!(outcome.applied.len(), MIGRATIONS.len());
+        let backup = outcome.backup_path.expect("pending migrations need backup");
+        assert!(backup.is_file());
+        assert_eq!(backup.parent().unwrap(), backup_dir.as_path());
+        assert!(backup.file_name().unwrap().to_string_lossy().starts_with("pre-migrate-"));
+
+        // Second start: no pending migrations, no new backup.
+        let again = db.migrate_with_backup(Some(&backup_dir)).unwrap();
+        assert!(again.applied.is_empty());
+        assert!(again.backup_path.is_none());
+    }
+
+    #[test]
+    fn migrate_with_backup_defaults_next_to_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data").join("app.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = Database::open(&db_path).unwrap();
+        let outcome = db.migrate_with_backup(None).unwrap();
+        let backup = outcome.backup_path.unwrap();
+        assert_eq!(
+            backup.parent().unwrap(),
+            db_path.parent().unwrap().join("backups").as_path()
+        );
+    }
+
+    #[test]
+    fn in_memory_migrate_with_backup_is_harmless() {
+        let db = Database::in_memory().unwrap();
+        let outcome = db.migrate_with_backup(Some(Path::new("/nonexistent/backups"))).unwrap();
+        assert_eq!(outcome.applied.len(), MIGRATIONS.len());
+        assert!(outcome.backup_path.is_none());
+    }
+
+    #[test]
+    fn migrate_with_backup_restores_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("broken.sqlite");
+        {
+            // Pre-existing database with a conflicting stock_daily table and a
+            // marker row. Migration 3 will fail on the missing code/date columns.
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE stock_daily (id INTEGER PRIMARY KEY);\n\
+                 CREATE TABLE marker (value TEXT);\n\
+                 INSERT INTO marker(value) VALUES ('before');",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&db_path).unwrap();
+        let backup_dir = dir.path().join("backups");
+        let error = db.migrate_with_backup(Some(&backup_dir)).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            matches!(error, StorageError::MigrationRolledBack { .. }),
+            "{message}"
+        );
+        assert!(message.contains("restored from pre-migration backup"), "{message}");
+        let backups: Vec<_> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let conn = db.connection().unwrap();
+        let marker: String = conn
+            .query_row("SELECT value FROM marker", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(marker, "before");
+        let ledger: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ledger, 0, "failed migration must be rolled back to pre-migrate state");
+    }
+}

@@ -3,6 +3,7 @@
 pub mod alert_worker;
 pub mod bot;
 pub mod llm;
+pub mod logging;
 pub mod notify;
 pub mod search;
 
@@ -77,12 +78,53 @@ fn egress_policy() -> HttpPolicy {
 }
 
 pub fn open_database() -> Result<Arc<Database>, StorageError> {
-    let database = match env_nonempty("DSA_DATABASE_PATH") {
+    let path = env_nonempty("DSA_DATABASE_PATH").map(std::path::PathBuf::from);
+    let backup_dir = env_nonempty("DSA_DATABASE_BACKUP_DIR").map(std::path::PathBuf::from);
+    open_database_with(path.as_deref(), backup_dir.as_deref())
+}
+
+/// Opens (or creates) the runtime database and applies pending migrations with
+/// an integrity check and pre-migration backup. A failed migration restores
+/// the backup before returning an error, so the caller must abort startup.
+pub fn open_database_with(
+    path: Option<&std::path::Path>,
+    backup_dir: Option<&std::path::Path>,
+) -> Result<Arc<Database>, StorageError> {
+    let database = match path {
         Some(path) => Database::open(path)?,
         None => Database::in_memory()?,
     };
-    database.migrate()?;
+    let outcome = database.migrate_with_backup(backup_dir)?;
+    if let Some(backup) = &outcome.backup_path {
+        tracing::info!(
+            backup = %backup.display(),
+            applied = outcome.applied.len(),
+            "database backed up before pending migrations"
+        );
+    }
     Ok(Arc::new(database))
+}
+
+/// `dsa-server --backup-db <dest>`: integrity-checked online backup of the
+/// configured database file.
+pub fn backup_database_file(
+    db_path: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<std::path::PathBuf, StorageError> {
+    let database = Database::open(db_path)?;
+    database.integrity_check()?;
+    database.backup_to(dest)
+}
+
+/// `dsa-server --restore-db <src>`: restores a backup after validating its
+/// integrity, then re-checks the target database.
+pub fn restore_database_file(
+    db_path: &std::path::Path,
+    source: &std::path::Path,
+) -> Result<(), StorageError> {
+    let database = Database::open(db_path)?;
+    database.restore_from(source)?;
+    database.integrity_check()
 }
 
 fn add_provider<P>(host: &PluginHost, registry: &MarketRegistry, provider: P)
@@ -598,13 +640,49 @@ pub fn build_router_full(
     usage: Option<usage_core::UsageService>,
     search: Option<search_core::SearchRegistry>,
 ) -> Router {
+    build_router_full_with_desktop(
+        host,
+        ui,
+        auth,
+        DesktopProof::disabled(),
+        market,
+        backtest,
+        alerts,
+        portfolio,
+        analysis,
+        decision_signals,
+        notify,
+        screening,
+        llm,
+        usage,
+        search,
+    )
+}
+
+pub fn build_router_full_with_desktop(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    auth: AuthState,
+    desktop: DesktopProof,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+    alerts: Option<alert_core::service::AlertService>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
+    analysis: Option<analysis_core::service::AnalysisService>,
+    decision_signals: Option<decision_signals_core::DecisionSignals>,
+    notify: Option<notify_core::service::NotifyService>,
+    screening: Option<screening_core::ScreeningService>,
+    llm: Option<llm_core::LlmRegistry>,
+    usage: Option<usage_core::UsageService>,
+    search: Option<search_core::SearchRegistry>,
+) -> Router {
     let probe_transport: Arc<dyn HttpClient> =
         Arc::new(LiveHttpClient::new(egress_policy()));
     let state = api_state(
         host,
         ui,
         auth,
-        DesktopProof::disabled(),
+        desktop,
         market,
         backtest,
         alerts,
@@ -1515,5 +1593,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn open_database_with_backs_up_before_pending_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("runtime.sqlite");
+        let backup_dir = dir.path().join("backups");
+        let db = open_database_with(Some(&db_path), Some(&backup_dir)).unwrap();
+        db.integrity_check().unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("pre-migrate-"));
+        drop(db);
+
+        // No pending migrations on the second start: no additional backup.
+        let reopened = open_database_with(Some(&db_path), Some(&backup_dir)).unwrap();
+        reopened.integrity_check().unwrap();
+        assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn open_database_with_restores_backup_when_migration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("broken.sqlite");
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.connection()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE stock_daily (id INTEGER PRIMARY KEY);\n\
+                     CREATE TABLE marker (value TEXT);\n\
+                     INSERT INTO marker(value) VALUES ('before');",
+                )
+                .unwrap();
+        }
+        let backup_dir = dir.path().join("backups");
+        let error = open_database_with(Some(&db_path), Some(&backup_dir)).unwrap_err();
+        assert!(
+            matches!(error, StorageError::MigrationRolledBack { .. }),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 1);
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.connection().unwrap();
+        let marker: String = conn
+            .query_row("SELECT value FROM marker", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(marker, "before");
+        let ledger: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ledger, 0, "failed startup must not leave partial migrations");
+    }
+
+    #[test]
+    fn in_memory_database_startup_is_harmless() {
+        let db = open_database_with(None, None).unwrap();
+        db.integrity_check().unwrap();
+        assert!(db.applied_migrations().unwrap().len() >= 1);
+    }
+
+    #[test]
+    fn backup_and_restore_database_file_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("live.sqlite");
+        let backup_path = dir.path().join("snapshot.sqlite");
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.migrate().unwrap();
+            db.connection()
+                .unwrap()
+                .execute(
+                    "INSERT INTO dsa_runtime_meta(key, value) VALUES ('probe', 'original')",
+                    [],
+                )
+                .unwrap();
+        }
+        let written = backup_database_file(&db_path, &backup_path).unwrap();
+        assert_eq!(written, backup_path);
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.connection()
+                .unwrap()
+                .execute("UPDATE dsa_runtime_meta SET value='mutated' WHERE key='probe'", [])
+                .unwrap();
+        }
+        restore_database_file(&db_path, &backup_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
+        db.integrity_check().unwrap();
+        let value: String = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM dsa_runtime_meta WHERE key='probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "original");
     }
 }

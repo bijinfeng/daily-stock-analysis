@@ -273,12 +273,23 @@ pub fn auth_enabled(state: &ApiState) -> bool {
     effective_auth_enabled(state)
 }
 
-fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+fn named_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     raw.split(';').find_map(|part| {
         let (name, value) = part.trim().split_once('=')?;
-        (name == COOKIE_NAME).then_some(value.trim())
+        (name == cookie_name).then_some(value.trim())
     })
+}
+
+fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    named_cookie(headers, COOKIE_NAME)
+}
+
+/// Desktop shell session cookie: its value must match the launch token
+/// configured through `DesktopProof` (constant-time comparison).
+fn desktop_authorized(state: &ApiState, headers: &HeaderMap) -> bool {
+    named_cookie(headers, DESKTOP_SESSION_COOKIE_NAME)
+        .is_some_and(|value| state.desktop.authorize_local(value))
 }
 
 pub async fn require_auth(
@@ -306,6 +317,9 @@ pub async fn require_auth(
     if public {
         return next.run(request).await;
     }
+    if desktop_authorized(&state, request.headers()) {
+        return next.run(request).await;
+    }
     let Some(value) = session_cookie(request.headers()) else {
         return ApiError::unauthorized("missing session cookie").into_response();
     };
@@ -329,7 +343,8 @@ async fn auth_status(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> 
     let auth_enabled = effective_auth_enabled(&state);
     let credential = effective_credential(&state);
     let logged_in = !auth_enabled
-        || session_cookie(&headers).is_some_and(|value| state.auth.sessions.verify(value));
+        || session_cookie(&headers).is_some_and(|value| state.auth.sessions.verify(value))
+        || desktop_authorized(&state, &headers);
     Json(AuthStatus {
         auth_enabled,
         logged_in,
@@ -844,5 +859,62 @@ mod tests {
             "no-store"
         );
     }
-}
 
+    #[tokio::test]
+    async fn desktop_session_cookie_authorizes_protected_routes() {
+        let state = Arc::new(ApiState::new(
+            Arc::new(PluginHost::new()),
+            Arc::new(std::sync::RwLock::new(UiRegistry::default())),
+            Arc::new(AuthState {
+                enabled: true,
+                credential: Some(dsa_service_security::create_credential("secret1").unwrap()),
+                sessions: SessionCodec::random_secret(),
+                rate_limit: LoginRateLimit::default(),
+            }),
+            Arc::new(DesktopProof::new("desktop-launch-token")),
+        ));
+        let app = router(state);
+        let ok = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/plugins")
+                    .header(
+                        header::COOKIE,
+                        format!("{DESKTOP_SESSION_COOKIE_NAME}=desktop-launch-token"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let wrong = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/plugins")
+                    .header(
+                        header::COOKIE,
+                        format!("{DESKTOP_SESSION_COOKIE_NAME}=wrong-token"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let missing = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/plugins")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    }
+}

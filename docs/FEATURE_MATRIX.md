@@ -7,7 +7,8 @@
 | --- | --- | --- | --- | --- | --- |
 | 插件宿主 / 生命周期 / 依赖拓扑 | `dsa-plugin-host` | `/api/plugins` | 插件中心（宿主页） | `[x]` 注册、拓扑、循环、禁用、失败隔离、逆序停止 | `cargo test -p dsa-plugin-host` |
 | 配置 schema / 脱敏 | `dsa-service-config` | `/api/v1/system/config*` | 系统设置 | `[~]` schema 校验、环境覆盖、脱敏已完成；配置 CRUD 待接 | `cargo test -p dsa-service-config` |
-| SQLite 迁移 / 备份 / 完整性 | `dsa-service-storage` | `/api/v1/data/overview` | 数据中心 | `[~]` migration ledger、WAL、busy timeout、在线备份/恢复已完成；36 表迁移待逐域补 | `cargo test -p dsa-service-storage` |
+| SQLite 迁移 / 备份 / 完整性 | `dsa-service-storage` + `server` | `/api/v1/data/overview` | 数据中心 | `[~]` migration ledger、WAL、busy timeout、在线备份/恢复已完成；启动时先 `integrity_check`，有待执行迁移则在线备份到 `DSA_DATABASE_BACKUP_DIR`（默认 `db_dir/backups/pre-migrate-<ts>.sqlite`），迁移失败自动恢复备份并阻止启动；`dsa-server --backup-db <dest>` / `--restore-db <src>` 支持手工备份恢复；36 表迁移待逐域补 | `cargo test -p dsa-service-storage -p dsa-server` |
+| 日志目录 / 脱敏 | `server` (`logging`) | — | — | `[x]` `LOG_DIR` 设置时 stdout + 按天滚动文件（自动建目录，不可写回退 stdout）；启动环境摘要对 token/secret/key/password/credential 值脱敏 | `cargo test -p dsa-server logging` |
 | 任务队列 / 取消 / 超时 / 重试 / 进度 | `dsa-service-jobs` | `/api/v1/analysis/tasks*` | 今日概览 / 任务 | `[~]` 内存队列核心语义完成；已通过 `api_state` 注入 `ApiState` 并驱动分析/复盘任务，任务记录持久化到 `dsa_jobs`，任务列表/状态/flow/SSE 快照已接通；后台 worker 认领与实时推送待做 | `cargo test -p dsa-service-jobs -p dsa-service-analysis-api` |
 | 事件总线 | `dsa-service-events` | — | — | `[x]` 版本化事件、topic 通配符 | `cargo test -p dsa-service-events` |
 | 出站 HTTP / 限频 / fixture | `dsa-service-http` | — | — | `[x]` 策略、token bucket、fixture transport | `cargo test -p dsa-service-http` |
@@ -29,7 +30,7 @@
 | 路由系统（导航/地址同步/深链） | `src/routes.ts` + `src/router.ts` | — | 全部页面 | `[x]` 采用 NSH 官方 gallery 写法：路由表 + `route` signal + `UrlScheme` 同步地址、后退/前进、深链与未知路径回落；Web 页面标题随路由变化尚未做，见 `docs/UI_REDESIGN.md` 11.1 | `nsh check && nsh test`、`nsh test --target web` |
 | 旧数据导入向导 | `import-core` | `/api/v1/system/config/legacy-import/{scan,validate,apply}` | 系统设置 | `[x]` 只读扫描旧目录 `.env`/SQLite/策略 YAML/OAuth token；校验不落盘；apply 需 `confirm=true`，先备份当前 DB 与系统配置再导入（env 键入系统配置、SQLite 公共列 `INSERT OR IGNORE` 合并、OAuth token 存 `legacy_oauth_tokens` 脱敏配置；无自定义策略存储时策略文件明确 skipped）；默认目录 `DSA_LEGACY_IMPORT_DIR` 或 `~/.daily_stock_analysis` | `cargo test -p import-core -p dsa-service-system-api` |
 | 桌面 / Web / Docker / 裁剪 | `server` + 打包脚本 | `/api/health` | — | `[~]` 进程内 Axum + 随机 loopback 端口 + 143 路由基线；打包和 Web 静态包待做 | `cargo test -p dsa-server` |
-| 桌面安全令牌 / 健康挑战 | `dsa-service-api` | `/api/health` | — | `[~]` loopback 绑定、HMAC 健康证明头和常量时间令牌比较已完成；桌面会话 cookie 门禁待接 | `cargo test -p dsa-service-api -p dsa-server` |
+| 桌面安全令牌 / 健康挑战 | `dsa-service-api` + `server` | `/api/health` | — | `[x]` loopback 绑定、HMAC 健康证明头、常量时间令牌比较；`DSA_DESKTOP_TOKEN` 生成 `DesktopProof`，`dsa_desktop_session` cookie 经常量时间校验授权受保护路由与 `auth/status` 登录态 | `cargo test -p dsa-service-api -p dsa-server` |
 | 导入/导出配置 | `system-core` | `/api/v1/system/config/export|import` | 系统设置 | `[x]` 导出 `.env` 文本 + `config_version`；导入支持版本冲突检测、类型校验与密钥脱敏 | `cargo test -p dsa-service-system-api` |
 
 ## 当前阶段的验收底线
