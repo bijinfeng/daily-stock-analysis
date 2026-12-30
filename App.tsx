@@ -1,11 +1,11 @@
-import { Text, View, mount, resource, signal } from "nsh";
+import { Text, View, effect, mount, resource, signal } from "nsh";
 import { Head } from "nsh/web";
 import { Toaster, setTranslator, toast } from "nsh-ui";
 import { NotFoundPage, Shell, PlaceholderPage } from "./src/chrome";
 import { HomePage } from "./src/workspace";
 import { DataPage } from "./src/data-page";
 import { LoginPage } from "./src/pages/login-page";
-import { SettingsPage } from "./src/pages/settings-page";
+import { SettingsPage, openSettingsSection } from "./src/pages/settings-page";
 import { AlertsPage } from "./src/pages/alerts-page";
 import { AgentPage } from "./src/pages/agent-page";
 import { BacktestPage } from "./src/pages/backtest-page";
@@ -16,10 +16,12 @@ import { SignalsPage } from "./src/pages/signals-page";
 import { UsagePage } from "./src/pages/usage-page";
 import { initRouter, navigate, route, unknownRoute } from "./src/router";
 import { restorePreferences } from "./src/store";
-import { errorMessage, fetchAuthStatus, logout } from "./src/api";
+import { fetchAuthStatus, errorMessage, logout } from "./src/api";
 import type { RouteId } from "./src/routes";
+import { checkForUpdate as checkAppUpdate, setDiscoveredUpdate } from "./src/updater";
 
 function App() {
+  let startupUpdateChecked = false;
   const query = signal("");
   const refreshing = signal(false);
   const dataRefreshTick = signal(0);
@@ -39,6 +41,29 @@ function App() {
     } catch {
       return null;
     }
+  });
+
+  effect(() => {
+    if (startupUpdateChecked) return;
+    startupUpdateChecked = true;
+    checkAppUpdate()
+      .then((update) => {
+        if (!update) return;
+        setDiscoveredUpdate(update);
+        toast(`发现新版本 v${update.version}`, {
+          kind: "info",
+          description: "前往 设置 → 关于 查看更新详情",
+          action: { id: "view-update", label: "查看更新" },
+        })
+          .then((result) => {
+            if (result.action === "view-update") {
+              openSettingsSection("about");
+              navigate("settings");
+            }
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
   });
 
   const authPending = () => auth.loading() && auth() === undefined;

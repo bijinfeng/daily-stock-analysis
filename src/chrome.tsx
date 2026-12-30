@@ -10,6 +10,7 @@ import {
   CircleAlert,
   CircleCheck,
   Database,
+  Download,
   Ellipsis,
   Gauge,
   History,
@@ -51,6 +52,7 @@ import { appearance, setAppearance } from "./store";
 import { fetchAlertRules, fetchHealth, fetchPlugins, type Health, type PluginStatus } from "./api";
 import { fmtClock, pluginStateLabel } from "./format";
 import { openSettingsSection } from "./pages/settings-page";
+import { discoveredUpdate } from "./updater";
 import { Contract } from "dsa-native";
 
 const NATIVE_SUMMARY = Contract.summary();
@@ -383,6 +385,21 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
           </Each>
         </ToggleGroup>
 
+        <If when={discoveredUpdate()}>
+          <Button
+            variant="ghost"
+            size="sm"
+            accessibilityLabel={`发现新版本 v${discoveredUpdate()?.version ?? ""}`}
+            tooltip={<Tooltip>{`发现新版本 v${discoveredUpdate()?.version ?? ""}，查看更新`}</Tooltip>}
+            onPress={() => {
+              openSettingsSection("about");
+              navigate("settings");
+            }}
+          >
+            <Icon icon={Download} size={14} class="text-primary" />
+            <Text class="text-xs text-primary">v{discoveredUpdate()?.version}</Text>
+          </Button>
+        </If>
         <Button
           variant="ghost"
           iconOnly

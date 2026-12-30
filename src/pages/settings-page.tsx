@@ -1,4 +1,4 @@
-import { Scroll, Text, View, resource, signal, windowSize } from "nsh";
+import { Scroll, Text, View, effect, resource, signal, windowSize } from "nsh";
 import { Icon } from "nsh-icon";
 import {
   Bell,
@@ -7,6 +7,7 @@ import {
   CircleCheck,
   Clock,
   Database,
+  Download,
   FileUp,
   Gauge,
   Info,
@@ -40,6 +41,7 @@ import {
   Field,
   FieldDescription,
   FieldLabel,
+  Progress,
   Tabs,
   TabsContent,
   TabsList,
@@ -92,6 +94,21 @@ import {
   type PluginStatus,
 } from "../api";
 import { fmtDateTime, pluginFailureMessage, pluginStateLabel } from "../format";
+import {
+  checkForUpdate,
+  currentAppVersion,
+  discoveredUpdate,
+  downloadUpdate,
+  formatUpdateProgress,
+  installAndRestart,
+  installOnQuit,
+  openUpdateUrl,
+  setDiscoveredUpdate,
+  updateProgressPercent,
+  updaterErrorMessage,
+  type AppUpdate,
+  type UpdateProgress,
+} from "../updater";
 import { DisabledAlert, ErrorAlert, LoadingCard, PageHeader, SectionHeading, StatTile } from "../components";
 import {
   appearance,
@@ -2284,10 +2301,153 @@ function LegacyImportPanel() {
 }
 
 
+type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "installed"
+  | "installed-on-quit"
+  | "error";
+
 function AboutPanel() {
   const health = resource(async ({ signal: abort }) => fetchHealth(abort));
-  const version = () => health()?.version || "—";
+  const version = () => currentAppVersion(health()?.version || "—");
   const techOpen = signal(false);
+
+  const phase = signal<UpdatePhase>(discoveredUpdate() ? "available" : "idle");
+  const update = signal<AppUpdate | null>(discoveredUpdate());
+  const progress = signal<UpdateProgress | null>(null);
+  const errorText = signal("");
+  const notice = signal("");
+  const lastAction = signal<"check" | "restart" | "quit" | "open">("check");
+  const controller = signal<AbortController | null>(null);
+
+  effect(() => {
+    const found = discoveredUpdate();
+    if (found && update() === null && phase() === "idle") {
+      update.set(found);
+      phase.set("available");
+    }
+  });
+
+  const busy = () =>
+    phase() === "checking" || phase() === "downloading" || phase() === "installing";
+  const percent = () => updateProgressPercent(progress());
+  const progressText = () => formatUpdateProgress(progress());
+
+  const runCheck = async () => {
+    if (busy()) return;
+    lastAction.set("check");
+    errorText.set("");
+    notice.set("");
+    progress.set(null);
+    controller.set(null);
+    phase.set("checking");
+    try {
+      const result = await checkForUpdate();
+      if (result) {
+        update.set(result);
+        setDiscoveredUpdate(result);
+        phase.set("available");
+      } else {
+        update.set(null);
+        setDiscoveredUpdate(null);
+        phase.set("up-to-date");
+      }
+    } catch (err) {
+      phase.set("error");
+      errorText.set(updaterErrorMessage(err, "检查更新"));
+    }
+  };
+
+  const startUpdate = async (mode: "restart" | "quit") => {
+    const current = update();
+    if (!current || !current.canInstall || busy()) return;
+    lastAction.set(mode);
+    errorText.set("");
+    notice.set("");
+    progress.set({ received: 0, total: null });
+    const ctrl = new AbortController();
+    controller.set(ctrl);
+    phase.set("downloading");
+    try {
+      await downloadUpdate((p) => {
+        if (controller() === ctrl) {
+          progress.set({ received: p.received, total: p.total ?? null });
+        }
+      }, ctrl.signal);
+      if (ctrl.signal.aborted || controller() !== ctrl) {
+        if (controller() === ctrl) {
+          controller.set(null);
+          progress.set(null);
+          phase.set("available");
+        }
+        return;
+      }
+      controller.set(null);
+      phase.set("installing");
+      if (mode === "restart") {
+        await installAndRestart();
+        setDiscoveredUpdate(null);
+        phase.set("installed");
+      } else {
+        await installOnQuit();
+        setDiscoveredUpdate(null);
+        phase.set("installed-on-quit");
+      }
+    } catch (err) {
+      if (controller() !== ctrl) return;
+      controller.set(null);
+      progress.set(null);
+      const errName = (err as { name?: string } | null)?.name;
+      if (ctrl.signal.aborted || errName === "AbortError") {
+        phase.set("available");
+        notice.set("已取消下载");
+        return;
+      }
+      phase.set("error");
+      errorText.set(updaterErrorMessage(err, "下载更新"));
+    }
+  };
+
+  const cancelDownload = () => {
+    const ctrl = controller();
+    if (!ctrl) return;
+    ctrl.abort();
+    controller.set(null);
+    progress.set(null);
+    phase.set("available");
+    notice.set("已取消下载");
+  };
+
+  const openDownloadPage = async () => {
+    const current = update();
+    if (!current) return;
+    lastAction.set("open");
+    errorText.set("");
+    try {
+      const result = await openUpdateUrl(current.url);
+      if (!result?.opened) {
+        errorText.set(`无法自动打开下载页面，请手动访问：${current.url}`);
+      }
+    } catch (err) {
+      errorText.set(updaterErrorMessage(err, "打开发布页面"));
+    }
+  };
+
+  const retry = () => {
+    const action = lastAction();
+    if (action === "check") runCheck();
+    else if (action === "open") openDownloadPage();
+    else startUpdate(action);
+  };
+
+  const showAvailable = () =>
+    !!update() && phase() !== "checking" && phase() !== "up-to-date";
+
   return (
     <View class="gap-4">
       <View class="gap-4 rounded-(--radius-md) border border-border bg-card p-4">
@@ -2339,6 +2499,187 @@ function AboutPanel() {
             </Text>
           </If>
         </View>
+      </View>
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4" accessibilityLabel="软件更新">
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <View class="min-w-[180px] flex-1 gap-0.5">
+            <Text class="text-sm font-semibold text-foreground">软件更新</Text>
+            <Text class="text-xs text-muted-foreground">当前版本 v{version()}</Text>
+          </View>
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={runCheck}
+            loading={phase() === "checking"}
+            disabled={busy()}
+            accessibilityLabel="检查更新"
+          >
+            <Icon icon={RefreshCw} size={14} class="text-current" />
+            <Text class="text-sm text-current">检查更新</Text>
+          </Button>
+        </View>
+
+        <View class="flex-row items-start gap-1.5 rounded-(--radius-sm) bg-muted/60 px-2.5 py-2">
+          <Icon icon={Download} size={13} class="shrink-0 text-muted-foreground" />
+          <Text class="min-w-0 flex-1 text-xs leading-5 text-muted-foreground">
+            优先使用差分更新，更快更省流量；差分不可用时自动回退完整安装包。下载和安装过程不会打断当前操作。
+          </Text>
+        </View>
+
+        <If when={phase() === "idle"}>
+          <Text class="text-xs text-muted-foreground">点击“检查更新”查看是否有新版本。</Text>
+        </If>
+
+        <If when={phase() === "checking"}>
+          <View class="flex-row items-center gap-2" accessibilityLiveRegion="polite">
+            <Icon icon={RefreshCw} size={14} class="text-muted-foreground" />
+            <Text class="text-xs text-muted-foreground">正在检查更新…</Text>
+          </View>
+        </If>
+
+        <If when={phase() === "up-to-date"}>
+          <View class="flex-row items-start gap-2" accessibilityLiveRegion="polite">
+            <Icon icon={CircleCheck} size={16} class="shrink-0 text-success" />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-sm font-medium text-foreground">当前已是最新版本</Text>
+              <Text class="text-xs text-muted-foreground">若使用 Web 版或开发模式，应用会随部署或构建自动更新。</Text>
+            </View>
+          </View>
+        </If>
+
+        <If when={showAvailable()}>
+          <View class="gap-3">
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Badge variant={phase() === "installed" || phase() === "installed-on-quit" ? "success" : "secondary"}>
+                {phase() === "installed"
+                  ? "更新已安装"
+                  : phase() === "installed-on-quit"
+                    ? "退出时安装"
+                    : `发现新版本 v${update()?.version ?? ""}`}
+              </Badge>
+              <If when={update()?.shell}>
+                <Badge variant="outline">运行时更新</Badge>
+              </If>
+            </View>
+
+            <If when={update()?.notes && update()!.notes!.trim().length > 0}>
+              <View class="gap-1 rounded-(--radius-sm) border border-border bg-background p-3">
+                <Text class="text-xs font-medium text-muted-foreground">更新说明</Text>
+                <Scroll class="max-h-40" contentClass="gap-1">
+                  <Each of={update()!.notes!.trim().split("\n")} key={(line, index) => `${index}-${line}`}>
+                    {(line) => (
+                      <Text class="select-text text-xs leading-5 text-foreground">{line() || " "}</Text>
+                    )}
+                  </Each>
+                </Scroll>
+              </View>
+            </If>
+            <If when={!update()?.notes || update()!.notes!.trim().length === 0}>
+              <Text class="text-xs text-muted-foreground">暂无更新说明。</Text>
+            </If>
+
+            <If when={phase() === "downloading"}>
+              <View class="gap-1.5 rounded-(--radius-sm) border border-border bg-background p-3" accessibilityLiveRegion="polite">
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs font-medium text-foreground">正在下载 v{update()?.version}</Text>
+                  <Text class="font-mono text-xs tabular-nums text-muted-foreground">{progressText()}</Text>
+                </View>
+                <Progress
+                  value={percent() ?? 0}
+                  indeterminate={percent() === null}
+                  accessibilityLabel={`正在下载更新 ${percent() !== null ? `${percent()}%` : ""}`}
+                  trackClass="h-2"
+                />
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs text-muted-foreground">正在下载更新，优先使用差分更新，请保持网络连接。</Text>
+                  <Button variant="outline" size="xs" onPress={cancelDownload} accessibilityLabel="取消下载">
+                    <Text class="text-xs text-current">取消下载</Text>
+                  </Button>
+                </View>
+              </View>
+            </If>
+
+            <If when={phase() === "installing"}>
+              <View class="gap-2 rounded-(--radius-sm) border border-border bg-background p-3" accessibilityLiveRegion="polite">
+                <View class="flex-row items-center gap-2">
+                  <Icon icon={Download} size={14} class="text-primary" />
+                  <Text class="text-xs font-medium text-foreground">
+                    {lastAction() === "quit" ? "正在准备退出时安装…" : "正在安装更新并重启…"}
+                  </Text>
+                </View>
+                <Progress indeterminate accessibilityLabel="正在安装更新" trackClass="h-2" />
+              </View>
+            </If>
+
+            <If when={phase() === "installed"}>
+              <View class="flex-row items-center gap-2 rounded-(--radius-sm) bg-success-soft px-3 py-2" accessibilityLiveRegion="polite">
+                <Icon icon={CircleCheck} size={16} class="shrink-0 text-success" />
+                <Text class="min-w-0 flex-1 text-xs text-success">更新已安装，应用正在重启。</Text>
+              </View>
+            </If>
+
+            <If when={phase() === "installed-on-quit"}>
+              <View class="flex-row items-center gap-2 rounded-(--radius-sm) bg-success-soft px-3 py-2" accessibilityLiveRegion="polite">
+                <Icon icon={CircleCheck} size={16} class="shrink-0 text-success" />
+                <Text class="min-w-0 flex-1 text-xs text-success">已安排在退出时安装，下次启动自动使用新版本。</Text>
+              </View>
+            </If>
+
+            <If when={notice().length > 0 && phase() === "available"}>
+              <Text class="text-xs text-muted-foreground">{notice()}</Text>
+            </If>
+
+            <If when={update()?.canInstall}>
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Button
+                  onPress={() => startUpdate("restart")}
+                  loading={busy() && lastAction() === "restart"}
+                  disabled={busy()}
+                  accessibilityLabel="下载并更新（重启）"
+                >
+                  <Icon icon={Download} size={16} class="text-current" />
+                  <Text class="text-sm text-current">下载并更新（重启）</Text>
+                </Button>
+                <Button
+                  variant="outline"
+                  onPress={() => startUpdate("quit")}
+                  loading={busy() && lastAction() === "quit"}
+                  disabled={busy()}
+                  accessibilityLabel="退出时安装"
+                >
+                  <Text class="text-sm text-current">退出时安装</Text>
+                </Button>
+              </View>
+            </If>
+
+            <If when={!update()?.canInstall}>
+              <View class="gap-2">
+                <Text class="text-xs text-muted-foreground">
+                  当前平台不支持应用内自动安装，请前往发布页面下载对应安装包。
+                </Text>
+                <Button onPress={openDownloadPage} accessibilityLabel="前往下载">
+                  <Icon icon={Download} size={16} class="text-current" />
+                  <Text class="text-sm text-current">前往下载</Text>
+                </Button>
+                <Text class="line-clamp-2 select-text text-xs text-muted-foreground">{update()?.url}</Text>
+              </View>
+            </If>
+          </View>
+        </If>
+
+        <If when={phase() === "error" || errorText().length > 0}>
+          <View class="flex-row items-start gap-2 rounded-(--radius-sm) bg-destructive/10 px-3 py-2" accessibilityLiveRegion="polite">
+            <Icon icon={CircleAlert} size={16} class="shrink-0 text-destructive" />
+            <View class="min-w-0 flex-1 gap-2">
+              <Text class="min-w-0 text-xs text-destructive">{errorText()}</Text>
+              <Button variant="outline" size="xs" onPress={retry} accessibilityLabel="重试更新操作">
+                <Icon icon={RefreshCw} size={12} class="text-current" />
+                <Text class="text-xs text-current">重试</Text>
+              </Button>
+            </View>
+          </View>
+        </If>
       </View>
     </View>
   );

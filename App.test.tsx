@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import { apiBase, errorMessage } from "./src/api";
 import { fmtDateTime } from "./src/format";
+import { formatUpdateProgress, updateProgressPercent } from "./src/updater";
 
 const API = "http://127.0.0.1:8000";
 
@@ -3790,4 +3791,165 @@ test("notifications guide configuration when no channel is configured", async ()
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("邮件");
   expect(text).toContain("需在服务端配置该渠道凭据后可用。");
+});
+
+// ---------------------------------------------------------------------------
+// 客户端自动更新：关于页状态机、启动检查
+// ---------------------------------------------------------------------------
+
+const APP_UPDATE = {
+  version: "0.2.0",
+  notes: "- 新增自动更新\n- 修复若干问题",
+  url: "https://example.com/releases/v0.2.0",
+  canInstall: true,
+  shell: false,
+};
+
+function updaterModules(overrides: Record<string, unknown> = {}) {
+  return {
+    "nsh/updater": {
+      checkForUpdate: () => null,
+      shellInfo: () => ({ version: "0.1.0", build: 1, nshVersion: "0.11.1", packages: false }),
+      downloadUpdate: () => {},
+      installAndRestart: () => {},
+      installOnQuit: () => {},
+      ...overrides,
+    },
+  };
+}
+
+test("Round U: About panel checks for updates and reports up to date", async () => {
+  let checks = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes(),
+    modules: updaterModules({
+      checkForUpdate: () => {
+        checks += 1;
+        return null;
+      },
+    }),
+  });
+  await app.waitFor("快速分析");
+  await app.press("label:系统设置");
+  await app.waitFor("插件中心");
+  await app.press("role:tab[关于]");
+  await app.waitFor("软件更新");
+  await app.waitFor("优先使用差分更新，更快更省流量；差分不可用时自动回退完整安装包。下载和安装过程不会打断当前操作。");
+  await app.press("label:检查更新");
+  await app.waitFor("当前已是最新版本");
+  expect(checks).toBeGreaterThanOrEqual(2);
+});
+
+test("Round U: startup check shows update badge, downloads and restarts", async () => {
+  let downloadCalls = 0;
+  let installRestarts = 0;
+  let quitCalls = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes(),
+    modules: updaterModules({
+      checkForUpdate: () => APP_UPDATE,
+      downloadUpdate: () => {
+        downloadCalls += 1;
+        return Promise.resolve();
+      },
+      installAndRestart: () => {
+        installRestarts += 1;
+      },
+      installOnQuit: () => {
+        quitCalls += 1;
+      },
+    }),
+  });
+  await app.waitFor("发现新版本 v0.2.0");
+  await app.press("label:发现新版本 v0.2.0");
+  await app.waitFor("更新说明");
+  await app.press("label:下载并更新（重启）");
+  await app.waitFor("更新已安装，应用正在重启。");
+  expect(downloadCalls).toBe(1);
+  expect(installRestarts).toBe(1);
+  expect(quitCalls).toBe(0);
+});
+
+test("Round U: progress helpers format downloaded bytes and percent", () => {
+  expect(updateProgressPercent({ received: 37, total: 100 })).toBe(37);
+  expect(formatUpdateProgress({ received: 37, total: 100 })).toBe("37%（37 B / 100 B）");
+  expect(updateProgressPercent({ received: 2048, total: null })).toBeNull();
+  expect(formatUpdateProgress({ received: 2048, total: null })).toBe("已下载 2.0 KB");
+  expect(formatUpdateProgress(null)).toBe("准备下载…");
+});
+
+test("Round U: schedule install on quit calls installOnQuit", async () => {
+  let downloadCalls = 0;
+  let quitCalls = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes(),
+    modules: updaterModules({
+      checkForUpdate: () => ({ ...APP_UPDATE, version: "0.2.1" }),
+      downloadUpdate: () => {
+        downloadCalls += 1;
+        return Promise.resolve();
+      },
+      installOnQuit: () => {
+        quitCalls += 1;
+      },
+    }),
+  });
+  await app.waitFor("快速分析");
+  await app.press("label:发现新版本 v0.2.1");
+  await app.waitFor("退出时安装");
+  await app.press("label:退出时安装");
+  await app.waitFor("已安排在退出时安装，下次启动自动使用新版本。");
+  expect(downloadCalls).toBe(1);
+  expect(quitCalls).toBe(1);
+});
+
+test("Round U: manual update link opens when the platform cannot install", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes(),
+    modules: updaterModules({
+      checkForUpdate: () => ({ ...APP_UPDATE, version: "0.3.0", canInstall: false }),
+    }),
+  });
+  await app.waitFor("快速分析");
+  await app.press("label:系统设置");
+  await app.waitFor("插件中心");
+  await app.press("role:tab[关于]");
+  await app.waitFor("软件更新");
+  await app.waitFor("发现新版本 v0.3.0");
+  await app.press("label:前往下载");
+  await app.waitFor("当前平台不支持应用内自动安装，请前往发布页面下载对应安装包。");
+  expect(app.openedUrls()).toContain(APP_UPDATE.url);
+});
+
+test("Round U: update check error is Chinese and retries successfully", async () => {
+  let failCheck = true;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes(),
+    modules: updaterModules({
+      checkForUpdate: () => {
+        if (failCheck) throw new Error("network timeout");
+        return null;
+      },
+    }),
+  });
+  await app.waitFor("快速分析");
+  await app.press("label:系统设置");
+  await app.waitFor("插件中心");
+  await app.press("role:tab[关于]");
+  await app.waitFor("软件更新");
+  await app.press("label:检查更新");
+  await app.waitFor("网络连接失败，请检查网络后重试");
+  failCheck = false;
+  await app.press("label:重试更新操作");
+  await app.waitFor("当前已是最新版本");
 });
