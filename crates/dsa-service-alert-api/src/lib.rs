@@ -49,11 +49,33 @@ fn map_error(error: AlertError) -> ApiError {
     }
 }
 
+const STRIPPABLE_PREFIXES: &[&str] = &[
+    "rule",
+    "alert",
+    "validation",
+    "validation_error",
+    "unsupported_alert_type",
+    "not_found",
+];
+
+/// Strip a known short error prefix such as `rule: ...`, but keep full readable
+/// messages like `invalid min_drop: None` or `invalid direction: sideways`.
 fn without_prefix(message: &str) -> String {
-    message
-        .split_once(": ")
-        .map(|(_, rest)| rest.to_owned())
-        .unwrap_or_else(|| message.to_owned())
+    let Some((prefix, rest)) = message.split_once(": ") else {
+        return message.to_owned();
+    };
+    let rest = rest.trim();
+    let known = STRIPPABLE_PREFIXES
+        .iter()
+        .any(|candidate| prefix.trim().eq_ignore_ascii_case(candidate));
+    let looks_like_option = rest.is_empty()
+        || rest.eq_ignore_ascii_case("none")
+        || (rest.starts_with("Some(") && rest.ends_with(')'));
+    if known && !looks_like_option {
+        rest.to_owned()
+    } else {
+        message.to_owned()
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -514,6 +536,64 @@ mod tests {
         assert_eq!(response["failed_count"], 1);
         assert!(!response["message"].as_str().unwrap().contains("super-secret"));
         assert!(!response["message"].as_str().unwrap().contains("example.test"));
+    }
+
+    #[test]
+    fn without_prefix_keeps_readable_validation_messages() {
+        assert_eq!(
+            without_prefix("invalid min_drop: None"),
+            "invalid min_drop: None"
+        );
+        assert_eq!(
+            without_prefix("invalid direction: sideways"),
+            "invalid direction: sideways"
+        );
+        assert_eq!(
+            without_prefix("unsupported target_scope: market:foo"),
+            "unsupported target_scope: market:foo"
+        );
+        assert_eq!(without_prefix("rule: name is required"), "name is required");
+        assert_eq!(without_prefix("rule: None"), "rule: None");
+        assert_eq!(without_prefix("rule: Some(1)"), "rule: Some(1)");
+        assert_eq!(without_prefix("rule: "), "rule: ");
+        assert_eq!(without_prefix("plain message"), "plain message");
+    }
+
+    #[tokio::test]
+    async fn validation_errors_keep_field_and_value() {
+        let state = state(true);
+        let (status, response) = request(
+            state.clone(),
+            "POST",
+            "/api/v1/alerts/rules",
+            Some(json!({
+                "name": "Light drop",
+                "target_scope": "market",
+                "target": "cn",
+                "alert_type": "market_light_score_drop",
+                "parameters": {}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(response["error"], "validation_error");
+        assert_eq!(response["message"], "invalid min_drop: None");
+
+        let (status, response) = request(
+            state,
+            "POST",
+            "/api/v1/alerts/rules",
+            Some(json!({
+                "name": "Moutai sideways",
+                "target": "600519",
+                "alert_type": "price_cross",
+                "parameters": {"direction": "sideways", "price": 1800}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(response["error"], "validation_error");
+        assert_eq!(response["message"], "invalid direction: sideways");
     }
 
     #[tokio::test]
