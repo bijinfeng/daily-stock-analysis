@@ -19,8 +19,17 @@ import {
 } from "nsh-icon-lucide";
 import {
   Alert,
+  AlertAction,
   AlertDescription,
   AlertTitle,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
   Badge,
   Empty,
   EmptyContent,
@@ -37,6 +46,7 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  Tooltip,
   toast,
   type BadgeVariant,
   type SelectItem,
@@ -118,10 +128,12 @@ const APPEARANCE_LABEL: Record<Appearance, string> = {
   dark: "深色",
 };
 
+const PASSWORD_MIN_LENGTH = 6;
+
 const SETUP_STATE_LABEL: Record<string, string> = {
-  enabled: "已启用登录保护",
-  password_retained: "登录保护未开启，已保留密码",
-  no_password: "登录保护未开启，尚未设置密码",
+  enabled: "登录保护已开启",
+  password_retained: "登录保护未开启（已设置密码）",
+  no_password: "登录保护未开启",
 };
 
 function formatUptime(value: number | null | undefined): string {
@@ -130,7 +142,18 @@ function formatUptime(value: number | null | undefined): string {
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = total % 60;
-  return `${hours} 时 ${minutes} 分 ${seconds} 秒`;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours} 时`);
+  if (hours > 0 || minutes > 0) parts.push(`${minutes} 分`);
+  parts.push(`${seconds} 秒`);
+  return parts.join(" ");
+}
+
+function shortVersion(value: string | null | undefined): string {
+  const text = (value ?? "").trim();
+  if (!text) return "—";
+  if (text.length <= 12) return text;
+  return `${text.slice(0, 10)}…`;
 }
 
 function setupStateLabel(value: string): string {
@@ -164,6 +187,15 @@ function OverviewPanel() {
   const authActionConfirm = signal("");
   const authActionBusy = signal(false);
   const authActionError = signal("");
+  const confirmCloseOpen = signal(false);
+
+  const authStatusText = () => {
+    const current = auth();
+    if (!current) return "";
+    if (current.authEnabled) return "管理员密码已设置";
+    if (current.passwordSet) return "登录保护未开启（已设置密码）";
+    return "登录保护未开启";
+  };
 
   const setAuthEnabled = async (target: boolean) => {
     if (authActionBusy()) return;
@@ -185,6 +217,10 @@ function OverviewPanel() {
         authActionError.set("请输入要设置的管理员密码");
         return;
       }
+      if (secret.length < PASSWORD_MIN_LENGTH) {
+        authActionError.set(`密码至少 ${PASSWORD_MIN_LENGTH} 位`);
+        return;
+      }
       if (secret !== confirm) {
         authActionError.set("两次输入的密码不一致");
         return;
@@ -200,12 +236,12 @@ function OverviewPanel() {
       }
       authActionPassword.set("");
       authActionConfirm.set("");
+      confirmCloseOpen.set(false);
       toast(target ? "登录保护已开启" : "登录保护已关闭", { kind: "success" });
       auth.refetch();
     } catch (err) {
-      const message = errorMessage(err);
-      authActionError.set(message);
-      toast(target ? "开启登录保护失败" : "关闭登录保护失败", { kind: "error", description: message });
+      authActionError.set(errorMessage(err));
+      confirmCloseOpen.set(false);
     } finally {
       authActionBusy.set(false);
     }
@@ -219,6 +255,10 @@ function OverviewPanel() {
     }
     if (!newPassword().trim()) {
       passwordError.set("请输入新密码");
+      return;
+    }
+    if (newPassword().length < PASSWORD_MIN_LENGTH) {
+      passwordError.set(`新密码至少 ${PASSWORD_MIN_LENGTH} 位`);
       return;
     }
     if (newPassword() !== confirmPassword()) {
@@ -239,9 +279,7 @@ function OverviewPanel() {
       toast("管理员密码已修改", { kind: "success" });
       auth.refetch();
     } catch (err) {
-      const message = errorMessage(err);
-      passwordError.set(message);
-      toast("修改密码失败", { kind: "error", description: message });
+      passwordError.set(errorMessage(err));
     } finally {
       changingPassword.set(false);
     }
@@ -250,9 +288,8 @@ function OverviewPanel() {
   return (
     <View class="gap-4">
       <SectionHeading
-        title="系统状态"
-        description="来自宿主健康检查与认证状态的实时读数。"
-        badge={<Badge variant="secondary">宿主</Badge>}
+        title="服务状态"
+        description="最近一次健康检查结果与运行信息。"
       />
 
       <If when={health.error()}>
@@ -274,12 +311,12 @@ function OverviewPanel() {
                 <Icon icon={Server} size={16} class="text-muted-foreground" />
               </View>
               <View class="gap-0.5">
-                <Text class="text-sm font-medium text-foreground">宿主服务</Text>
-                <Text class="text-xs text-muted-foreground">/api/health</Text>
+                <Text class="text-sm font-medium text-foreground">系统服务</Text>
+                <Text class="text-xs text-muted-foreground">最近一次健康检查</Text>
               </View>
             </View>
             <Badge variant={healthTone(health()!)} presentation="dot">
-              {health()!.status || "unknown"}
+              {healthTone(health()!) === "success" ? "正常" : "异常"}
             </Badge>
           </View>
           <View class="flex-row flex-wrap gap-3">
@@ -308,19 +345,18 @@ function OverviewPanel() {
 
       <SectionHeading
         title="登录保护"
-        description="查看认证开关与密码配置状态，并可在启用认证后修改管理员密码。"
-        badge={<Badge variant="secondary">认证</Badge>}
+        description="管理登录保护与管理员密码。"
       />
       <If when={auth.error()}>
         <If when={isServiceUnavailable(auth.error())}>
-          <DisabledAlert title="认证功能不可用" onRetry={() => auth.refetch()} />
+          <DisabledAlert title="登录保护不可用" onRetry={() => auth.refetch()} />
         </If>
         <If when={!isServiceUnavailable(auth.error())}>
-          <ErrorAlert title="无法加载认证状态" error={auth.error()} onRetry={() => auth.refetch()} />
+          <ErrorAlert title="无法加载登录保护状态" error={auth.error()} onRetry={() => auth.refetch()} />
         </If>
       </If>
       <If when={auth.loading() && !auth()}>
-        <LoadingCard rows={2} label="正在加载认证状态" />
+        <LoadingCard rows={2} label="正在加载登录保护状态" />
       </If>
       <If when={auth()}>
         <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
@@ -330,26 +366,12 @@ function OverviewPanel() {
                 <Icon icon={Gauge} size={16} class="text-muted-foreground" />
               </View>
               <View class="gap-0.5">
-                <Text class="text-sm font-medium text-foreground">认证状态</Text>
-                <Text class="text-xs text-muted-foreground">服务端认证状态</Text>
+                <Text class="text-sm font-medium text-foreground">登录保护</Text>
+                <Text class="text-xs text-muted-foreground">{authStatusText()}</Text>
               </View>
             </View>
             <Badge variant={auth()!.authEnabled ? "success" : "secondary"} presentation="dot">
-              {setupStateLabel(auth()!.setupState)}
-            </Badge>
-          </View>
-          <View class="flex-row flex-wrap gap-2">
-            <Badge variant={auth()!.authEnabled ? "success" : "secondary"}>
-              {auth()!.authEnabled ? "认证已开启" : "认证未开启"}
-            </Badge>
-            <Badge variant={auth()!.passwordSet ? "success" : "warning"}>
-              {auth()!.passwordSet ? "已设置密码" : "未设置密码"}
-            </Badge>
-            <Badge variant={auth()!.loggedIn ? "success" : "secondary"}>
-              {auth()!.loggedIn ? "已登录" : "未登录"}
-            </Badge>
-            <Badge variant="secondary">
-              {auth()!.passwordChangeable ? "支持改密" : "暂不支持改密"}
+              {auth()!.authEnabled ? "已开启" : "未开启"}
             </Badge>
           </View>
           <If when={auth()!.passwordSet && auth()!.authEnabled}>
@@ -358,7 +380,7 @@ function OverviewPanel() {
               <Text class="text-sm font-medium text-foreground">修改密码</Text>
               <View class="flex-row flex-wrap gap-3">
                 <Field class="min-w-[180px] flex-1">
-                  <FieldLabel><Text>当前密码</Text></FieldLabel>
+                  <FieldLabel><Text>修改密码 · 当前密码</Text></FieldLabel>
                   <Input
                     value={currentPassword()}
                     onChange={({ value }) => { currentPassword.set(value); if (passwordError()) passwordError.set(""); }}
@@ -376,6 +398,7 @@ function OverviewPanel() {
                     masked={true}
                     autoComplete="new-password"
                   />
+                  <FieldDescription>新密码至少 6 位。</FieldDescription>
                 </Field>
                 <Field class="min-w-[180px] flex-1">
                   <FieldLabel><Text>确认新密码</Text></FieldLabel>
@@ -407,26 +430,52 @@ function OverviewPanel() {
             <Text class="text-sm font-medium text-foreground">登录保护设置</Text>
             <If when={auth()!.authEnabled}>
               <Field>
-                <FieldLabel><Text>当前密码</Text></FieldLabel>
+                <FieldLabel><Text>关闭登录保护 · 当前密码</Text></FieldLabel>
                 <Input
                   value={authActionPassword()}
                   onChange={({ value }) => { authActionPassword.set(value); if (authActionError()) authActionError.set(""); }}
-                  accessibilityLabel="认证开关当前密码"
+                  accessibilityLabel="登录保护当前密码"
                   masked={true}
                   autoComplete="current-password"
                 />
               </Field>
-              <Button variant="outline" size="sm" loading={authActionBusy()} onPress={() => setAuthEnabled(false)} accessibilityLabel="关闭登录保护" class="self-start">
+              <Button
+                variant="destructive"
+                size="sm"
+                onPress={() => confirmCloseOpen.set(true)}
+                accessibilityLabel="关闭登录保护"
+                class="self-start"
+              >
                 <Text class="text-sm text-current">关闭登录保护</Text>
               </Button>
+              <AlertDialog open={confirmCloseOpen()} onOpenChange={({ open }) => confirmCloseOpen.set(open)}>
+                <AlertDialogContent size="sm">
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>关闭登录保护？</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      关闭后任何访问者都无需密码即可进入工作台。
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction
+                      variant="destructive"
+                      loading={authActionBusy()}
+                      onPress={() => setAuthEnabled(false)}
+                    >
+                      确认关闭
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             </If>
             <If when={!auth()!.authEnabled && auth()!.passwordSet}>
               <Field>
-                <FieldLabel><Text>当前密码</Text></FieldLabel>
+                <FieldLabel><Text>开启登录保护 · 当前密码</Text></FieldLabel>
                 <Input
                   value={authActionPassword()}
                   onChange={({ value }) => { authActionPassword.set(value); if (authActionError()) authActionError.set(""); }}
-                  accessibilityLabel="认证开关当前密码"
+                  accessibilityLabel="登录保护当前密码"
                   masked={true}
                   autoComplete="current-password"
                 />
@@ -441,17 +490,18 @@ function OverviewPanel() {
                 <Input
                   value={authActionPassword()}
                   onChange={({ value }) => { authActionPassword.set(value); if (authActionError()) authActionError.set(""); }}
-                  accessibilityLabel="认证开关管理员密码"
+                  accessibilityLabel="登录保护管理员密码"
                   masked={true}
                   autoComplete="new-password"
                 />
+                <FieldDescription>密码至少 6 位。</FieldDescription>
               </Field>
               <Field>
                 <FieldLabel><Text>确认密码</Text></FieldLabel>
                 <Input
                   value={authActionConfirm()}
                   onChange={({ value }) => { authActionConfirm.set(value); if (authActionError()) authActionError.set(""); }}
-                  accessibilityLabel="认证开关确认密码"
+                  accessibilityLabel="登录保护确认密码"
                   masked={true}
                   autoComplete="new-password"
                 />
@@ -477,8 +527,9 @@ function PluginRow(props: { plugin: PluginStatus }) {
   const capabilities = () => plugin().capabilities;
   const requires = () => plugin().requires;
   const provides = () => plugin().provides;
+  const detailOpen = signal(false);
   return (
-    <View class="gap-3 border-b border-border px-4 py-3 last:border-b-0">
+    <View class="gap-2 border-b border-border px-4 py-3 last:border-b-0">
       <View class="flex-row flex-wrap items-start justify-between gap-3">
         <View class="min-w-[180px] flex-1 gap-1">
           <View class="flex-row flex-wrap items-center gap-2">
@@ -487,8 +538,10 @@ function PluginRow(props: { plugin: PluginStatus }) {
             <Badge variant={stateTone()} presentation="dot">
               {pluginStateLabel(plugin().state)}
             </Badge>
+            <Badge variant={plugin().enabled ? "success" : "secondary"}>
+              {plugin().enabled ? "启用" : "禁用"}
+            </Badge>
           </View>
-          <Text class="truncate font-mono text-xs text-muted-foreground">{plugin().id}</Text>
           <If when={failure()}>
             <View class="flex-row items-start gap-1.5 rounded-(--radius-sm) bg-destructive-soft px-2 py-1.5">
               <Icon icon={CircleAlert} size={14} class="shrink-0 text-destructive" />
@@ -496,56 +549,64 @@ function PluginRow(props: { plugin: PluginStatus }) {
             </View>
           </If>
         </View>
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          <Badge variant={plugin().enabled ? "success" : "secondary"}>
-            {plugin().enabled ? "启用" : "禁用"}
-          </Badge>
-        </View>
+        <Button
+          variant="ghost"
+          size="xs"
+          onPress={() => detailOpen.set(!detailOpen())}
+          accessibilityLabel={detailOpen() ? `收起 ${plugin().name || plugin().id} 技术详情` : `展开 ${plugin().name || plugin().id} 技术详情`}
+        >
+          <Text class="text-xs text-current">{detailOpen() ? "收起详情" : "技术详情"}</Text>
+        </Button>
       </View>
 
-      <View class="flex-row flex-wrap gap-x-5 gap-y-2">
-        <View class="min-w-[200px] flex-1 gap-1">
-          <Text class="text-xs font-medium text-muted-foreground">provides</Text>
-          <If when={provides().length > 0}>
-            <View class="flex-row flex-wrap items-center gap-1">
-              <Each of={provides()} key={(item) => item}>
-                {(item) => <Badge variant="secondary">{item()}</Badge>}
-              </Each>
+      <If when={detailOpen()}>
+        <View class="gap-2 rounded-(--radius-sm) bg-muted px-3 py-2">
+          <Text class="font-mono text-xs text-muted-foreground">{plugin().id}</Text>
+          <View class="flex-row flex-wrap gap-x-5 gap-y-2">
+            <View class="min-w-[200px] flex-1 gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">提供</Text>
+              <If when={provides().length > 0}>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <Each of={provides()} key={(item) => item}>
+                    {(item) => <Badge variant="secondary">{item()}</Badge>}
+                  </Each>
+                </View>
+              </If>
+              <If when={provides().length === 0}>
+                <Text class="text-xs text-muted-foreground">—</Text>
+              </If>
             </View>
-          </If>
-          <If when={provides().length === 0}>
-            <Text class="text-xs text-muted-foreground">—</Text>
-          </If>
-        </View>
-        <View class="min-w-[200px] flex-1 gap-1">
-          <Text class="text-xs font-medium text-muted-foreground">requires</Text>
-          <If when={requires().length > 0}>
-            <View class="flex-row flex-wrap items-center gap-1">
-              <Each of={requires()} key={(item) => item}>
-                {(item) => <Badge variant="outline">{item()}</Badge>}
-              </Each>
+            <View class="min-w-[200px] flex-1 gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">依赖</Text>
+              <If when={requires().length > 0}>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <Each of={requires()} key={(item) => item}>
+                    {(item) => <Badge variant="outline">{item()}</Badge>}
+                  </Each>
+                </View>
+              </If>
+              <If when={requires().length === 0}>
+                <Text class="text-xs text-muted-foreground">—</Text>
+              </If>
             </View>
-          </If>
-          <If when={requires().length === 0}>
-            <Text class="text-xs text-muted-foreground">—</Text>
-          </If>
-        </View>
-        <View class="min-w-[240px] flex-[1.4] gap-1">
-          <Text class="text-xs font-medium text-muted-foreground">
-            capabilities（{capabilities().length}）
-          </Text>
-          <If when={capabilities().length > 0}>
-            <View class="flex-row flex-wrap items-center gap-1">
-              <Each of={capabilities()} key={(item) => item}>
-                {(item) => <Badge variant="info">{item()}</Badge>}
-              </Each>
+            <View class="min-w-[240px] flex-[1.4] gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">
+                能力（{capabilities().length}）
+              </Text>
+              <If when={capabilities().length > 0}>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <Each of={capabilities()} key={(item) => item}>
+                    {(item) => <Badge variant="info">{item()}</Badge>}
+                  </Each>
+                </View>
+              </If>
+              <If when={capabilities().length === 0}>
+                <Text class="text-xs text-muted-foreground">—</Text>
+              </If>
             </View>
-          </If>
-          <If when={capabilities().length === 0}>
-            <Text class="text-xs text-muted-foreground">—</Text>
-          </If>
+          </View>
         </View>
-      </View>
+      </If>
     </View>
   );
 }
@@ -579,14 +640,14 @@ function PluginsPanel() {
     <View class="gap-4">
       <SectionHeading
         title="插件中心"
-        description="查看宿主上报的插件状态、依赖顺序与能力贡献。"
+        description="查看各功能模块的运行状态与依赖关系。"
         badge={<Badge variant="secondary">只读</Badge>}
       />
 
       <Alert variant="default" icon="info" role="none">
-        <AlertTitle>插件启停由宿主决定</AlertTitle>
+        <AlertTitle>模块由系统统一管理</AlertTitle>
         <AlertDescription>
-          当前后端尚未提供启用/禁用接口，这里只展示宿主上报的只读状态。
+          这里只展示各功能模块的当前状态；如需启用或停用模块，请联系管理员调整系统配置。
         </AlertDescription>
       </Alert>
 
@@ -604,8 +665,8 @@ function PluginsPanel() {
 
       <If when={report()}>
         <View class="flex-row flex-wrap gap-2">
-          <StatTile hint="" label="插件总数" value={String(total())} icon={Blocks} />
-          <StatTile hint="" label="启用" value={String(enabledCount())} tone="success" icon={CircleCheck} />
+          <StatTile hint={`含禁用 ${disabledCount()} 个`} label="插件总数" value={String(total())} icon={Blocks} />
+          <StatTile hint="随系统启动" label="启用" value={String(enabledCount())} tone="success" icon={CircleCheck} />
           <StatTile hint="" label="禁用" value={String(disabledCount())} tone="warning" icon={CircleAlert} />
           <StatTile hint="" label="失败" value={String(failedCount())} tone="destructive" icon={CircleAlert} />
         </View>
@@ -618,7 +679,7 @@ function PluginsPanel() {
             <Input
               value={query()}
               onChange={({ value }) => query.set(value)}
-              placeholder="按插件 id 或 name 过滤"
+              placeholder="搜索插件名称"
               accessibilityLabel="搜索插件"
               cleanable={true}
             />
@@ -628,10 +689,10 @@ function PluginsPanel() {
           </Field>
           <View class="gap-1.5">
             <View class="flex-row flex-wrap items-center gap-2">
-              <Text class="text-xs text-muted-foreground">启动顺序 {startupOrder().length} 项</Text>
+              <Text class="text-xs text-muted-foreground">启动顺序（{startupOrder().length} 个启用插件）</Text>
               <If when={startupOrder().length > 0}>
                 <Button variant="ghost" size="xs" onPress={() => startupOpen.set(!startupOpen())} accessibilityLabel={startupOpen() ? "收起启动顺序" : "展开启动顺序"}>
-                  <Text class="text-xs text-current">{startupOpen() ? "收起" : "展开"}</Text>
+                  <Text class="text-xs text-current">{startupOpen() ? "收起顺序" : "展开顺序"}</Text>
                 </Button>
               </If>
             </View>
@@ -656,7 +717,7 @@ function PluginsPanel() {
                 <Icon icon={Plug} size={20} class="text-muted-foreground" />
               </EmptyMedia>
               <EmptyTitle>暂无插件</EmptyTitle>
-              <EmptyDescription>宿主尚未上报任何插件状态。</EmptyDescription>
+              <EmptyDescription>暂无可用模块。</EmptyDescription>
             </EmptyHeader>
             <EmptyContent>
               <Button
@@ -697,7 +758,7 @@ function PluginsPanel() {
             <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2">
               <Text class="text-sm font-medium text-foreground">插件列表</Text>
               <Text class="text-xs text-muted-foreground">
-                共 {total()} 个 · 只读状态由宿主维护
+                共 {total()} 个
               </Text>
             </View>
             <Each of={filtered()} key={(item) => item.id}>
@@ -732,15 +793,15 @@ function schemaDescription(fields: ConfigSchemaField[], key: string): string {
 function configFieldDescription(description: string): string {
   const text = description.trim();
   const map: Record<string, string> = {
-    "Preferred LLM provider id": "首选 LLM Provider 标识",
+    "Preferred LLM provider id": "首选 LLM 服务商",
     "Default generation model": "默认生成模型",
-    "OpenAI-compatible base URL": "OpenAI 兼容的接口地址",
-    "API key for the default LLM provider": "默认 LLM Provider 的 API Key",
-    "Agent chat backend id": "Agent 对话后端标识",
-    "Enable the in-process scheduler": "启用进程内定时调度",
+    "OpenAI-compatible base URL": "OpenAI 兼容接口地址",
+    "API key for the default LLM provider": "服务商 API Key",
+    "Agent chat backend id": "策略问股后端标识",
+    "Enable the in-process scheduler": "启用定时调度",
     "Scheduled analysis interval in minutes": "定时分析间隔（分钟）",
-    "Enable screening endpoints": "启用选股接口",
-    "Allow online FX rate refresh for portfolio snapshots": "允许组合快照在线刷新汇率",
+    "Enable screening endpoints": "启用选股功能",
+    "Allow online FX rate refresh for portfolio snapshots": "允许持仓快照在线刷新汇率",
     "Days of intelligence items kept before retention cleanup": "情报条目保留天数",
     "Require an admin session for protected APIs": "受保护接口需要管理员会话",
     "HTTP listen address": "HTTP 监听地址",
@@ -772,6 +833,7 @@ function SystemConfigPanel() {
   const busy = signal("");
   const exportResult = signal<SystemConfigExport | null>(null);
   const importText = signal("");
+  const showFieldHelp = signal(false);
 
   const fields = (): ConfigSchemaField[] => schema()?.fields ?? config()?.schema?.fields ?? [];
   const items = (): ConfigItem[] => config()?.items ?? [];
@@ -920,7 +982,7 @@ function SystemConfigPanel() {
         <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-sm font-medium text-foreground">配置项</Text>
-            <Badge variant="secondary">版本 {config()!.config_version}</Badge>
+            <Badge variant="secondary">版本 {shortVersion(config()!.config_version)}</Badge>
           </View>
           <If when={items().length === 0}>
             <Text class="text-xs text-muted-foreground">当前没有已保存的系统配置，可在下方新增。</Text>
@@ -962,7 +1024,7 @@ function SystemConfigPanel() {
             <Input
               value={addedKey()}
               onChange={({ value }) => addedKey.set(value)}
-              placeholder="配置键，例如 llm_provider"
+              placeholder="配置项名称，例如 llm_provider（高级）"
               accessibilityLabel="新增配置键"
               class="min-w-[180px] flex-1"
             />
@@ -999,7 +1061,7 @@ function SystemConfigPanel() {
         </View>
 
         <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
-          <Text class="text-sm font-medium text-foreground">导入配置</Text>
+          <Text class="text-sm font-medium text-foreground">从 .env 导入配置</Text>
           <Input
             value={importText()}
             onChange={({ value }) => importText.set(value)}
@@ -1007,7 +1069,7 @@ function SystemConfigPanel() {
             accessibilityLabel="导入配置内容"
           />
           <Button variant="outline" size="sm" loading={busy() === "import"} onPress={doImport} accessibilityLabel="导入系统配置" class="self-start">
-            <Text class="text-sm text-current">导入配置</Text>
+            <Text class="text-sm text-current">导入</Text>
           </Button>
           <If when={exportResult()}>
             <View class="gap-1 border-t border-border pt-3">
@@ -1022,21 +1084,33 @@ function SystemConfigPanel() {
         </View>
 
         <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
-          <Text class="text-sm font-medium text-foreground">配置字段说明</Text>
-          <If when={fields().length === 0}>
-            <Text class="text-xs text-muted-foreground">暂无字段说明。</Text>
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-medium text-foreground">配置字段说明</Text>
+            <Button
+              variant="ghost"
+              size="xs"
+              onPress={() => showFieldHelp.set(!showFieldHelp())}
+              accessibilityLabel={showFieldHelp() ? "收起字段说明" : "展开字段说明"}
+            >
+              <Text class="text-xs text-current">{showFieldHelp() ? "收起" : "展开"}</Text>
+            </Button>
+          </View>
+          <If when={showFieldHelp()}>
+            <If when={fields().length === 0}>
+              <Text class="text-xs text-muted-foreground">暂无字段说明。</Text>
+            </If>
+            <Each of={fields()} key={(field) => field.key}>
+              {(field) => (
+                <View class="flex-row flex-wrap items-baseline gap-2 border-t border-border pt-2">
+                  <Text class="font-mono text-xs font-medium text-foreground">{field().key}</Text>
+                  <Badge variant="secondary">{field().type}</Badge>
+                  <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">
+                    {configFieldDescription(field().description ?? "")}
+                  </Text>
+                </View>
+              )}
+            </Each>
           </If>
-          <Each of={fields()} key={(field) => field.key}>
-            {(field) => (
-              <View class="flex-row flex-wrap items-baseline gap-2 border-t border-border pt-2">
-                <Text class="font-mono text-xs font-medium text-foreground">{field().key}</Text>
-                <Badge variant="secondary">{field().type}</Badge>
-                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">
-                  {configFieldDescription(field().description ?? "")}
-                </Text>
-              </View>
-            )}
-          </Each>
         </View>
       </If>
     </View>
@@ -1046,20 +1120,32 @@ function SystemConfigPanel() {
 function doctorMessage(message: string | null | undefined): string {
   const text = (message ?? "").trim();
   if (!text) return "—";
-  if (text === "SQLite integrity check passed") return "SQLite 完整性检查通过";
-  if (text === "SQLite integrity check failed") return "SQLite 完整性检查失败";
+  if (text === "SQLite integrity check passed") return "数据库完整性检查通过";
+  if (text === "SQLite integrity check failed") return "数据库完整性检查失败";
   const providers = text.match(/^(\d+) provider\(s\) ready$/i);
-  if (providers) return `${providers[1]} 个 LLM 提供商已就绪`;
-  if (text === "no enabled and configured LLM provider") return "未启用或配置可用的 LLM 提供商";
-  if (text === "llm registry is not attached") return "LLM 注册表未挂载";
+  if (providers) return `${providers[1]} 个 LLM 服务可用`;
+  if (text === "no enabled and configured LLM provider") return "尚未配置可用的 LLM 服务商";
+  if (text === "llm registry is not attached") return "LLM 服务未就绪";
   if (text === "no notification channel configured" || text === "no notification channel is configured") {
     return "未配置通知渠道";
   }
   const channels = text.match(/^(\d+) notification channel\(s\) available$/i);
   if (channels) return `${channels[1]} 个通知渠道可用`;
   const symbols = text.match(/^(\d+) watchlist symbol\(s\)$/i);
-  if (symbols) return `${symbols[1]} 只自选股票`;
+  if (symbols) return Number(symbols[1]) === 0 ? "暂无自选股票" : `${symbols[1]} 只自选股票`;
   return text;
+}
+
+function doctorRow(check: { id: string; status: string; message?: string | null }) {
+  const raw = (check.message ?? "").trim();
+  if (check.status === "warn" && /^0 watchlist symbol\(s\)$/i.test(raw)) {
+    return { tone: "secondary" as BadgeVariant, label: "无数据", message: "暂无自选股票" };
+  }
+  return {
+    tone: doctorStatusTone(check.status),
+    label: doctorStatusLabel(check.status),
+    message: doctorMessage(check.message),
+  };
 }
 
 const DOCTOR_CHECK_LABEL: Record<string, string> = {
@@ -1094,6 +1180,7 @@ function SystemOpsPanel() {
   const running = signal(false);
   const runResult = signal<SchedulerRunResult | null>(null);
   const runError = signal("");
+  const storageOpen = signal(false);
 
   const refresh = () => refreshTick.set(refreshTick() + 1);
 
@@ -1148,16 +1235,36 @@ function SystemOpsPanel() {
           <Each of={doctor()!.checks ?? []} key={(check) => check.id}>
             {(check) => (
               <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
-                <Badge variant={doctorStatusTone(check().status)}>{doctorStatusLabel(check().status)}</Badge>
+                <Badge variant={doctorRow(check()).tone}>{doctorRow(check()).label}</Badge>
                 <Text class="w-[104px] text-xs font-medium text-foreground">{doctorCheckLabel(check().id)}</Text>
-                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">{doctorMessage(check().message)}</Text>
+                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">{doctorRow(check()).message}</Text>
               </View>
             )}
           </Each>
           <If when={doctor()!.storage}>
-            <Text class="text-xs text-muted-foreground">
-              存储：{doctor()!.storage?.path || "—"} · 已应用迁移 {doctor()!.storage?.migrations_applied ?? 0} 项 · 完整性 {doctor()!.storage?.integrity_ok ? "通过" : "异常"}
-            </Text>
+            <View class="gap-1 border-t border-border pt-2">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Badge variant={doctor()!.storage?.integrity_ok ? "success" : "destructive"} presentation="dot">
+                  {doctor()!.storage?.integrity_ok ? "数据库正常" : "数据库异常"}
+                </Badge>
+                <Text class="text-xs text-muted-foreground">
+                  版本 {doctor()!.storage?.migrations_applied ?? 0}
+                </Text>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onPress={() => storageOpen.set(!storageOpen())}
+                  accessibilityLabel={storageOpen() ? "收起存储详情" : "展开存储详情"}
+                >
+                  <Text class="text-xs text-current">{storageOpen() ? "收起详情" : "详情"}</Text>
+                </Button>
+              </View>
+              <If when={storageOpen()}>
+                <Text class="font-mono text-xs text-muted-foreground">
+                  {doctor()!.storage?.path || "—"} · 已应用迁移 {doctor()!.storage?.migrations_applied ?? 0} 项 · 完整性 {doctor()!.storage?.integrity_ok ? "通过" : "异常"}
+                </Text>
+              </If>
+            </View>
           </If>
         </View>
       </If>
@@ -1189,7 +1296,7 @@ function SystemOpsPanel() {
           <View class="flex-row flex-wrap gap-3">
             <View class="min-w-[140px] flex-1 gap-0.5">
               <Text class="text-xs text-muted-foreground">调度器</Text>
-              <Text class="font-mono text-sm text-foreground">{scheduler()!.scheduler || "in-process"}</Text>
+              <Text class="font-mono text-sm text-foreground">{scheduler()!.scheduler === "in-process" || !scheduler()!.scheduler ? "进程内" : scheduler()!.scheduler}</Text>
             </View>
             <View class="min-w-[140px] flex-1 gap-0.5">
               <Text class="text-xs text-muted-foreground">间隔</Text>
@@ -1208,13 +1315,14 @@ function SystemOpsPanel() {
             <Text class="text-xs text-destructive">上次错误：{scheduler()!.last_error}</Text>
           </If>
           <View class="flex-row flex-wrap items-center gap-2">
-            <Button size="sm" loading={running()} onPress={runNow} accessibilityLabel="立即运行调度">
-              <Text class="text-sm text-current">立即运行调度</Text>
+            <Button size="sm" loading={running()} onPress={runNow} accessibilityLabel="立即运行一次">
+              <Text class="text-sm text-current">立即运行一次</Text>
             </Button>
             <Button variant="ghost" size="sm" onPress={() => { doctor.refetch(); scheduler.refetch(); }} accessibilityLabel="刷新运维状态">
               <Text class="text-sm text-current">刷新</Text>
             </Button>
           </View>
+          <Text class="text-xs text-muted-foreground">立即运行一次将马上执行一轮定时分析任务。</Text>
           <If when={runError()}>
             <Text class="text-xs text-destructive">{runError()}</Text>
           </If>
@@ -1239,7 +1347,7 @@ function AppearancePanel() {
   return (
     <View class="gap-4">
       <SectionHeading
-        title="外观与语言"
+        title="外观"
         description="外观偏好保存在本机，并立即应用到整个工作台。"
         badge={<Badge variant="secondary">本机偏好</Badge>}
       />
@@ -1263,17 +1371,6 @@ function AppearancePanel() {
           </FieldDescription>
         </Field>
 
-        <View class="h-px bg-border" />
-
-        <Field class="max-w-[360px]">
-          <FieldLabel>
-            <Text>语言</Text>
-          </FieldLabel>
-          <Text class="text-sm text-foreground">简体中文</Text>
-          <FieldDescription>
-            当前版本界面仅提供简体中文，语言切换尚未实现。
-          </FieldDescription>
-        </Field>
       </View>
 
       <Alert variant="default" icon="info" role="none">
@@ -1297,10 +1394,14 @@ const CHANNEL_LABEL: Record<string, string> = {
   webhook: "Webhook",
   serverchan: "Server酱",
   pushplus: "PushPlus",
+  astrbot: "AstrBot",
+  ntfy: "ntfy",
+  gotify: "Gotify",
+  pushover: "Pushover",
 };
 
 function channelLabel(item: { id: string; display_name?: string | null }): string {
-  return item.display_name || CHANNEL_LABEL[item.id] || item.id;
+  return CHANNEL_LABEL[item.id] || item.display_name || item.id;
 }
 
 function NotificationsPanel() {
@@ -1309,25 +1410,33 @@ function NotificationsPanel() {
     fetchNotifyChannels(abort),
   );
   const title = signal("通知测试");
-  const content = signal("这是一条来自 Daily Stock Analysis 的测试通知。");
+  const content = signal("这是一条来自股票智能分析的测试通知。");
   const testing = signal<string | null>(null);
   const result = signal<{
     channel: string;
     ok: boolean;
     summary: string;
     details: string[];
+    technical: string[];
   } | null>(null);
+  const detailOpen = signal(false);
 
   const rows = () => channels()?.channels ?? [];
+  const configuredCount = () => rows().filter((item) => item.configured).length;
 
   const describeResult = (channel: string, response: NotifyTestResult) => {
     const attempts = response.attempts ?? [];
     const details = attempts.map((attempt) => {
-      if (attempt.success) return `${attempt.channel} · 已投递`;
-      const code = attempt.error_code ? ` (${attempt.error_code})` : "";
-      const diagnostics = attempt.diagnostics ? ` · ${attempt.diagnostics}` : "";
-      return `${attempt.channel} · 失败${code}${diagnostics}`;
+      if (attempt.success) return "已投递";
+      return "投递失败";
     });
+    const technical = attempts
+      .filter((attempt) => !attempt.success)
+      .map((attempt) => {
+        const code = attempt.error_code ? ` (${attempt.error_code})` : "";
+        const diagnostics = attempt.diagnostics ? ` · ${attempt.diagnostics}` : "";
+        return `${attempt.channel} · 失败${code}${diagnostics}`;
+      });
     const delivered = Boolean(response.delivered);
     const suppressed = response.suppressed ?? null;
     const summary = delivered
@@ -1337,26 +1446,28 @@ function NotificationsPanel() {
         : attempts.length > 0
           ? "测试通知投递失败"
           : "测试通知未投递";
-    return { channel, ok: delivered, summary, details };
+    return { channel, ok: delivered, summary, details, technical };
   };
 
   const sendTest = async (channel: NotifyChannelInfo) => {
     if (testing()) return;
     testing.set(channel.id);
     result.set(null);
+    detailOpen.set(false);
     try {
       const response = await testNotifyChannel({
         channel: channel.id,
         title: title().trim() || undefined,
         content: content().trim() || undefined,
       });
-      result.set(describeResult(channel.id, response));
+      result.set(describeResult(channelLabel(channel), response));
     } catch (err) {
       result.set({
-        channel: channel.id,
+        channel: channelLabel(channel),
         ok: false,
-        summary: isServiceUnavailable(err) ? "通知服务不可用（HTTP 503）" : "测试通知请求失败",
-        details: [errorMessage(err)],
+        summary: isServiceUnavailable(err) ? "通知服务暂不可用，请稍后重试" : "测试通知请求失败",
+        details: [],
+        technical: [errorMessage(err)],
       });
     } finally {
       testing.set(null);
@@ -1367,7 +1478,7 @@ function NotificationsPanel() {
     <View class="gap-4">
       <SectionHeading
         title="通知渠道"
-        description="查看已注册的通知渠道与配置状态，并向指定渠道发送测试通知。"
+        description="查看已配置的通知渠道并发送测试通知。"
         
       />
 
@@ -1425,11 +1536,27 @@ function NotificationsPanel() {
               {result()!.channel} · {result()!.summary}
             </AlertTitle>
             <AlertDescription>
-              {result()!.details.length > 0
-                ? result()!.details.join("；")
-                : "服务端未返回渠道尝试明细。"}
+              {result()!.details.length > 0 ? result()!.details.join("；") : "测试请求未返回渠道结果。"}
             </AlertDescription>
           </Alert>
+        </If>
+        <If when={result() && result()!.technical.length > 0}>
+          <View class="gap-1">
+            <Button
+              variant="ghost"
+              size="xs"
+              onPress={() => detailOpen.set(!detailOpen())}
+              accessibilityLabel={detailOpen() ? "收起错误详情" : "查看错误详情"}
+              class="self-start"
+            >
+              <Text class="text-xs text-current">{detailOpen() ? "收起详情" : "查看详情"}</Text>
+            </Button>
+            <If when={detailOpen()}>
+              <Text class="select-text font-mono text-xs text-muted-foreground">
+                {result()!.technical.join("；")}
+              </Text>
+            </If>
+          </View>
         </If>
 
         <If when={rows().length === 0}>
@@ -1439,7 +1566,7 @@ function NotificationsPanel() {
                 <Icon icon={Bell} size={20} class="text-muted-foreground" />
               </EmptyMedia>
               <EmptyTitle>暂无通知渠道</EmptyTitle>
-              <EmptyDescription>宿主尚未注册任何通知渠道插件。</EmptyDescription>
+              <EmptyDescription>系统尚未注册任何通知渠道。</EmptyDescription>
             </EmptyHeader>
             <EmptyContent>
               <Button
@@ -1453,6 +1580,14 @@ function NotificationsPanel() {
               </Button>
             </EmptyContent>
           </Empty>
+        </If>
+        <If when={rows().length > 0 && configuredCount() === 0}>
+          <Alert variant="info" icon="info" role="none">
+            <AlertTitle>尚未配置任何通知渠道</AlertTitle>
+            <AlertDescription>
+              请在服务端配置文件中填写渠道凭据（例如邮箱 SMTP 或机器人 Webhook），重启后回到此处刷新即可发送测试通知。
+            </AlertDescription>
+          </Alert>
         </If>
         <If when={rows().length > 0}>
           <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
@@ -1468,6 +1603,9 @@ function NotificationsPanel() {
                         {item().configured ? "已配置" : "未配置"}
                       </Badge>
                     </View>
+                    <If when={!item().configured}>
+                      <Text class="text-xs text-muted-foreground">需在服务端配置该渠道凭据后可用。</Text>
+                    </If>
                   </View>
                   <Button
                     variant="outline"
@@ -1476,6 +1614,7 @@ function NotificationsPanel() {
                     loading={testing() === item().id}
                     disabled={!item().configured || (testing() !== null && testing() !== item().id)}
                     accessibilityLabel={`发送测试 ${channelLabel(item())}`}
+                    tooltip={!item().configured ? <Tooltip>请先配置该渠道</Tooltip> : undefined}
                   >
                     <Text class="text-sm text-current">发送测试</Text>
                   </Button>
@@ -1489,14 +1628,42 @@ function NotificationsPanel() {
   );
 }
 
+function providerDisplayName(value: string | null | undefined): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "—";
+  const map: Record<string, string> = {
+    openai: "OpenAI",
+    anthropic: "Anthropic",
+    gemini: "Gemini",
+    google: "Google",
+    ollama: "Ollama",
+    deepseek: "DeepSeek",
+    qwen: "通义千问",
+    moonshot: "Moonshot",
+    local_cli: "本地 CLI",
+    custom: "自定义",
+  };
+  return map[raw.toLowerCase()] ?? raw;
+}
+
+function llmStatusMessage(message: string | null | undefined): string {
+  const text = (message ?? "").trim();
+  if (!text) return "—";
+  const ready = text.match(/^(\d+) provider\(s\) ready$/i);
+  if (ready) return `${ready[1]} 个 LLM 服务可用`;
+  if (text === "no enabled and configured LLM provider") return "尚未配置可用的 LLM 服务商";
+  return text;
+}
+
 function ModelRow(props: { model: AgentModel }) {
   const model = () => props.model;
+  const modelName = () => model().model || "（未命名模型）";
   return (
     <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 last:border-b-0">
       <View class="min-w-[200px] flex-1 gap-0.5">
         <View class="flex-row flex-wrap items-center gap-2">
-          <Text class="truncate text-sm font-medium text-foreground">{model().model}</Text>
-          <Badge variant="secondary">{model().provider}</Badge>
+          <Text class="truncate text-sm font-medium text-foreground">{modelName()}</Text>
+          <Badge variant="secondary">{providerDisplayName(model().provider)}</Badge>
           <If when={model().is_primary}>
             <Badge variant="success" presentation="dot">主模型</Badge>
           </If>
@@ -1504,12 +1671,9 @@ function ModelRow(props: { model: AgentModel }) {
             <Badge variant="info" presentation="dot">备用</Badge>
           </If>
         </View>
-        <Text class="truncate font-mono text-xs text-muted-foreground">
-          {model().deployment_id} · {model().source}
+        <Text class="truncate text-xs text-muted-foreground">
+          服务商：{providerDisplayName(model().provider)} · 来源：{providerDisplayName(model().source)}
         </Text>
-        <If when={model().api_base}>
-          <Text class="truncate font-mono text-xs text-muted-foreground">{model().api_base}</Text>
-        </If>
       </View>
     </View>
   );
@@ -1519,6 +1683,16 @@ function DataSourceRow(props: { plugin: PluginStatus }) {
   const plugin = () => props.plugin;
   const failure = () => pluginFailureMessage(props.plugin.state);
   const providers = () => plugin().providers ?? [];
+  const providerLabel = (value: string) => {
+    const map: Record<string, string> = {
+      quote: "实时行情",
+      history: "历史行情",
+      news: "资讯",
+      fundamentals: "基本面",
+      intraday: "分时",
+    };
+    return map[value.toLowerCase()] ?? value;
+  };
   return (
     <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 last:border-b-0">
       <View class="min-w-[200px] flex-1 gap-0.5">
@@ -1532,11 +1706,10 @@ function DataSourceRow(props: { plugin: PluginStatus }) {
             {plugin().enabled ? "启用" : "禁用"}
           </Badge>
         </View>
-        <Text class="truncate font-mono text-xs text-muted-foreground">{plugin().id}</Text>
         <If when={providers().length > 0}>
           <View class="flex-row flex-wrap items-center gap-1 pt-0.5">
             <Each of={providers()} key={(item) => item}>
-              {(item) => <Badge variant="outline">{item()}</Badge>}
+              {(item) => <Badge variant="outline">{providerLabel(item())}</Badge>}
             </Each>
           </View>
         </If>
@@ -1570,14 +1743,14 @@ function IntegrationsPanel() {
     <View class="gap-4">
       <SectionHeading
         title="LLM 与数据源"
-        description="查看 LLM 后端状态、可用模型与行情数据源插件状态。"
+        description="查看 LLM 服务状态、可用模型与行情数据源。"
         badge={<Badge variant="secondary">只读</Badge>}
       />
 
       <View class="gap-2">
         <View class="flex-row flex-wrap items-center justify-between gap-2">
           <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
-            LLM 后端
+            LLM 服务
           </Text>
           <Button
             variant="outline"
@@ -1612,9 +1785,7 @@ function IntegrationsPanel() {
           <View class="flex-row flex-wrap items-center justify-between gap-3 rounded-(--radius-md) border border-border bg-card p-4">
             <View class="min-w-[180px] flex-1 gap-1">
               <View class="flex-row flex-wrap items-center gap-2">
-                <Text class="text-sm font-medium text-foreground">
-                  {status()!.backend || "llm-core"}
-                </Text>
+                <Text class="text-sm font-medium text-foreground">LLM 服务</Text>
                 <Badge variant={status()!.available ? "success" : "warning"} presentation="dot">
                   {status()!.available ? "可用" : "未就绪"}
                 </Badge>
@@ -1622,10 +1793,7 @@ function IntegrationsPanel() {
                   <Badge variant="secondary">v{status()!.version}</Badge>
                 </If>
               </View>
-              <Text class="text-xs text-muted-foreground">{status()!.message || "—"}</Text>
-              <If when={status()!.error_code}>
-                <Text class="font-mono text-xs text-warning">{status()!.error_code}</Text>
-              </If>
+              <Text class="text-xs text-muted-foreground">{llmStatusMessage(status()!.message)}</Text>
             </View>
           </View>
         </If>
@@ -1652,7 +1820,7 @@ function IntegrationsPanel() {
             <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
               可用模型
             </Text>
-            <Badge variant="secondary">{modelRows().length} 个模型</Badge>
+            <Text class="text-xs text-muted-foreground">共 {modelRows().length} 个</Text>
           </View>
           <If when={modelRows().length === 0}>
             <Empty class="border border-dashed border-border">
@@ -1661,7 +1829,7 @@ function IntegrationsPanel() {
                   <Icon icon={Database} size={20} class="text-muted-foreground" />
                 </EmptyMedia>
                 <EmptyTitle>暂无 LLM 模型</EmptyTitle>
-                <EmptyDescription>服务端尚未配置任何 LLM Provider 或模型。</EmptyDescription>
+                <EmptyDescription>尚未配置可用的 LLM 服务商或模型，请在「LLM 与数据源」检查配置。</EmptyDescription>
               </EmptyHeader>
             </Empty>
           </If>
@@ -1696,7 +1864,7 @@ function IntegrationsPanel() {
             <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
               数据源插件
             </Text>
-            <Badge variant="secondary">{dataSources().length} 个插件</Badge>
+            <Text class="text-xs text-muted-foreground">共 {dataSources().length} 个</Text>
           </View>
           <If when={dataSources().length === 0}>
             <Empty class="border border-dashed border-border">
@@ -1705,7 +1873,7 @@ function IntegrationsPanel() {
                   <Icon icon={Server} size={20} class="text-muted-foreground" />
                 </EmptyMedia>
                 <EmptyTitle>暂无数据源插件</EmptyTitle>
-                <EmptyDescription>宿主尚未上报任何 market-* 行情或资讯插件。</EmptyDescription>
+                <EmptyDescription>暂无行情或资讯数据源。</EmptyDescription>
               </EmptyHeader>
             </Empty>
           </If>
@@ -1734,7 +1902,7 @@ const LEGACY_KIND_LABEL: Record<string, string> = {
 const IMPORT_KEY_LABEL: Record<string, string> = {
   watchlist: "自选股票",
   settings: "系统设置",
-  llm_provider: "LLM Provider",
+  llm_provider: "LLM 服务商",
   llm_model: "LLM 模型",
   stock_list: "股票列表",
   env_keys: "环境变量键",
@@ -1806,7 +1974,7 @@ function legacyImportMessage(value: string): string {
     return `策略：当前版本未接入自定义策略仓库，导入时将跳过${match ? ` ${match[1]} 个` : ""}策略文件`;
   }
   if (/^strategies:.*skipped/i.test(text)) {
-    return "策略：当前版本暂不支持导入自定义策略，已跳过";
+    return "已跳过自定义策略（暂不支持导入）";
   }
   if (text === "oauth") return "登录凭据";
   if (text === "strategies") return "策略";
@@ -1900,7 +2068,7 @@ function LegacyImportPanel() {
     <View class="gap-4">
       <SectionHeading
         title="旧数据导入"
-        description="从旧版 Python 工作区扫描、校验并导入自选与设置；策略与登录凭据当前仅扫描提示。"
+        description="从旧版 Python 工作区导入自选股票与设置；策略与登录凭据仅检测、不会导入。"
         
       />
 
@@ -1912,7 +2080,7 @@ function LegacyImportPanel() {
           <Input
             value={path()}
             onChange={({ value }) => path.set(value)}
-            placeholder="留空使用服务端默认路径"
+            placeholder="例如 /home/me/stock-analysis 或 .env 路径"
             accessibilityLabel="旧版工作区路径"
             cleanable={true}
           />
@@ -2110,7 +2278,7 @@ function LegacyImportPanel() {
         <Alert variant="info" icon="info" role="none">
           <AlertTitle>导入流程：扫描 → 校验 → 确认导入</AlertTitle>
           <AlertDescription>
-            保持旧版 Python 工作区可读，导入前会先扫描可识别的数据项；应用前请确认校验结果。
+            请先扫描并核对可导入的数据，确认无误后再执行导入。
           </AlertDescription>
         </Alert>
       </If>
@@ -2122,51 +2290,57 @@ function LegacyImportPanel() {
 function AboutPanel() {
   const health = resource(async ({ signal: abort }) => fetchHealth(abort));
   const version = () => health()?.version || "—";
+  const techOpen = signal(false);
   return (
     <View class="gap-4">
-      <SectionHeading
-        title="关于"
-        description="Daily Stock Analysis 的应用信息与实现说明。"
-        badge={<Badge variant="secondary">v{version()}</Badge>}
-      />
       <View class="gap-4 rounded-(--radius-md) border border-border bg-card p-4">
         <View class="flex-row items-center gap-3">
           <View class="size-11 items-center justify-center rounded-(--radius-md) bg-accent">
-            <Icon icon={Gauge} size={22} class="text-accent-foreground" />
+            <Icon icon={Gauge} size={20} class="text-accent-foreground" />
           </View>
           <View class="min-w-0 flex-1 gap-0.5">
-            <Text class="truncate text-base font-semibold text-foreground">Daily Stock Analysis</Text>
-            <Text class="text-xs text-muted-foreground">股票智能分析 · 决策工作台</Text>
+            <Text class="truncate text-base font-semibold text-foreground">股票智能分析</Text>
+            <Text class="text-xs text-muted-foreground">Daily Stock Analysis</Text>
           </View>
         </View>
 
         <View class="flex-row flex-wrap gap-3">
           <View class="min-w-[148px] flex-1 gap-1">
-            <Text class="text-xs text-muted-foreground">应用名</Text>
-            <Text class="text-sm text-foreground">Daily Stock Analysis</Text>
-          </View>
-          <View class="min-w-[148px] flex-1 gap-1">
             <Text class="text-xs text-muted-foreground">版本</Text>
             <Text class="font-mono text-sm text-foreground">{version()}</Text>
           </View>
+          <View class="min-w-[148px] flex-1 gap-1">
+            <Text class="text-xs text-muted-foreground">开源许可</Text>
+            <Text class="text-sm text-foreground">MIT License</Text>
+          </View>
           <View class="min-w-[188px] flex-1 gap-1">
             <Text class="text-xs text-muted-foreground">技术栈</Text>
-            <Text class="text-sm text-foreground">Rust 插件宿主 + NSH 界面</Text>
+            <Text class="text-sm text-foreground">Rust + NSH</Text>
           </View>
         </View>
 
         <View class="h-px bg-border" />
 
         <View class="gap-2">
-          <View class="flex-row items-center gap-2">
-            <Icon icon={Info} size={14} class="text-muted-foreground" />
-            <Text class="text-sm font-medium text-foreground">Rust + NSH 重写说明</Text>
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-row items-center gap-2">
+              <Icon icon={Info} size={14} class="text-muted-foreground" />
+              <Text class="text-sm font-medium text-foreground">技术说明</Text>
+            </View>
+            <Button
+              variant="ghost"
+              size="xs"
+              onPress={() => techOpen.set(!techOpen())}
+              accessibilityLabel={techOpen() ? "收起技术说明" : "展开技术说明"}
+            >
+              <Text class="text-xs text-current">{techOpen() ? "收起" : "展开"}</Text>
+            </Button>
           </View>
-          <Text class="text-sm leading-5 text-muted-foreground">
-            本应用是原 Python 版的 Rust/NSH 重写：业务能力下沉到 Rust 插件宿主，界面由
-            NSH 以 TSX 编写。插件按依赖拓扑启动、隔离故障并向宿主上报状态；界面只通过
-            统一 API 封装访问服务端，不直接读写本地数据库。
-          </Text>
+          <If when={techOpen()}>
+            <Text class="text-sm leading-5 text-muted-foreground">
+              本应用是原 Python 版的 Rust/NSH 重写：业务能力由 Rust 插件提供，界面以 TSX 编写；界面通过统一 API 访问服务端，不直接读写本地数据库。
+            </Text>
+          </If>
         </View>
       </View>
     </View>
@@ -2187,7 +2361,7 @@ const SECTION_GROUPS: { title: string; items: SectionItem[] }[] = [
       { id: "plugins", label: "插件中心", icon: Plug },
       { id: "system-config", label: "系统配置", icon: SlidersHorizontal },
       { id: "system-ops", label: "系统运维", icon: Server },
-      { id: "appearance", label: "外观与语言", icon: Palette },
+      { id: "appearance", label: "外观", icon: Palette },
     ],
   },
   {
@@ -2199,12 +2373,29 @@ const SECTION_GROUPS: { title: string; items: SectionItem[] }[] = [
     ],
   },
   {
-    title: "关于",
+    title: "应用",
     items: [{ id: "about", label: "关于", icon: Info }],
   },
 ];
 
 const ALL_SECTIONS: SectionItem[] = SECTION_GROUPS.flatMap((group) => group.items);
+
+const SECTION_DESCRIPTION: Record<SettingsSection, string> = {
+  overview: "服务运行状态与登录保护设置。",
+  plugins: "查看各功能模块的运行状态与依赖关系。",
+  "system-config": "查看并编辑系统配置，支持校验、保存、导出与导入。",
+  "system-ops": "查看自检诊断与定时调度状态，并手动触发一次分析。",
+  appearance: "外观偏好保存在本机，并立即应用到整个工作台。",
+  notifications: "查看已配置的通知渠道并发送测试通知。",
+  integrations: "查看 LLM 服务状态、可用模型与行情数据源。",
+  "legacy-import": "从旧版 Python 工作区导入自选股票与设置；策略与登录凭据仅检测、不会导入。",
+  about: "应用信息与版本。",
+};
+
+const SECTION_OPTIONS: SelectItem[] = ALL_SECTIONS.map((item) => ({
+  value: item.id,
+  title: item.label,
+}));
 
 function sectionLabel(id: string): string {
   return ALL_SECTIONS.find((item) => item.id === id)?.label ?? id;
@@ -2262,31 +2453,24 @@ export function SettingsPage() {
     <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
       <PageHeader
         title="系统设置"
-        description="系统状态、插件中心、外观语言与应用信息。"
-        
+        description={SECTION_DESCRIPTION[section()]}
       />
 
       <If when={narrow()}>
-        <Tabs
-          value={section()}
-          onChange={({ value }) => section.set(value as SettingsSection)}
-          orientation="horizontal"
-          class="w-full gap-4"
-        >
-          <TabsList variant="outline" size="sm" overflow="scroll" accessibilityLabel="设置分组">
-            <Each of={ALL_SECTIONS} key={(item) => item.id}>
-              {(item) => (
-                <TabsTrigger value={item().id}>
-                  <Icon icon={item().icon} size={14} class="shrink-0" />
-                  <Text class="truncate">{item().label}</Text>
-                </TabsTrigger>
-              )}
-            </Each>
-          </TabsList>
-          <TabsContent value={section()} class="min-w-0 flex-1">
-            <SectionPanel section={section()} />
-          </TabsContent>
-        </Tabs>
+        <View class="w-full gap-4">
+          <Field class="max-w-[280px]">
+            <FieldLabel>
+              <Text>设置分组</Text>
+            </FieldLabel>
+            <Select
+              items={SECTION_OPTIONS}
+              value={section()}
+              onChange={({ value }) => section.set(value as SettingsSection)}
+              accessibilityLabel="设置分组"
+            />
+          </Field>
+          <SectionPanel section={section()} />
+        </View>
       </If>
       <If when={!narrow()}>
         <Tabs

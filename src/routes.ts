@@ -32,6 +32,7 @@ export const ROUTE_SEGMENTS: Record<RouteId, string> = {
   usage: "usage",
   settings: "settings",
   login: "login",
+  // Internal design-system QA page: kept routable for development, off the navigation.
   gallery: "gallery",
 };
 
@@ -129,7 +130,6 @@ export const NAV_SECTIONS: NavSection[] = [
       { id: "data", labelKey: "nav.data", descriptionKey: "nav.data.desc", icon: "database" },
       { id: "usage", labelKey: "nav.usage", descriptionKey: "nav.usage.desc", icon: "gauge" },
       { id: "settings", labelKey: "nav.settings", descriptionKey: "nav.settings.desc", icon: "settings" },
-      { id: "gallery", labelKey: "nav.gallery", descriptionKey: "nav.gallery.desc", icon: "sparkles" },
     ],
   },
 ];

@@ -6,7 +6,6 @@ import {
   ChartColumn,
   Clock,
   Gauge,
-  Info,
   RefreshCw,
 } from "nsh-icon-lucide";
 import {
@@ -88,6 +87,24 @@ function callTypeLabel(value: string): string {
     summary: "摘要",
   };
   return map[value.toLowerCase()] ?? value;
+}
+
+function providerLabel(value: string | null | undefined): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "—";
+  const map: Record<string, string> = {
+    openai: "OpenAI",
+    anthropic: "Anthropic",
+    gemini: "Gemini",
+    google: "Google",
+    ollama: "Ollama",
+    deepseek: "DeepSeek",
+    qwen: "通义千问",
+    moonshot: "Moonshot",
+    local_cli: "本地 CLI",
+    custom: "自定义",
+  };
+  return map[raw.toLowerCase()] ?? raw;
 }
 
 function usageStatusLabel(status: string): string {
@@ -192,7 +209,7 @@ export function UsagePage() {
         <If when={isServiceUnavailable(report.error())}>
           <DisabledAlert
             title="Token 用量不可用"
-            detail="用量统计服务暂时不可用（HTTP 503）。请确认用量统计功能已启用后重试。"
+            detail="用量统计暂不可用，请稍后重试。"
             onRetry={retry}
           />
         </If>
@@ -220,7 +237,7 @@ export function UsagePage() {
               <StatTile
                 label="总调用次数"
                 value={fmtCount(summary()!.total_calls)}
-                hint={`${summary()!.from_date || "—"} ~ ${summary()!.to_date || "—"}`}
+                hint={`${summary()!.from_date || "—"} 至 ${summary()!.to_date || "—"}`}
                 icon={Activity}
               />
               <StatTile
@@ -255,7 +272,7 @@ export function UsagePage() {
 {RANGE_LABEL[range()]}
                   </Text>
                 </View>
-                <Badge variant="secondary">{byModel().length} 个模型</Badge>
+                <Text class="text-xs text-muted-foreground">共 {byModel().length} 个</Text>
               </View>
               <If when={byModel().length === 0}>
                 <Text class="text-xs text-muted-foreground">该时间范围内暂无按模型统计数据。</Text>
@@ -309,7 +326,7 @@ export function UsagePage() {
                       <View class="gap-1 rounded-(--radius-md) border border-border bg-card px-3 py-2">
                         <Text class="text-xs text-muted-foreground">{callTypeLabel(item().call_type)}</Text>
                         <Text class="font-mono text-sm tabular-nums text-foreground">
-                          {fmtCount(item().calls)} 次 · {fmtCount(item().total_tokens)} Tokens
+                          {fmtCount(item().calls)} 次 · {fmtCount(item().total_tokens)} Token
                         </Text>
                       </View>
                     )}
@@ -325,10 +342,9 @@ export function UsagePage() {
                     最近调用
                   </Text>
                   <Text class="truncate text-xs text-muted-foreground">
-                    最新 {RECENT_LIMIT} 条
+                    最近 {RECENT_LIMIT} 条
                   </Text>
                 </View>
-                <Badge variant="secondary">{recentCalls().length} 条</Badge>
               </View>
               <If when={recentCalls().length === 0}>
                 <Text class="text-xs text-muted-foreground">该时间范围内暂无最近调用记录。</Text>
@@ -346,7 +362,7 @@ export function UsagePage() {
                             <Badge variant={statusTone(item().status)}>{usageStatusLabel(item().status)}</Badge>
                           </View>
                           <Text class="truncate text-xs text-muted-foreground">
-                            {item().call_type} · {item().provider ?? "—"}
+                            {callTypeLabel(item().call_type)} · {providerLabel(item().provider)}
                             {item().stock_code ? ` · ${item().stock_code}` : ""}
                           </Text>
                           <View class="flex-row items-center gap-1">
@@ -358,7 +374,7 @@ export function UsagePage() {
                         </View>
                         <View class="items-end gap-0.5">
                           <Text class="font-mono text-sm tabular-nums text-foreground">
-                            {fmtCount(item().total_tokens)} Tokens
+                            {fmtCount(item().total_tokens)} Token
                           </Text>
                           <Text class="text-xs text-muted-foreground">
                             {fmtCount(item().prompt_tokens)} / {fmtCount(item().completion_tokens)} ·{" "}
@@ -375,14 +391,6 @@ export function UsagePage() {
         </If>
       </If>
 
-      <View class="flex-row flex-wrap items-center gap-2">
-        <Badge variant="secondary">用量统计</Badge>
-        <Badge variant="secondary">按日聚合</Badge>
-        <View class="flex-row items-center gap-1">
-          <Icon icon={Info} size={12} class="text-muted-foreground" />
-          <Text class="text-xs text-muted-foreground">用量统计按日聚合，数据来自服务端记录。</Text>
-        </View>
-      </View>
     </Scroll>
   );
 }
