@@ -15,6 +15,7 @@ import {
   History,
   LayoutDashboard,
   ListFilter,
+  LogOut,
   Menu,
   Moon,
   Monitor,
@@ -26,21 +27,29 @@ import {
   Sparkles,
   Sun,
   Wifi,
+  X,
 } from "nsh-icon-lucide";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
   Badge,
-  Input,
   ToggleGroup,
   Tooltip,
   toast,
 } from "nsh-ui";
-import { Button, ToggleGroupItem } from "./components/ui";
+import { Button, ToggleGroupItem, Input } from "./components/ui";
 import brandIcon from "../assets/icon.svg";
 import { ROUTE_TITLES, NAV_SECTIONS, type NavIcon, type RouteId } from "./routes";
 import { mobileNavOpen, navigate, route, setMobileNavOpen, unknownRoute } from "./router";
 import { appearance, setAppearance } from "./store";
 import { fetchAlertRules, fetchHealth, fetchPlugins, type Health, type PluginStatus } from "./api";
-import { pluginStateLabel } from "./format";
+import { fmtClock, pluginStateLabel } from "./format";
 import { openSettingsSection } from "./pages/settings-page";
 import { Contract } from "dsa-native";
 
@@ -89,11 +98,8 @@ function todayLabel(): string {
 
 function clockOf(timestamp: string | null | undefined): string {
   if (!timestamp) return "—";
-  const match = timestamp.match(/T(\d{2}:\d{2})/);
-  if (match) return match[1];
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) return timestamp;
-  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  const result = fmtClock(timestamp);
+  return result === "—" ? timestamp : result;
 }
 
 function formatUptimeSeconds(value: number | undefined): string {
@@ -129,18 +135,23 @@ function runGlobalSearch(raw: string) {
   const needle = raw.trim().toLowerCase();
   if (!needle) return;
   const match = SEARCH_ROUTES.find((entry) =>
-    entry.keys.some((key) => needle.includes(key.toLowerCase())),
+    entry.keys.some((key) => {
+      const lower = key.toLowerCase();
+      return lower === needle || lower.startsWith(needle);
+    }),
   );
   if (match) {
     if (match.route === "settings" && needle.includes("插件")) openSettingsSection("plugins");
     navigate(match.route);
+    searchQuery.set("");
     return;
   }
   toast(`未找到与“${raw.trim()}”匹配的页面`, { kind: "info" });
 }
 
-function SidebarNav() {
+function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
   const active = () => route();
+  const confirmLogout = signal(false);
   const alerts = resource(() => "sidebar-alerts", async (_key, { signal: abort }) => {
     try {
       return await fetchAlertRules({ page_size: 100 }, abort);
@@ -169,7 +180,7 @@ function SidebarNav() {
               <Text class="px-2 pb-1 text-xs font-medium text-muted-foreground">{section().titleKey === "nav.section.research" ? "研究" : section().titleKey === "nav.section.portfolio" ? "组合" : "系统"}</Text>
               <Each of={section().items} key={(item) => item.id}>
                 {(item) => {
-                  const current = () => item().id === active();
+                  const current = () => !unknownRoute() && item().id === active();
                   return (
                     <Button
                       variant="ghost"
@@ -202,20 +213,20 @@ function SidebarNav() {
       </Scroll>
 
       <View class="gap-2 border-t border-sidebar-border p-3">
-        <Button
-          variant="outline"
-          size="sm"
-          onPress={() => {
-            openSettingsSection("plugins");
-            navigate("settings");
-          }}
-          class="w-full justify-start bg-card/70 text-sidebar-foreground"
-        >
-          <Icon icon={Bot} size={16} class="text-current" />
-          <Text class="flex-1 text-left text-sm text-current">插件中心</Text>
-        </Button>
-        <View class="flex-row items-center justify-between px-1">
-          <Text class="text-xs text-muted-foreground">v{health()?.version || NATIVE_SUMMARY.apiVersion}</Text>
+        <If when={props.authEnabled && props.onLogout}>
+          <Button
+            variant="ghost"
+            size="sm"
+            onPress={() => confirmLogout.set(true)}
+            class="w-full justify-start text-sidebar-foreground"
+            accessibilityLabel="退出登录"
+          >
+            <Icon icon={LogOut} size={16} class="text-current" />
+            <Text class="flex-1 text-left text-sm text-current">退出登录</Text>
+          </Button>
+        </If>
+        <View class="flex-row items-center justify-between gap-2 px-1">
+          <Text class="text-xs text-muted-foreground">版本 {health()?.version || NATIVE_SUMMARY.apiVersion}</Text>
           <Badge
             variant={health()?.status === "ok" ? "success" : "secondary"}
             presentation="dot"
@@ -224,6 +235,31 @@ function SidebarNav() {
           </Badge>
         </View>
       </View>
+      <AlertDialog
+        open={confirmLogout()}
+        onOpenChange={({ open, reason }) => {
+          if (!open && reason !== "select") confirmLogout.set(false);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>退出登录？</AlertDialogTitle>
+            <AlertDialogDescription>退出后需要重新输入管理员密码才能进入工作台。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消退出登录">取消</AlertDialogCancel>
+            <AlertDialogAction
+              accessibilityLabel="确认退出登录"
+              onPress={() => {
+                confirmLogout.set(false);
+                props.onLogout?.();
+              }}
+            >
+              <Text class="text-sm text-current">退出登录</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </View>
   );
 }
@@ -240,8 +276,16 @@ function WindowDragArea() {
   return <View class="flex-1" />;
 }
 
-function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
+function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled?: boolean; onLogout?: () => void }) {
   const compact = () => windowSize().width < 1050;
+  const alerts = resource(() => "topbar-alerts", async (_key, { signal: abort }) => {
+    try {
+      return await fetchAlertRules({ page_size: 100 }, abort);
+    } catch {
+      return null;
+    }
+  });
+  const enabledAlerts = () => (alerts()?.items ?? []).filter((rule) => rule.enabled).length;
   return (
     <View class="h-12 shrink-0 flex-row items-center gap-3 border-b border-border bg-background px-3 md:px-4">
       <If when={compact()}>
@@ -252,18 +296,27 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
             history entries of their own and unwind them with history.go on
             close, which races with the router's pushState on navigation. */}
         <If when={mobileNavOpen()}>
-          <View class="fixed inset-0 z-50">
+          <View
+            class="fixed inset-0 z-50"
+            captureKeys={["escape"]}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" || e.key === "escape") setMobileNavOpen(false);
+            }}
+          >
             <View class="absolute inset-0 bg-black/50" onPress={() => setMobileNavOpen(false)} />
             <View
               class="absolute inset-y-0 left-0 w-72 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground shadow-lg"
               role="dialog"
               accessibilityLabel="主导航"
             >
-              <View class="min-h-0 flex-1">
-                <SidebarNav />
+              <View class="flex-row items-center justify-between border-b border-sidebar-border px-3 py-2">
+                <Text class="text-sm font-semibold text-sidebar-foreground">导航</Text>
+                <Button variant="ghost" size="sm" iconOnly accessibilityLabel="关闭导航" onPress={() => setMobileNavOpen(false)}>
+                  <Icon icon={X} size={16} />
+                </Button>
               </View>
-              <View class="p-3">
-                <Button variant="outline" class="w-full" onPress={() => setMobileNavOpen(false)}>关闭</Button>
+              <View class="min-h-0 flex-1">
+                <SidebarNav authEnabled={props.authEnabled} onLogout={props.onLogout} />
               </View>
             </View>
           </View>
@@ -272,7 +325,7 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
 
       <View class="min-w-0 flex-row items-baseline gap-2">
         <Text class="truncate text-base font-semibold text-foreground">
-          {unknownRoute() ? "页面未找到" : ROUTE_TITLES[route()]}
+          {unknownRoute() ? PRODUCT_TITLE : ROUTE_TITLES[route()]}
         </Text>
         <If when={!compact()}>
           <Text class="truncate text-xs text-muted-foreground">{todayLabel()}</Text>
@@ -307,7 +360,11 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
         >
           <Each of={APPEARANCES} key={(item) => item.value}>
             {(item) => (
-              <ToggleGroupItem value={item().value} accessibilityLabel={item().label}>
+              <ToggleGroupItem
+                value={item().value}
+                accessibilityLabel={item().label}
+                tooltip={<Tooltip>{item().label}</Tooltip>}
+              >
                 <Icon icon={item().icon} size={14} />
               </ToggleGroupItem>
             )}
@@ -323,15 +380,22 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
         >
           <Icon icon={RefreshCw} size={16} />
         </Button>
-        <Button
-          variant="ghost"
-          iconOnly
-          accessibilityLabel="通知"
-          tooltip={<Tooltip>通知</Tooltip>}
-          onPress={() => navigate("alerts")}
-        >
-          <Icon icon={BellRing} size={16} />
-        </Button>
+        <View class="relative">
+          <Button
+            variant="ghost"
+            iconOnly
+            accessibilityLabel={enabledAlerts() > 0 ? `通知（${enabledAlerts()} 条启用提醒）` : "通知"}
+            tooltip={<Tooltip>通知</Tooltip>}
+            onPress={() => navigate("alerts")}
+          >
+            <Icon icon={BellRing} size={16} />
+          </Button>
+          <If when={enabledAlerts() > 0}>
+            <Badge variant="warning" class="pointer-events-none absolute -top-1 -right-1 px-1 py-0 text-[10px] tabular-nums">
+              {enabledAlerts()}
+            </Badge>
+          </If>
+        </View>
       </View>
     </View>
   );
@@ -388,7 +452,7 @@ function StatusBar() {
         </Text>
       </View>
       <View class="flex-1" />
-      <Text class="text-xs text-current">Rust Core {NATIVE_SUMMARY.apiVersion} · {NATIVE_SUMMARY.stage}</Text>
+      <Text class="text-xs text-current">服务版本 {NATIVE_SUMMARY.apiVersion}</Text>
     </View>
   );
 }
@@ -401,16 +465,16 @@ export function titleOf(id: RouteId): string {
   return id === "home" ? PRODUCT_TITLE : `${ROUTE_TITLES[id]} · ${PRODUCT_TITLE}`;
 }
 
-export function Shell(props: { onRefresh: () => void; refreshing: boolean; children?: JSX.Element }) {
+export function Shell(props: { onRefresh: () => void; refreshing: boolean; authEnabled?: boolean; onLogout?: () => void; children?: JSX.Element }) {
   const showSidebar = () => windowSize().width >= 1050;
   return (
     <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
       <Head title={titleOf(route())} />
-      <TopBar onRefresh={props.onRefresh} refreshing={props.refreshing} />
+      <TopBar onRefresh={props.onRefresh} refreshing={props.refreshing} authEnabled={props.authEnabled} onLogout={props.onLogout} />
       <View class="flex-1 min-h-0 flex-row">
         <If when={showSidebar()}>
           <View class="w-56 shrink-0 border-r border-sidebar-border bg-sidebar">
-            <SidebarNav />
+            <SidebarNav authEnabled={props.authEnabled} onLogout={props.onLogout} />
           </View>
         </If>
         {props.children}
@@ -442,16 +506,18 @@ export function RightContextPanel() {
   return (
     <>
       <If when={!panelOpen()}>
-        <View class="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-card pt-3 min-[1360px]:flex">
+        <View class="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-card pt-3 min-[1280px]:flex">
           <Button variant="ghost" size="xs" iconOnly onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
             <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
           </Button>
         </View>
       </If>
       <If when={panelOpen()}>
-        <View class="hidden w-80 shrink-0 flex-col border-l border-border bg-card min-[1360px]:flex">
-      <View class="flex-row items-center justify-end border-b border-border px-2 py-1">
+        <View class="hidden w-80 shrink-0 flex-col border-l border-border bg-card min-[1280px]:flex">
+      <View class="flex-row items-center justify-between gap-2 border-b border-border px-3 py-1">
+        <Text class="text-xs font-medium text-muted-foreground">上下文</Text>
         <Button variant="ghost" size="xs" onPress={() => panelOpen.set(false)} accessibilityLabel="收起右侧面板">
+          <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
           <Text class="text-xs text-current">收起</Text>
         </Button>
       </View>
@@ -550,21 +616,20 @@ export function RightContextPanel() {
 
 export function NotFoundPage() {
   return (
-    <Scroll class="flex-1 min-h-0" contentClass="gap-5 p-4 md:p-6">
-      <View class="items-center justify-center gap-4 rounded-(--radius-lg) border border-dashed border-border bg-card px-6 py-16">
-        <View class="size-11 items-center justify-center rounded-full bg-muted">
-          <Icon icon={CircleAlert} size={20} class="text-muted-foreground" />
+    <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
+      <View class="items-center justify-center gap-3 rounded-(--radius-lg) border border-border bg-card px-6 py-10">
+        <Text class="font-mono text-2xl font-semibold text-muted-foreground">404</Text>
+        <Text class="text-base font-semibold text-foreground" role="header" accessibilityLevel={1}>
+          页面未找到
+        </Text>
+        <Text class="max-w-96 text-center text-sm leading-5 text-muted-foreground">
+          你访问的页面不存在或已被移除。可以返回上一页，或从常用入口继续。
+        </Text>
+        <View class="flex-row flex-wrap items-center justify-center gap-2">
+          <Button variant="outline" onPress={() => navigate("home")}>返回今日概览</Button>
+          <Button variant="ghost" onPress={() => navigate("agent")}>策略问股</Button>
+          <Button variant="ghost" onPress={() => navigate("data")}>数据中心</Button>
         </View>
-        <Text class="font-mono text-3xl font-semibold text-muted-foreground">404</Text>
-        <View class="max-w-96 items-center gap-1">
-          <Text class="text-base font-semibold text-foreground" role="header" accessibilityLevel={1}>
-            页面未找到
-          </Text>
-          <Text class="text-center text-sm leading-5 text-muted-foreground">
-            你访问的页面不存在或已被移除，请检查地址或返回今日概览。
-          </Text>
-        </View>
-        <Button onPress={() => navigate("home")}>返回今日概览</Button>
       </View>
     </Scroll>
   );

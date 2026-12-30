@@ -13,6 +13,14 @@ import {
   Alert,
   AlertDescription,
   AlertTitle,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
   Badge,
   Dialog,
   DialogContent,
@@ -23,14 +31,12 @@ import {
   Field,
   FieldError,
   FieldLabel,
-  Input,
-  Select,
   type SelectItem,
-  Switch,
-  Textarea,
+  ToggleGroup,
   toast,
 } from "nsh-ui";
-import { Button } from "../components/ui";
+import { Button, Input, Select, Switch, Textarea, ToggleGroupItem } from "../components/ui";
+import { fmtDateTime } from "../format";
 import {
   A2uiStore,
   A2uiSurface,
@@ -151,6 +157,20 @@ const STRATEGY_CATEGORY_LABEL: Record<string, string> = {
   event: "事件驱动",
 };
 
+function displaySessionId(id: string): string {
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return "已保存";
+  return `会话 ${id}`;
+}
+
+function localizedExportText(text: string, format: "markdown" | "json"): string {
+  if (format === "json") return text;
+  return text
+    .replace(/^## user \((.*?)\)$/gm, (_m, ts: string) => `## 用户（${fmtDateTime(ts)}）`)
+    .replace(/^## assistant \((.*?)\)$/gm, (_m, ts: string) => `## 助手（${fmtDateTime(ts)}）`)
+    .replace(/^(## user)$/gm, "## 用户")
+    .replace(/^(## assistant)$/gm, "## 助手");
+}
+
 function strategyCategoryLabel(value: string | null | undefined): string {
   if (!value) return "";
   return STRATEGY_CATEGORY_LABEL[value.toLowerCase()] ?? value;
@@ -186,11 +206,23 @@ function StrategyCard(props: {
           <View class="w-full flex-row items-center justify-between gap-2">
             <Text class="min-w-0 flex-1 truncate text-sm font-medium text-current">{props.strategy.name}</Text>
             <View class="flex-row items-center gap-1">
-              <Badge variant={props.selected ? "secondary" : custom() ? "warning" : "outline"}>
-                {custom() ? "自定义" : "内置"}
-              </Badge>
-              <If when={props.isDefault}>
-                <Badge variant={props.selected ? "secondary" : "success"} presentation="dot">默认</Badge>
+              <If when={props.selected}>
+                <Text class="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+                  {custom() ? "自定义" : "内置"}
+                </Text>
+              </If>
+              <If when={!props.selected}>
+                <Badge variant={custom() ? "warning" : "outline"}>
+                  {custom() ? "自定义" : "内置"}
+                </Badge>
+              </If>
+              <If when={props.isDefault && props.selected}>
+                <Text class="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+                  默认
+                </Text>
+              </If>
+              <If when={props.isDefault && !props.selected}>
+                <Badge variant="success" presentation="dot">默认</Badge>
               </If>
             </View>
           </View>
@@ -365,6 +397,9 @@ export function AgentPage() {
   const strategyFormError = signal("");
   const savingStrategy = signal(false);
   const deletingStrategy = signal<string | null>(null);
+  const pendingDeleteSession = signal<{ id: string; title: string } | null>(null);
+  const pendingDeleteStrategy = signal<AgentStrategy | null>(null);
+  const streamController = signal<AbortController | null>(null);
   const exportResult = signal<string | null>(null);
   const exportFormat = signal<"markdown" | "json">("markdown");
   const exporting = signal<"markdown" | "json" | "">("");
@@ -476,12 +511,19 @@ export function AgentPage() {
     }
   };
 
-  const removeSession = async (sessionId: string, title: string) => {
+  const removeSession = (sessionId: string, title: string) => {
+    pendingDeleteSession.set({ id: sessionId, title });
+  };
+
+  const doRemoveSession = async () => {
+    const target = pendingDeleteSession();
+    if (!target) return;
     try {
-      await deleteAgentSession(sessionId);
-      if (activeSession() === sessionId) newSession();
+      await deleteAgentSession(target.id);
+      if (activeSession() === target.id) newSession();
+      pendingDeleteSession.set(null);
       refreshSessions();
-      toast("会话已删除", { kind: "success", description: title });
+      toast("会话已删除", { kind: "success", description: target.title });
     } catch (err) {
       toast("删除会话失败", { kind: "error", description: errorMessage(err) });
     }
@@ -495,6 +537,10 @@ export function AgentPage() {
     const explicitYaml = newStrategyYaml().trim();
     if (!name) {
       strategyFormError.set("请输入策略名称");
+      return;
+    }
+    if (/\s/.test(name)) {
+      strategyFormError.set("策略名称不能包含空白字符");
       return;
     }
     const generated = [`name: ${JSON.stringify(name)}`];
@@ -519,13 +565,19 @@ export function AgentPage() {
     }
   };
 
-  const removeStrategy = async (strategy: AgentStrategy) => {
-    if (deletingStrategy()) return;
+  const removeStrategy = (strategy: AgentStrategy) => {
+    pendingDeleteStrategy.set(strategy);
+  };
+
+  const doRemoveStrategy = async () => {
+    const strategy = pendingDeleteStrategy();
+    if (!strategy || deletingStrategy()) return;
     const identifier = strategy.id || strategy.name;
     deletingStrategy.set(identifier);
     try {
       await deleteAgentStrategy(identifier);
       if (selectedStrategyId() === strategy.id) selectedStrategyId.set("");
+      pendingDeleteStrategy.set(null);
       strategies.refetch();
       toast("策略已删除", { kind: "success", description: strategy.name });
     } catch (err) {
@@ -544,7 +596,7 @@ export function AgentPage() {
     exportResult.set(null);
     try {
       const text = await exportAgentSession(sessionId, format);
-      exportResult.set(text || "（空导出内容）");
+      exportResult.set(localizedExportText(text || "", format) || "（空导出内容）");
     } catch (err) {
       const message = errorMessage(err);
       exportError.set(message);
@@ -689,7 +741,10 @@ export function AgentPage() {
     turns.set([...turns(), userTurn, assistantTurn]);
     draft.set("");
     pending.set(true);
+    const controller = new AbortController();
+    streamController.set(controller);
     let finished = false;
+    let stopped = false;
     try {
       if (orchestrateMode()) {
         const response = await orchestrateAgent({
@@ -719,6 +774,7 @@ export function AgentPage() {
             handleStreamEvent(assistantTurn.id, event);
           },
         },
+        controller.signal,
       );
       patchTurn(assistantTurn.id, (item) => {
         if (!item.content && item.tools.length === 0 && !item.a2ui) {
@@ -728,18 +784,33 @@ export function AgentPage() {
       });
       if (finished) refreshSessions();
     } catch (err) {
-      if (isServiceUnavailable(err)) {
-        chatUnavailable.set(true);
-        chatError.set(errorMessage(err));
+      if ((err as { name?: string })?.name === "AbortError" || controller.signal.aborted) {
+        stopped = true;
+        patchTurn(assistantTurn.id, (item) => ({
+          ...item,
+          content: item.content ? `${item.content}\n（已停止生成）` : "已停止生成。",
+          streaming: false,
+        }));
       } else {
-        const message = errorMessage(err);
-        chatError.set(message);
-        toast(orchestrateMode() ? "多角色编排失败" : "发送失败", { kind: "error", description: message });
+        if (isServiceUnavailable(err)) {
+          chatUnavailable.set(true);
+          chatError.set(errorMessage(err));
+        } else {
+          const message = errorMessage(err);
+          chatError.set(message);
+          toast(orchestrateMode() ? "多角色编排失败" : "发送失败", { kind: "error", description: message });
+        }
+        patchTurn(assistantTurn.id, (item) => ({ ...item, streaming: false }));
       }
-      patchTurn(assistantTurn.id, (item) => ({ ...item, streaming: false }));
     } finally {
+      streamController.set(null);
       pending.set(false);
+      if (stopped) refreshSessions();
     }
+  };
+
+  const stopGeneration = () => {
+    streamController()?.abort();
   };
 
   const runBackground = async () => {
@@ -860,6 +931,74 @@ export function AgentPage() {
           <Scroll class="w-[280px] shrink-0" contentClass="gap-4">
             <View class="gap-2">
               <SectionHeading
+                title="历史会话"
+                meta={sessions() ? `${sessionItems().length} 个` : undefined}
+                action={
+                  <Button variant="ghost" size="xs" onPress={newSession} accessibilityLabel="新建会话">
+                    <Icon icon={Plus} size={14} class="text-current" />
+                    <Text class="text-xs text-current">新会话</Text>
+                  </Button>
+                }
+              />
+              <If when={sessions.error()}>
+                <ErrorAlert
+                  title="无法加载会话列表"
+                  error={sessions.error()}
+                  onRetry={() => sessions.refetch()}
+                />
+              </If>
+              <If when={!sessions.error() && (sessions.loading() || !sessions())}>
+                <LoadingCard rows={2} label="正在加载会话" />
+              </If>
+              <If when={!sessions.error() && sessions() && sessionItems().length === 0}>
+                <Text class="text-xs text-muted-foreground">暂无历史会话，发送第一条问题后会出现在这里。</Text>
+              </If>
+              <If when={!sessions.error() && sessionItems().length > 0}>
+                <View class="gap-1.5">
+                  <Each of={sessionItems()} key={(item) => item.session_id}>
+                    {(item) => (
+                      <View
+                        class={`flex-row items-center gap-1 rounded-(--radius-md) border px-1 py-1 ${
+                          activeSession() === item().session_id
+                            ? "border-primary bg-accent"
+                            : "border-border bg-card"
+                        }`}
+                      >
+                        <Button
+                          variant="ghost"
+                          class="h-auto min-w-0 flex-1 justify-start px-2 py-1"
+                          onPress={() => openSession(item().session_id)}
+                          accessibilityLabel={`打开会话 ${item().title}`}
+                        >
+                          <View class="min-w-0 flex-1 items-start gap-0.5">
+                            <Text class="w-full truncate text-sm text-foreground">{item().title}</Text>
+                            <View class="min-w-0 flex-row items-center gap-1">
+                              <Icon icon={Clock} size={11} class="shrink-0 text-muted-foreground" />
+                              <Text class="min-w-0 truncate text-xs text-muted-foreground">
+                                {item().message_count} 条消息
+                                {item().last_active ? ` · ${fmtDateTime(item().last_active)}` : ""}
+                              </Text>
+                            </View>
+                          </View>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          iconOnly
+                          class="shrink-0"
+                          accessibilityLabel={`删除会话 ${item().title}`}
+                          onPress={() => removeSession(item().session_id, item().title)}
+                        >
+                          <Icon icon={Trash2} size={14} class="text-destructive" />
+                        </Button>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </View>
+            <View class="gap-2">
+              <SectionHeading
                 title="分析策略"
                 meta={strategies() ? `${strategyItems().length} 个` : undefined}
                 action={
@@ -902,7 +1041,11 @@ export function AgentPage() {
                         onChange={({ value }) => { newStrategyName.set(value); if (strategyFormError()) strategyFormError.set(""); }}
                         placeholder="例如：我的均线策略"
                         accessibilityLabel="策略名称"
+                        invalid={!!strategyFormError() && (strategyFormError().includes("名称") || strategyFormError().includes("空白"))}
                       />
+                      <If when={strategyFormError() && (strategyFormError().includes("名称") || strategyFormError().includes("空白"))}>
+                        <FieldError>{strategyFormError()}</FieldError>
+                      </If>
                     </Field>
                     <Field class="min-w-0">
                       <FieldLabel><Text>分类</Text></FieldLabel>
@@ -910,6 +1053,7 @@ export function AgentPage() {
                         items={STRATEGY_CATEGORY_ITEMS}
                         value={newStrategyCategory()}
                         onChange={({ value }) => newStrategyCategory.set(value ?? "")}
+                        placeholder="选择分类"
                         accessibilityLabel="策略分类"
                       />
                     </Field>
@@ -918,10 +1062,11 @@ export function AgentPage() {
                       <Textarea
                         value={newStrategyDescription()}
                         onChange={({ value }) => newStrategyDescription.set(value)}
-                        placeholder="用一句话说明策略适用的行情与逻辑"
+                        placeholder="用一句话说明策略适用的行情与逻辑（最多 120 字，超出会在卡片中折叠）"
                         accessibilityLabel="策略说明"
                         size="sm"
                         class="max-h-24"
+                        maxLength={120}
                       />
                     </Field>
                     <Button variant="ghost" size="sm" onPress={() => strategyAdvanced.set(!strategyAdvanced())} accessibilityLabel="高级配置">
@@ -942,7 +1087,7 @@ export function AgentPage() {
                         />
                       </Field>
                     </If>
-                    <If when={strategyFormError()}>
+                    <If when={strategyFormError() && !strategyFormError().includes("名称") && !strategyFormError().includes("空白")}>
                       <FieldError>{strategyFormError()}</FieldError>
                     </If>
                   </View>
@@ -1024,11 +1169,11 @@ export function AgentPage() {
                 <View class="gap-1.5">
                   <Each of={skills()!.skills} key={(item) => item.id}>
                     {(item) => (
-                      <View class="gap-0.5 rounded-(--radius-sm) border border-border bg-card px-2 py-1.5">
-                        <View class="flex-row items-center gap-1.5">
-                          <Text class="text-xs font-medium text-foreground">{item().name}</Text>
+                      <View class="gap-1 rounded-(--radius-md) border border-border bg-card px-3 py-2">
+                        <View class="w-full flex-row items-center justify-between gap-2">
+                          <Text class="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{item().name}</Text>
                           <If when={item().category}>
-                            <Badge variant="secondary">{strategyCategoryLabel(item().category)}</Badge>
+                            <Badge variant="outline">{strategyCategoryLabel(item().category)}</Badge>
                           </If>
                         </View>
                         <If when={item().description}>
@@ -1041,73 +1186,6 @@ export function AgentPage() {
               </If>
             </View>
 
-            <View class="gap-2">
-              <SectionHeading
-                title="历史会话"
-                meta={sessions() ? `${sessionItems().length} 个` : undefined}
-                action={
-                  <Button variant="ghost" size="xs" onPress={newSession} accessibilityLabel="新建会话">
-                    <Icon icon={Plus} size={14} class="text-current" />
-                    <Text class="text-xs text-current">新会话</Text>
-                  </Button>
-                }
-              />
-              <If when={sessions.error()}>
-                <ErrorAlert
-                  title="无法加载会话列表"
-                  error={sessions.error()}
-                  onRetry={() => sessions.refetch()}
-                />
-              </If>
-              <If when={!sessions.error() && (sessions.loading() || !sessions())}>
-                <LoadingCard rows={2} label="正在加载会话" />
-              </If>
-              <If when={!sessions.error() && sessions() && sessionItems().length === 0}>
-                <Text class="text-xs text-muted-foreground">暂无历史会话，发送第一条问题后会出现在这里。</Text>
-              </If>
-              <If when={!sessions.error() && sessionItems().length > 0}>
-                <View class="gap-1.5">
-                  <Each of={sessionItems()} key={(item) => item.session_id}>
-                    {(item) => (
-                      <View
-                        class={`flex-row items-center gap-1 rounded-(--radius-md) border px-1 py-1 ${
-                          activeSession() === item().session_id
-                            ? "border-primary bg-accent"
-                            : "border-border bg-card"
-                        }`}
-                      >
-                        <Button
-                          variant="ghost"
-                          class="h-auto min-w-0 flex-1 justify-start px-2 py-1"
-                          onPress={() => openSession(item().session_id)}
-                          accessibilityLabel={`打开会话 ${item().title}`}
-                        >
-                          <View class="min-w-0 flex-1 items-start gap-0.5">
-                            <Text class="w-full truncate text-sm text-foreground">{item().title}</Text>
-                            <View class="flex-row items-center gap-1">
-                              <Icon icon={Clock} size={11} class="text-muted-foreground" />
-                              <Text class="text-xs text-muted-foreground">
-                                {item().message_count} 条消息
-                                {item().last_active ? ` · ${item().last_active}` : ""}
-                              </Text>
-                            </View>
-                          </View>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          iconOnly
-                          accessibilityLabel={`删除会话 ${item().title}`}
-                          onPress={() => removeSession(item().session_id, item().title)}
-                        >
-                          <Icon icon={Trash2} size={14} class="text-destructive" />
-                        </Button>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              </If>
-            </View>
           </Scroll>
 
           <View class="min-w-0 flex-1 overflow-hidden rounded-(--radius-md) border border-border bg-background">
@@ -1117,47 +1195,49 @@ export function AgentPage() {
                   {selectedStrategyInfo()?.name ?? "策略对话"}
                 </Text>
                 <Text class="truncate text-xs text-muted-foreground">
-                  {activeSession() ? `会话 ${activeSession()}` : "新会话"}
+                  {activeSession() ? displaySessionId(activeSession()!) : "新会话"}
                   {selectedStrategyInfo() ? ` · ${selectedStrategyInfo()?.description}` : ""}
                 </Text>
               </View>
-              <View class="flex-row items-center gap-1">
-                <Button
-                  variant={panelMode() === "chat" ? "default" : "outline"}
+              <View class="flex-row flex-wrap items-center justify-end gap-1">
+                <ToggleGroup
+                  variant="outline"
                   size="xs"
-                  onPress={() => panelMode.set("chat")}
-                  accessibilityLabel="切换到策略对话"
+                  value={[panelMode()]}
+                  onChange={({ value }) => {
+                    const next = value[0];
+                    if (next === "chat" || next === "research") panelMode.set(next);
+                  }}
+                  accessibilityLabel="对话模式"
                 >
-                  <Text class="text-xs text-current">策略对话</Text>
+                  <ToggleGroupItem value="chat" accessibilityLabel="切换到策略对话">
+                    <Text class="text-xs text-current">策略对话</Text>
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="research" accessibilityLabel="切换到深度研究">
+                    <Text class="text-xs text-current">深度研究</Text>
+                  </ToggleGroupItem>
+                </ToggleGroup>
+                <View class="mx-1 h-5 w-px bg-border" />
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={!activeSession()}
+                  onPress={() => doExport("markdown")}
+                  loading={exporting() === "markdown"}
+                  accessibilityLabel="导出会话 Markdown"
+                >
+                  <Text class="text-xs text-current">导出 Markdown</Text>
                 </Button>
                 <Button
-                  variant={panelMode() === "research" ? "default" : "outline"}
+                  variant="outline"
                   size="xs"
-                  onPress={() => panelMode.set("research")}
-                  accessibilityLabel="切换到深度研究"
+                  disabled={!activeSession()}
+                  onPress={() => doExport("json")}
+                  loading={exporting() === "json"}
+                  accessibilityLabel="导出会话 JSON"
                 >
-                  <Text class="text-xs text-current">深度研究</Text>
+                  <Text class="text-xs text-current">导出 JSON</Text>
                 </Button>
-                <If when={activeSession()}>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onPress={() => doExport("markdown")}
-                    loading={exporting() === "markdown"}
-                    accessibilityLabel="导出会话 Markdown"
-                  >
-                    <Text class="text-xs text-current">Markdown</Text>
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onPress={() => doExport("json")}
-                    loading={exporting() === "json"}
-                    accessibilityLabel="导出会话 JSON"
-                  >
-                    <Text class="text-xs text-current">JSON</Text>
-                  </Button>
-                </If>
                 <Button variant="outline" size="xs" onPress={newSession} accessibilityLabel="开始新会话">
                   <Icon icon={Plus} size={14} class="text-current" />
                   <Text class="text-xs text-current">新会话</Text>
@@ -1220,7 +1300,7 @@ export function AgentPage() {
                   </Each>
                 </If>
                 <If when={pending() || background()}>
-                  <View class="flex-row items-center gap-2">
+                  <View class="flex-row items-center gap-2" accessibilityLiveRegion="polite">
                     <Icon icon={Sparkles} size={14} class="text-muted-foreground" />
                     <Text class="text-xs text-muted-foreground">
                       {background() ? "后台任务执行中…" : "策略助手正在分析…"}
@@ -1251,8 +1331,14 @@ export function AgentPage() {
                       placeholder="输入股票代码或问题，例如：分析 600519 的均线趋势"
                       accessibilityLabel="策略问股输入"
                       cleanable={true}
+                      disabled={pending() || background()}
                     />
                   </View>
+                  <If when={pending() && !orchestrateMode()}>
+                    <Button variant="outline" onPress={stopGeneration} accessibilityLabel="停止生成">
+                      <Text class="text-sm text-current">停止</Text>
+                    </Button>
+                  </If>
                   <Button
                     onPress={() => send()}
                     loading={pending()}
@@ -1348,6 +1434,46 @@ export function AgentPage() {
           </View>
         </View>
       </If>
+
+      <AlertDialog
+        open={pendingDeleteSession() !== null}
+        onOpenChange={({ open, reason }) => {
+          if (!open && reason !== "select") pendingDeleteSession.set(null);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除会话「{pendingDeleteSession()?.title ?? ""}」？</AlertDialogTitle>
+            <AlertDialogDescription>会话及其消息记录将被永久删除，无法恢复。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消删除会话">取消</AlertDialogCancel>
+            <AlertDialogAction accessibilityLabel="确认删除会话" onPress={doRemoveSession}>
+              <Text class="text-sm text-current">删除会话</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={pendingDeleteStrategy() !== null}
+        onOpenChange={({ open, reason }) => {
+          if (!open && reason !== "select") pendingDeleteStrategy.set(null);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除策略「{pendingDeleteStrategy()?.name ?? ""}」？</AlertDialogTitle>
+            <AlertDialogDescription>删除后该自定义策略将不可再用，无法恢复。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消删除策略">取消</AlertDialogCancel>
+            <AlertDialogAction accessibilityLabel="确认删除策略" onPress={doRemoveStrategy} loading={!!deletingStrategy()}>
+              <Text class="text-sm text-current">删除策略</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </View>
   );
 }

@@ -1,7 +1,23 @@
 import { expect, open, test } from "nsh/test";
-import { apiBase } from "./src/api";
+import { apiBase, errorMessage } from "./src/api";
+import { fmtDateTime } from "./src/format";
 
 const API = "http://127.0.0.1:8000";
+
+test("formats timestamps in the local timezone", () => {
+  const local = new Date("2026-12-30T12:56:00Z");
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const expected = `${local.getFullYear()}-${pad(local.getMonth() + 1)}-${pad(local.getDate())} ${pad(local.getHours())}:${pad(local.getMinutes())}:00`;
+  expect(fmtDateTime("2026-12-30T12:56:00Z")).toBe(expected);
+  expect(fmtDateTime("2026-12-30")).toBe("2026-12-30");
+});
+
+test("maps backend English errors to readable Chinese", () => {
+  expect(errorMessage(new Error("password must be at least 6 characters"))).toBe("密码至少 6 位");
+  expect(errorMessage(new Error("invalid stock code"))).toBe("股票代码格式无效，请输入如 600519 的代码");
+  expect(errorMessage(new Error("something exploded"))).toBe("操作失败，请稍后重试");
+  expect(errorMessage(new Error("已有中文错误"))).toBe("已有中文错误");
+});
 
 const quote = {
   stock_code: "600519",
@@ -198,17 +214,36 @@ test("switches appearance from the top bar", async () => {
 test("switches workspace tabs", async () => {
   const app = await open("./App.tsx", { width: 1440, height: 900 });
   await app.press("role:tab[决策信号]");
-  await app.waitFor("今日决策信号");
+  await app.waitFor("自选关注");
   await app.press("role:tab[分析任务]");
-  await app.waitFor("查看后端分析任务、执行流程、历史报告，并可触发市场复盘。");
+  await app.waitFor("跟踪分析任务进度、查看历史报告，并可触发市场复盘。");
   await app.press("role:tab[概览]");
   await app.waitFor("重点自选");
+});
+
+test("validates stock codes before creating a home analysis", async () => {
+  let calls = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`POST ${API}/api/v1/analysis/analyze`]: () => {
+        calls += 1;
+        return { body: { query_id: "q-1", message: "ok" } };
+      },
+    }),
+  });
+  await app.type("label:股票代码或名称", "12345!!");
+  await app.press("label:创建分析");
+  await app.waitFor("股票代码格式无效：仅支持字母、数字和 .，最多 16 位");
+  expect(calls).toBe(0);
 });
 
 test("opens the navigation sheet in a narrow window", async () => {
   const app = await open("./App.tsx", { width: 960, height: 720 });
   await app.press("label:打开导航");
-  await app.waitFor("插件中心");
+  await app.waitFor("导航");
+  await app.waitFor("关闭导航");
   await app.press("label:真实持仓");
   await app.waitFor("账户、交易流水、FIFO 成本、风险与券商 CSV 导入。");
   expect(app.texts()).toContain("真实持仓");
@@ -216,7 +251,7 @@ test("opens the navigation sheet in a narrow window", async () => {
 
 test("reads the native contract version from Rust", async () => {
   const app = await open("./App.tsx", { width: 1440, height: 900 });
-  expect(app.texts()).toContain("Rust Core 0.1.0 · phase-2");
+  expect(app.texts()).toContain("服务版本 0.1.0");
 });
 
 test("loads quote and history in the data center", async () => {
@@ -1581,7 +1616,7 @@ test("shows archived evaluation performance and expands a result", async () => {
   await app.waitFor("绩效汇总");
   await app.waitFor("贵州茅台");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
-  expect(text).toContain("66.7%");
+  expect(text).toContain("66.70%");
   expect(text).toContain("共 1 条后验记录");
   await app.press("label:展开后验明细 101");
   await app.waitFor("方向判断");
@@ -1881,6 +1916,8 @@ test("deletes an agent chat session", async () => {
   await app.press("label:策略问股");
   await app.waitFor("宁德时代风险");
   await app.press("label:删除会话 宁德时代风险");
+  await app.waitFor("删除会话「宁德时代风险」？");
+  await app.press("label:确认删除会话");
   await app.waitFor("会话已删除");
   expect(deleted).toBe("sess-2");
 });
@@ -1970,6 +2007,8 @@ test("creates and deletes custom agent strategies", async () => {
   expect((posted as Record<string, unknown> | null)?.name).toBe("新自定义策略");
   expect((posted as Record<string, unknown> | null)?.yaml).toContain("new_custom_strategy");
   await app.press("label:删除策略 我的均线策略");
+  await app.waitFor("删除策略「我的均线策略」？");
+  await app.press("label:确认删除策略");
   await app.waitFor("策略已删除");
   expect(deleted).toBe("my_ma_strategy");
 });
@@ -2513,7 +2552,7 @@ test("shows legacy import scan errors inline", async () => {
   await app.waitFor("旧版工作区路径");
   await app.press("label:扫描旧数据");
   await app.waitFor("扫描失败");
-  expect(app.texts().join(" ")).toContain("legacy import endpoint is not available");
+  expect(app.texts().join(" ")).toContain("操作失败，请稍后重试（not_found）");
 });
 
 // ---------------------------------------------------------------------------
@@ -3181,9 +3220,9 @@ test("Round B: analysis tasks, flow, report markdown and market review", async (
   await app.press("role:tab[分析任务]");
   await app.waitFor("task-1");
   await app.press("label:查看任务 task-1");
-  await app.waitFor("· fetch_quote：completed");
+  await app.waitFor("· fetch_quote：已完成");
   const taskText = app.texts().join(" ").replace(/\s+/g, " ");
-  expect(taskText).toContain("状态：completed");
+  expect(taskText).toContain("状态：已完成");
   expect(taskText).toContain("查看任务报告");
   await app.press("label:查看报告 1");
   await app.waitFor("# 贵州茅台分析");

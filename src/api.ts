@@ -2556,8 +2556,51 @@ export function isServiceUnavailable(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 503 || error.code === "service_unavailable");
 }
 
-export function errorMessage(error: unknown): string {
-  if (error instanceof ApiError) return error.message;
-  if (error instanceof Error) return error.message;
-  return "请求失败";
+const ERROR_TEXT_MAP: { pattern: RegExp; text: string }[] = [
+  { pattern: /password must be at least 6 characters/i, text: "密码至少 6 位" },
+  { pattern: /passwords? do not match|password mismatch/i, text: "两次输入的密码不一致" },
+  { pattern: /invalid credentials/i, text: "账号或密码错误" },
+  { pattern: /invalid stock code/i, text: "股票代码格式无效，请输入如 600519 的代码" },
+  { pattern: /name must not contain whitespace/i, text: "策略名称不能包含空白字符" },
+  { pattern: /strategy name '([^']*)' does not match requested name '([^']*)'/i, text: "策略 YAML 中的 name 与填写的策略名称不一致" },
+  { pattern: /no configured llm provider/i, text: "未配置可用的 LLM provider（请设置 OPENAI_API_KEY、OPENAI_BASE_URL）" },
+  { pattern: /no llm provider configured/i, text: "未配置可用的 LLM provider（请设置 OPENAI_API_KEY、OPENAI_BASE_URL）" },
+  { pattern: /not authenticated|unauthorized/i, text: "登录已失效，请重新登录" },
+  { pattern: /forbidden/i, text: "没有权限执行此操作" },
+];
+
+function translateErrorText(raw: string): string | null {
+  if (/[\u4e00-\u9fff]/.test(raw)) return null;
+  const yaml = raw.match(/invalid yaml:\s*(.*)/i);
+  if (yaml) return `策略 YAML 格式无效：${yaml[1]}`;
+  for (const entry of ERROR_TEXT_MAP) {
+    if (entry.pattern.test(raw)) return entry.text;
+  }
+  return null;
+}
+
+export function errorMessage(error: unknown, detail?: unknown): string {
+  const raw =
+    error instanceof ApiError
+      ? error.message
+      : error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "";
+  if (raw) {
+    const mapped = translateErrorText(raw);
+    if (mapped) return mapped;
+    if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+  }
+  const code =
+    error instanceof ApiError
+      ? error.code && !error.code.startsWith("http_")
+        ? error.code
+        : `HTTP ${error.status}`
+      : error instanceof Error && error.name === "AbortError"
+        ? "已取消"
+        : "";
+  console.error("[api] raw error:", detail ?? error);
+  return code ? `操作失败，请稍后重试（${code}）` : "操作失败，请稍后重试";
 }

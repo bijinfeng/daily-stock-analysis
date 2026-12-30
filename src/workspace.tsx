@@ -21,7 +21,6 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
-  Input,
   Item,
   ItemActions,
   ItemContent,
@@ -38,10 +37,9 @@ import {
   Tabs,
   TabsContent,
   TabsList,
-  TabsTrigger,
   toast,
 } from "nsh-ui";
-import { Button } from "./components/ui";
+import { Button, Input, TabsTrigger } from "./components/ui";
 import {
   analyzeStock,
   errorMessage,
@@ -103,6 +101,7 @@ function QuickAnalysis(props: {
   onQuery: (value: string) => void;
   onSubmit: () => void;
   onPick: (value: string) => void;
+  onViewReport: () => void;
 }) {
   return (
     <Card class="border-border bg-card shadow-none">
@@ -121,6 +120,8 @@ function QuickAnalysis(props: {
               placeholder="例如 600519、AAPL"
               accessibilityLabel="股票代码或名称"
               cleanable={true}
+              maxLength={16}
+              invalid={!!props.error}
             />
           </View>
           <Button onPress={props.onSubmit} loading={props.analyzing} disabled={props.analyzing} accessibilityLabel="创建分析">
@@ -147,6 +148,9 @@ function QuickAnalysis(props: {
                   : ""}
                 {props.result?.summary?.operation_advice || props.result?.message || "已写入分析历史"}
               </Text>
+              <Button variant="ghost" size="xs" class="self-start px-0" onPress={props.onViewReport} accessibilityLabel="查看分析报告">
+                <Text class="text-xs text-success underline">查看报告</Text>
+              </Button>
             </View>
           </View>
         </If>
@@ -164,6 +168,7 @@ function SummaryOverview(props: {
   onOpenAlerts: () => void;
   onOpenData: () => void;
   onOpenHistory: () => void;
+  onRetry: () => void;
 }) {
   return (
     <View class="gap-2">
@@ -172,7 +177,7 @@ function SummaryOverview(props: {
         meta={props.loading ? "正在汇总" : `${props.alertCount} 条启用提醒 · ${props.watchCount} 只自选`}
       />
       <If when={props.error}>
-        <ErrorAlert title="无法加载首页概览" error={props.error} onRetry={() => {}} />
+        <ErrorAlert title="无法加载首页概览" error={props.error} onRetry={props.onRetry} />
       </If>
       <ItemGroup class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
         <Item size="sm" variant="default">
@@ -181,7 +186,7 @@ function SummaryOverview(props: {
           </ItemMedia>
           <ItemContent>
             <ItemTitle>启用中的提醒规则：{props.alertCount} 条</ItemTitle>
-            <ItemDescription>已启用的提醒规则数量。</ItemDescription>
+            <ItemDescription>{props.alertCount > 0 ? `${props.alertCount} 条规则将在触发时通知你。` : "暂无启用中的提醒，可随时创建价格提醒。"}</ItemDescription>
           </ItemContent>
           <ItemActions>
             <Button variant="outline" size="xs" onPress={props.onOpenAlerts}>查看提醒</Button>
@@ -194,7 +199,7 @@ function SummaryOverview(props: {
           </ItemMedia>
           <ItemContent>
             <ItemTitle>自选股票：{props.watchCount} 只</ItemTitle>
-            <ItemDescription>当前关注的自选股票列表。</ItemDescription>
+            <ItemDescription>{props.watchCount > 0 ? `正在关注 ${props.watchCount} 只股票，点击查看最新行情。` : "还没有自选股票，去数据中心添加关注。"}</ItemDescription>
           </ItemContent>
           <ItemActions>
             <Button variant="outline" size="xs" onPress={props.onOpenData}>查看行情</Button>
@@ -207,7 +212,7 @@ function SummaryOverview(props: {
           </ItemMedia>
           <ItemContent>
             <ItemTitle>分析历史：{props.historyCount} 条</ItemTitle>
-            <ItemDescription>最近分析记录保存在后端分析历史中。</ItemDescription>
+            <ItemDescription>{props.historyCount > 0 ? `已保存 ${props.historyCount} 份分析报告，可随时回看。` : "完成一次快速分析后，报告会保存在这里。"}</ItemDescription>
           </ItemContent>
           <ItemActions>
             <Button variant="ghost" size="xs" onPress={props.onOpenHistory}>查看</Button>
@@ -283,9 +288,10 @@ function WatchlistTable(props: {
   error: unknown;
   onRetry: () => void;
   onPick: (code: string) => void;
+  onOpenData: () => void;
 }) {
   return (
-    <View class="gap-2">
+    <View class="min-w-0 gap-2">
       <SectionHeader title="重点自选" meta={`共 ${props.codes.length} 只`} />
       <If when={props.loading}>
         <LoadingCard rows={2} label="正在加载自选列表" />
@@ -294,7 +300,12 @@ function WatchlistTable(props: {
         <ErrorAlert title="无法加载自选列表" error={props.error} onRetry={props.onRetry} />
       </If>
       <If when={!props.loading && !props.error && props.codes.length === 0}>
-        <EmptyState icon={Star} title="还没有自选股票" description="通过后端自选接口添加股票后会显示在这里。" />
+        <EmptyState
+          icon={Star}
+          title="还没有自选股票"
+          description="在数据中心添加自选股票后会显示在这里。"
+          action={<Button variant="outline" size="sm" onPress={props.onOpenData}>去数据中心添加</Button>}
+        />
       </If>
       <If when={!props.loading && !props.error && props.codes.length > 0}>
         <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
@@ -364,12 +375,13 @@ function RecentAnalyses(props: {
   total: number;
   loading: boolean;
   error: unknown;
+  title?: string;
   onRetry: () => void;
   onAnalyze: (code: string) => void;
 }) {
   return (
-    <View class="gap-2">
-      <SectionHeader title="最近分析" meta={`共 ${props.total} 条`} />
+    <View class="min-w-0 gap-2">
+      <SectionHeader title={props.title ?? "最近分析"} meta={`共 ${props.total} 条`} />
       <If when={props.loading}>
         <LoadingCard rows={3} label="正在加载最近分析" />
       </If>
@@ -393,8 +405,10 @@ function RecentAnalyses(props: {
                 </View>
                 <View class="min-w-0 flex-1 gap-0">
                   <Text class="truncate text-sm font-medium text-foreground">
-                    {item().stock_name || item().stock_code}{" "}
-                    <Text class="font-mono text-xs font-normal text-muted-foreground">{item().stock_code}</Text>
+                    {item().stock_name && item().stock_name !== item().stock_code ? item().stock_name : item().stock_code}
+                    <If when={!!item().stock_name && item().stock_name !== item().stock_code}>
+                      <Text class="font-mono text-xs font-normal text-muted-foreground"> {item().stock_code}</Text>
+                    </If>
                   </Text>
                   <Text class="truncate text-xs text-muted-foreground">
                     {item().analysis_summary || item().operation_advice || "已完成"}
@@ -431,6 +445,41 @@ function reportText(report: AnalysisReport | null | undefined, keys: string[]): 
     if (typeof value === "number" || typeof value === "boolean") return String(value);
   }
   return "—";
+}
+
+const TASK_STATUS_LABEL: Record<string, string> = {
+  pending: "排队中",
+  queued: "排队中",
+  running: "运行中",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+  succeeded: "已完成",
+};
+
+const TASK_TYPE_LABEL: Record<string, string> = {
+  analysis: "个股分析",
+  stock_analysis: "个股分析",
+  market_review: "市场复盘",
+  review: "市场复盘",
+  screening: "选股扫描",
+  backtest: "历史回测",
+};
+
+function taskStatusLabel(value: string | null | undefined): string {
+  if (!value) return "未知";
+  return TASK_STATUS_LABEL[value] ?? value;
+}
+
+function taskTypeLabel(value: string | null | undefined): string {
+  if (!value) return "个股分析";
+  return TASK_TYPE_LABEL[value] ?? value;
+}
+
+const STOCK_CODE_RE = /^[0-9A-Za-z.]{1,16}$/;
+
+function validStockCode(value: string): boolean {
+  return STOCK_CODE_RE.test(value);
 }
 
 function taskIdOf(task: { task_id?: string; id?: string }): string {
@@ -545,6 +594,12 @@ export function HomePage(props: {
     const value = props.query.trim();
     if (!value) {
       analyzeError.set("请输入股票代码");
+      toast("请输入股票代码", { kind: "error" });
+      return;
+    }
+    if (!validStockCode(value)) {
+      analyzeError.set("股票代码格式无效：仅支持字母、数字和 .，最多 16 位");
+      toast("股票代码格式无效", { kind: "error", description: "仅支持字母、数字和 .，最多 16 位" });
       return;
     }
     analyzeError.set("");
@@ -553,12 +608,6 @@ export function HomePage(props: {
     try {
       const response = await analyzeStock(value);
       analyzeResult.set(response);
-      const label = response.meta?.stock_name || response.meta?.stock_code || value;
-      toast(`分析完成：${label}`, {
-        kind: "success",
-        description:
-          response.summary?.operation_advice || response.message || "已写入分析历史",
-      });
       refresh();
     } catch (err) {
       const message = isServiceUnavailable(err)
@@ -602,6 +651,7 @@ export function HomePage(props: {
                   onOpenAlerts={props.onOpenAlerts}
                   onOpenData={props.onOpenData}
                   onOpenHistory={() => tab.set("tasks")}
+                  onRetry={() => { history.refetch(); watchlist.refetch(); alerts.refetch(); }}
                 />
 
                 <If when={!watchlist.loading() && !watchlist.error() && codes().length === 0 && !quote.loading()}>
@@ -636,6 +686,11 @@ export function HomePage(props: {
                       onQuery={props.onQuery}
                       onSubmit={submit}
                       onPick={props.onPick}
+                      onViewReport={() => {
+                        const code = analyzeResult()?.meta?.stock_code;
+                        if (code) props.onQuery(code);
+                        props.onOpenAgent();
+                      }}
                     />
                   </View>
                   <If when={codes().length > 0 || watchlist.loading() || watchlist.error()}>
@@ -647,6 +702,7 @@ export function HomePage(props: {
                         error={watchlist.error()}
                         onRetry={() => watchlist.refetch()}
                         onPick={props.onPick}
+                        onOpenData={props.onOpenData}
                       />
                     </View>
                   </If>
@@ -671,10 +727,10 @@ export function HomePage(props: {
             <View class="min-w-0 flex-1">
               <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
                 <Text class="text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>
-                  今日决策信号
+                  自选关注
                 </Text>
                 <Text class="text-sm text-muted-foreground">
-                  当前自选列表来自后端接口；完整决策信号请在「决策信号」页面查看。
+                  管理当前自选股票，点击即可快速发起分析；完整决策信号请在「决策信号」页面查看。
                 </Text>
                 <If when={watchlist.loading() && !watchlist()}>
                   <LoadingCard rows={2} label="正在加载自选列表" />
@@ -683,7 +739,12 @@ export function HomePage(props: {
                   <ErrorAlert title="无法加载自选列表" error={watchlist.error()} onRetry={() => watchlist.refetch()} />
                 </If>
                 <If when={!watchlist.loading() && !watchlist.error() && codes().length === 0}>
-                  <EmptyState icon={Activity} title="暂无自选股票" description="添加自选后可在这里快速发起分析。" />
+                  <EmptyState
+                    icon={Activity}
+                    title="暂无自选股票"
+                    description="在数据中心添加自选股票后，可在这里快速发起分析。"
+                    action={<Button variant="outline" size="sm" onPress={props.onOpenData}>去数据中心添加</Button>}
+                  />
                 </If>
                 <If when={codes().length > 0}>
                   <View class="gap-0 overflow-hidden rounded-(--radius-md) border border-border bg-card">
@@ -714,7 +775,7 @@ export function HomePage(props: {
                       分析任务
                     </Text>
                     <Text class="text-sm text-muted-foreground">
-                      查看后端分析任务、执行流程、历史报告，并可触发市场复盘。
+                      跟踪分析任务进度、查看历史报告，并可触发市场复盘。
                     </Text>
                   </View>
                   <Button variant="outline" size="sm" onPress={() => tasksTick.set(tasksTick() + 1)} accessibilityLabel="刷新分析任务">
@@ -768,9 +829,9 @@ export function HomePage(props: {
                         {(task) => (
                           <View class="flex-row flex-wrap items-center gap-2 border-b border-border px-3 py-2 last:border-b-0">
                             <Badge variant={task().status === "completed" ? "success" : task().status === "failed" ? "destructive" : "info"}>
-                              {task().status || "未知"}
+                              {taskStatusLabel(task().status)}
                             </Badge>
-                            <Text class="w-[128px] truncate text-xs text-foreground">{task().task_type || task().kind || "analysis"}</Text>
+                            <Text class="w-[128px] truncate text-xs text-foreground">{taskTypeLabel(task().task_type || task().kind)}</Text>
                             <Text class="min-w-[140px] flex-1 truncate font-mono text-xs text-muted-foreground">
                               {taskIdOf(task()) || "—"}
                             </Text>
@@ -805,7 +866,7 @@ export function HomePage(props: {
                       </If>
                       <If when={taskStatus()}>
                         <Text class="text-xs text-foreground">
-                          状态：{taskStatus()!.status} · 进度：{taskStatus()!.progress ?? 0}%
+                          状态：{taskStatusLabel(taskStatus()!.status)} · 进度：{taskStatus()!.progress ?? 0}%
                           {taskStatus()!.message ? ` · ${taskStatus()!.message}` : ""}
                         </Text>
                         <If when={taskStatus()!.error}>
@@ -823,7 +884,7 @@ export function HomePage(props: {
                       <If when={taskFlow()}>
                         <Each of={taskFlow()!.steps ?? taskFlow()!.flow ?? []} key={(step, index) => `${index}-${step.step ?? ""}`}>
                           {(step) => (
-                            <Text class="text-xs text-muted-foreground">· {step().step || "步骤"}：{step().status || "未知"}</Text>
+                            <Text class="text-xs text-muted-foreground">· {step().step || "步骤"}：{taskStatusLabel(step().status)}</Text>
                           )}
                         </Each>
                       </If>
@@ -832,8 +893,8 @@ export function HomePage(props: {
                 </View>
 
                 <View class="gap-2">
-                  <SectionHeader title="历史报告" meta={`共 ${historyTotal()} 条`} />
                   <RecentAnalyses
+                    title="历史报告"
                     items={historyItems()}
                     total={historyTotal()}
                     loading={history.loading() && !history()}
@@ -843,20 +904,28 @@ export function HomePage(props: {
                   />
                   <If when={historyItems().length > 0}>
                     <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
-                      <Text class="text-sm font-medium text-foreground">查看完整报告</Text>
+                      <View class="gap-0.5">
+                        <Text class="text-sm font-medium text-foreground">选择报告查看正文</Text>
+                        <Text class="text-xs text-muted-foreground">点击下方报告，查看结构化摘要与 Markdown 原文。</Text>
+                      </View>
                       <View class="flex-row flex-wrap gap-2">
                         <Each of={historyItems()} key={(item) => `${item.id ?? item.query_id}`}>
-                          {(item) => (
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              disabled={item().id === null}
-                              onPress={() => selectedReportId.set(String(item().id ?? item().query_id))}
-                              accessibilityLabel={`查看报告 ${item().id ?? item().query_id}`}
-                            >
-                              <Text class="text-xs text-current">{item().stock_name || item().stock_code} #{item().id ?? item().query_id}</Text>
-                            </Button>
-                          )}
+                          {(item) => {
+                            const label = item().stock_name && item().stock_name !== item().stock_code ? item().stock_name : item().stock_code;
+                            return (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                disabled={item().id === null}
+                                onPress={() => selectedReportId.set(String(item().id ?? item().query_id))}
+                                accessibilityLabel={`查看报告 ${item().id ?? item().query_id}`}
+                              >
+                                <Text class="max-w-[160px] truncate text-xs text-current">
+                                  {label} · {fmtDateTime(item().created_at)}
+                                </Text>
+                              </Button>
+                            );
+                          }}
                         </Each>
                       </View>
                       <If when={selectedReportId()}>
@@ -889,10 +958,10 @@ export function HomePage(props: {
                           </If>
                           <If when={reportMarkdown()}>
                             <Text class="text-xs font-medium text-muted-foreground">Markdown</Text>
-                            <View class="max-h-64 gap-0 overflow-hidden rounded-(--radius-sm) bg-muted p-2">
+                            <View class="max-h-64 min-w-0 gap-0 overflow-hidden rounded-(--radius-sm) bg-muted p-2">
                               <Scroll class="max-h-60" contentClass="gap-0">
                                 <Each of={reportMarkdown()!.content.split("\n")} key={(line, index) => `${index}-${line}`}>
-                                  {(line) => <Text class="select-text font-mono text-xs text-foreground">{line() || " "}</Text>}
+                                  {(line) => <Text class="min-w-0 truncate select-text font-mono text-xs text-foreground">{line() || " "}</Text>}
                                 </Each>
                               </Scroll>
                             </View>

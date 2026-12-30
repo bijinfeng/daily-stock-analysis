@@ -1,6 +1,6 @@
 import { Text, View, mount, resource, signal } from "nsh";
 import { Head } from "nsh/web";
-import { Toaster, toast } from "nsh-ui";
+import { Toaster, setTranslator, toast } from "nsh-ui";
 import { NotFoundPage, Shell, PlaceholderPage } from "./src/chrome";
 import { HomePage } from "./src/workspace";
 import { DataPage } from "./src/data-page";
@@ -134,18 +134,31 @@ function App() {
       <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
         <Head title="登录 · 股票智能分析" />
         {page()}
-        <Toaster class="max-w-sm self-end" offset={{ bottom: 44, right: 16 }} />
+        <Toaster class="max-w-sm self-end" offset={{ top: 56, right: 16, bottom: null }} />
       </View>
     </If>
     <If when={!authScreen()}>
-      <Shell onRefresh={refresh} refreshing={refreshing()}>
+      <Shell onRefresh={refresh} refreshing={refreshing()} authEnabled={auth()?.authEnabled === true && auth()?.loggedIn === true} onLogout={afterLogout}>
         {page()}
-        <Toaster class="max-w-sm self-end" offset={{ bottom: 44, right: 16 }} />
+        <Toaster class="max-w-sm self-end" offset={{ top: 56, right: 16, bottom: null }} />
       </Shell>
     </If>
     </View>
   );
 }
+
+const TRANSLATIONS: Record<string, string> = {
+  clear: "清空",
+  search: "搜索",
+  "no-items": "没有匹配项",
+  close: "关闭",
+  loading: "加载中",
+  cancel: "取消",
+  back: "返回",
+  confirm: "确认",
+  "clear-selection": "清除选择",
+};
+setTranslator((key) => TRANSLATIONS[String(key)] ?? null);
 
 initRouter();
 restorePreferences();

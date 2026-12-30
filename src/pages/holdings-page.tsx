@@ -1,4 +1,4 @@
-import { Scroll, Text, View, resource, signal } from "nsh";
+import { Scroll, Text, View, resource, signal, type ScrollRef } from "nsh";
 import { Icon } from "nsh-icon";
 import {
   Briefcase,
@@ -32,25 +32,19 @@ import {
   FieldDescription,
   FieldError,
   FieldLabel,
-  Input,
-  Select,
-  Switch,
   Tabs,
   TabsContent,
   TabsList,
-  TabsTrigger,
   Table,
   TableBody,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
-  Textarea,
   toast,
   type BadgeVariant,
-  type SelectItem,
-} from "nsh-ui";
-import { Button } from "../components/ui";
+  type SelectItem,} from "nsh-ui";
+import { Button, Input, Select, Switch, TabsTrigger, Textarea } from "../components/ui";
 import {
   analyzePortfolioPosition,
   commitCsvImport,
@@ -112,6 +106,14 @@ const MARKET_ITEMS: SelectItem[] = [
 ];
 const SIDE_LABEL: Record<string, string> = { buy: "买入", sell: "卖出" };
 const MARKET_LABEL: Record<string, string> = { cn: "A 股", hk: "港股", us: "美股" };
+
+function fmtQuantity(value: number): string {
+  if (!Number.isFinite(value)) return "—";
+  if (Math.abs(value - Math.round(value)) < 1e-9) {
+    return Math.round(value).toLocaleString("zh-CN");
+  }
+  return value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+}
 
 /** Base64 of the UTF-8 bytes of `text`, for the CSV JSON import endpoints. */
 function toBase64(text: string): string {
@@ -628,25 +630,29 @@ function PositionRow(props: {
           <Text class="truncate text-xs text-muted-foreground">{MARKET_LABEL[position().market] ?? position().market} · {position().currency}</Text>
         </View>
       </TableCell>
-      <TableCell class="w-[88px] flex-none items-end px-2">
-        <Text class="font-mono text-sm tabular-nums text-foreground">{position().quantity.toFixed(2)}</Text>
+      <TableCell class="w-[88px] flex-none items-end px-2 text-right">
+        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtQuantity(position().quantity)}</Text>
       </TableCell>
-      <TableCell class="w-[92px] flex-none items-end px-2">
+      <TableCell class="w-[92px] flex-none items-end px-2 text-right">
         <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(position().avg_cost)}</Text>
       </TableCell>
-      <TableCell class="w-[92px] flex-none items-end px-2">
-        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(position().last_price)}</Text>
+      <TableCell class="w-[92px] flex-none items-end px-2 text-right">
+        <Text class="font-mono text-sm tabular-nums text-foreground">
+          {position().price_available ? fmtPrice(position().last_price) : "—"}
+        </Text>
       </TableCell>
-      <TableCell class="w-[104px] flex-none items-end px-2">
-        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtAmount(position().market_value_base)}</Text>
+      <TableCell class="w-[104px] flex-none items-end px-2 text-right">
+        <Text class="font-mono text-sm tabular-nums text-foreground">
+          {position().price_available ? fmtAmount(position().market_value_base) : "—"}
+        </Text>
       </TableCell>
-      <TableCell class="w-[112px] flex-none items-end px-2">
+      <TableCell class="w-[112px] flex-none items-end px-2 text-right">
         <SignedNumber
           value={position().price_available ? position().unrealized_pnl_base : null}
           size="sm"
         />
       </TableCell>
-      <TableCell class="w-[104px] flex-none items-end px-2">
+      <TableCell class="w-[104px] flex-none items-end px-2 text-right">
         <SignedNumber value={position().unrealized_pnl_pct} percent={true} size="sm" />
       </TableCell>
       <TableCell class="w-[76px] flex-none items-start px-2">
@@ -682,6 +688,7 @@ function PositionsTab(props: {
   const positions = (): PortfolioPosition[] =>
     snapshot().accounts.flatMap((account) => account.positions);
   const currency = () => snapshot().currency || "CNY";
+  const missingPriceCount = () => positions().filter((position) => !position.price_available).length;
   return (
     <View class="gap-4">
       <View class="flex-row flex-wrap gap-3">
@@ -693,8 +700,8 @@ function PositionsTab(props: {
         />
         <StatTile
           label="总市值"
-          value={fmtAmount(snapshot().total_market_value)}
-          hint={`${snapshot().account_count} 个账户`}
+          value={missingPriceCount() > 0 ? "—" : fmtAmount(snapshot().total_market_value)}
+          hint={missingPriceCount() > 0 ? `${missingPriceCount()} 只持仓缺价 · 总市值暂不完整` : `${snapshot().account_count} 个账户`}
           icon={Briefcase}
         />
         <StatTile
@@ -740,12 +747,12 @@ function PositionsTab(props: {
             <TableHeader>
               <TableRow>
                 <TableHead class="w-[128px] flex-none px-3">股票</TableHead>
-                <TableHead class="w-[88px] flex-none items-end px-2">数量</TableHead>
-                <TableHead class="w-[92px] flex-none items-end px-2">成本</TableHead>
-                <TableHead class="w-[92px] flex-none items-end px-2">现价</TableHead>
-                <TableHead class="w-[104px] flex-none items-end px-2">市值</TableHead>
-                <TableHead class="w-[112px] flex-none items-end px-2">浮盈</TableHead>
-                <TableHead class="w-[104px] flex-none items-end px-2">浮盈%</TableHead>
+                <TableHead class="w-[88px] flex-none items-end px-2 text-right">数量</TableHead>
+                <TableHead class="w-[92px] flex-none items-end px-2 text-right">成本</TableHead>
+                <TableHead class="w-[92px] flex-none items-end px-2 text-right">现价</TableHead>
+                <TableHead class="w-[104px] flex-none items-end px-2 text-right">市值</TableHead>
+                <TableHead class="w-[112px] flex-none items-end px-2 text-right">浮盈</TableHead>
+                <TableHead class="w-[104px] flex-none items-end px-2 text-right">浮盈%</TableHead>
                 <TableHead class="w-[76px] flex-none items-start px-2">估值</TableHead>
                 <TableHead class="w-[76px] flex-none items-start px-2">操作</TableHead>
               </TableRow>
@@ -770,9 +777,11 @@ function PositionsTab(props: {
         <Each of={snapshot().accounts} key={(account) => account.account_id}>
           {(account) => (
             <View class="min-w-[260px] flex-1 gap-2 rounded-(--radius-md) border border-border bg-card p-3">
-              <View class="flex-row flex-wrap items-center justify-between gap-2">
-                <Text class="truncate text-sm font-semibold text-foreground">{account().account_name}</Text>
-                <View class="flex-row items-center gap-1">
+              <View class="flex-row items-center justify-between gap-2">
+                <View class="min-w-0 flex-1">
+                  <Text class="truncate text-sm font-semibold text-foreground" tooltip={account().account_name}>{account().account_name}</Text>
+                </View>
+                <View class="shrink-0 flex-row items-center gap-1">
                   <Badge variant="secondary">{account().base_currency}</Badge>
                   <Button
                     variant="ghost"
@@ -886,19 +895,7 @@ function TradesTab(props: {
 
   return (
     <View class="gap-3">
-      <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
-        <Field class="min-w-[176px] flex-1">
-          <FieldLabel><Text>账户筛选</Text></FieldLabel>
-          <Select
-            items={[{ value: "", title: "全部账户" }, ...props.accounts.map((item) => ({ value: String(item.id), title: item.name }))]}
-            value={props.accountId === null ? "" : String(props.accountId)}
-            onChange={({ value }) => {
-              props.onAccount(value ? Number(value) : null);
-              page.set(1);
-            }}
-            accessibilityLabel="筛选交易账户"
-          />
-        </Field>
+      <View class="flex-row flex-wrap items-center justify-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
         <Button variant="outline" onPress={props.onRefresh} loading={trades.loading()} accessibilityLabel="刷新交易记录">
           <Icon icon={RefreshCw} size={16} class="text-current" />
           <Text class="text-sm text-current">刷新</Text>
@@ -939,9 +936,9 @@ function TradesTab(props: {
                 <TableHead class="w-[120px] flex-none px-3">日期</TableHead>
                 <TableHead class="w-[112px] flex-none px-2">股票</TableHead>
                 <TableHead class="w-[72px] flex-none px-2">方向</TableHead>
-                <TableHead class="w-[92px] flex-none items-end px-2">数量</TableHead>
-                <TableHead class="w-[92px] flex-none items-end px-2">价格</TableHead>
-                <TableHead class="w-[96px] flex-none items-end px-2">费用</TableHead>
+                <TableHead class="w-[92px] flex-none items-end px-2 text-right">数量</TableHead>
+                <TableHead class="w-[92px] flex-none items-end px-2 text-right">价格</TableHead>
+                <TableHead class="w-[96px] flex-none items-end px-2 text-right">费用</TableHead>
                 <TableHead class="w-[120px] flex-none px-2">账户</TableHead>
                 <TableHead class="w-[56px] flex-none items-end px-1" />
               </TableRow>
@@ -957,17 +954,17 @@ function TradesTab(props: {
                       <Text class="truncate text-sm font-medium text-foreground">{trade().symbol}</Text>
                     </TableCell>
                     <TableCell class="w-[72px] flex-none px-2">
-                      <Badge variant={trade().side === "buy" ? "success" : "destructive"}>
+                      <Badge variant={trade().side === "buy" ? "destructive" : "success"}>
                         {SIDE_LABEL[trade().side] ?? trade().side}
                       </Badge>
                     </TableCell>
-                    <TableCell class="w-[92px] flex-none items-end px-2">
-                      <Text class="font-mono text-sm tabular-nums text-foreground">{trade().quantity.toFixed(0)}</Text>
+                    <TableCell class="w-[92px] flex-none items-end px-2 text-right">
+                      <Text class="font-mono text-sm tabular-nums text-foreground">{fmtQuantity(trade().quantity)}</Text>
                     </TableCell>
-                    <TableCell class="w-[92px] flex-none items-end px-2">
+                    <TableCell class="w-[92px] flex-none items-end px-2 text-right">
                       <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(trade().price)}</Text>
                     </TableCell>
-                    <TableCell class="w-[96px] flex-none items-end px-2">
+                    <TableCell class="w-[96px] flex-none items-end px-2 text-right">
                       <Text class="font-mono text-xs tabular-nums text-muted-foreground">
                         {fmtPrice(trade().fee + trade().tax)}
                       </Text>
@@ -1209,7 +1206,7 @@ function ImportTab(props: {
             class="max-h-48"
           />
           <FieldDescription>
-            解析与提交都在内存中完成；提交后按 dedup_hash 去重，同一条导入两次不会重复入账。
+            解析与提交都在内存中完成；同一笔交易重复导入不会重复入账。
           </FieldDescription>
         </Field>
         <If when={error()}>
@@ -1255,9 +1252,9 @@ function ImportTab(props: {
                   <TableHead class="w-[110px] flex-none px-3">日期</TableHead>
                   <TableHead class="w-[110px] flex-none px-2">股票</TableHead>
                   <TableHead class="w-[70px] flex-none px-2">方向</TableHead>
-                  <TableHead class="w-[90px] flex-none items-end px-2">数量</TableHead>
-                  <TableHead class="w-[90px] flex-none items-end px-2">价格</TableHead>
-                  <TableHead class="w-[96px] flex-none items-end px-2">费用</TableHead>
+                  <TableHead class="w-[90px] flex-none items-end px-2 text-right">数量</TableHead>
+                  <TableHead class="w-[90px] flex-none items-end px-2 text-right">价格</TableHead>
+                  <TableHead class="w-[96px] flex-none items-end px-2 text-right">费用</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1271,17 +1268,17 @@ function ImportTab(props: {
                         <Text class="truncate text-sm text-foreground">{record().symbol}</Text>
                       </TableCell>
                       <TableCell class="w-[70px] flex-none px-2">
-                        <Badge variant={record().side === "buy" ? "success" : "destructive"}>
+                        <Badge variant={record().side === "buy" ? "destructive" : "success"}>
                           {SIDE_LABEL[record().side] ?? record().side}
                         </Badge>
                       </TableCell>
-                      <TableCell class="w-[90px] flex-none items-end px-2">
-                        <Text class="font-mono text-sm tabular-nums text-foreground">{record().quantity.toFixed(0)}</Text>
+                      <TableCell class="w-[90px] flex-none items-end px-2 text-right">
+                        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtQuantity(record().quantity)}</Text>
                       </TableCell>
-                      <TableCell class="w-[90px] flex-none items-end px-2">
+                      <TableCell class="w-[90px] flex-none items-end px-2 text-right">
                         <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(record().price)}</Text>
                       </TableCell>
-                      <TableCell class="w-[96px] flex-none items-end px-2">
+                      <TableCell class="w-[96px] flex-none items-end px-2 text-right">
                         <Text class="font-mono text-xs tabular-nums text-muted-foreground">
                           {fmtPrice(record().fee + record().tax)}
                         </Text>
@@ -1434,8 +1431,9 @@ export function HoldingsPage() {
     return null;
   };
 
+  const scrollRef = signal<ScrollRef | null>(null);
   return (
-    <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
+    <Scroll ref={scrollRef} class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
       <PageHeader
         title="真实持仓"
         description="账户、交易流水、FIFO 成本、风险与券商 CSV 导入。"
@@ -1513,7 +1511,7 @@ export function HoldingsPage() {
         </If>
       </View>
 
-      <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
+      <Tabs value={tab()} onChange={({ value }) => { tab.set(value); scrollRef()?.scrollTo({ y: 0, animated: false }); }} class="min-h-0">
         <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
           <TabsList variant="line" size="sm" accessibilityLabel="持仓视图">
             <TabsTrigger value="positions">持仓与风险</TabsTrigger>
