@@ -1,6 +1,8 @@
 //! System configuration, diagnostics and scheduler routes.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +27,183 @@ use serde_json::{json, Value};
 
 static SCHEDULER_RUNNING: AtomicBool = AtomicBool::new(false);
 static SCHEDULER_LAST_RUN: Mutex<Option<String>> = Mutex::new(None);
+
+/// System-config view of the in-process scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerSettings {
+    pub enabled: bool,
+    pub interval_minutes: i64,
+}
+
+/// Reads `scheduler_enabled` (default false) and `scheduler_interval_minutes`
+/// (default 60, clamped to at least 1) from the persisted system config.
+pub fn scheduler_settings(db: &Database) -> SchedulerSettings {
+    let values = load_system_config(db);
+    let enabled = values
+        .get("scheduler_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let interval_minutes = values
+        .get("scheduler_interval_minutes")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .unwrap_or(60);
+    SchedulerSettings {
+        enabled,
+        interval_minutes,
+    }
+}
+
+/// One scheduled job: runs a full cycle and returns its JSON stats report.
+pub type SchedulerJob = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync,
+>;
+
+pub struct SchedulerBusy;
+
+pub struct SchedulerRunReport {
+    pub task_id: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub stats: Value,
+    pub error: Option<String>,
+}
+
+/// Shared handle for the real in-process scheduler, inserted into `ApiState`
+/// extensions by the server composition. Tracks run state, last stats and the
+/// next scheduled tick, and exposes a wake channel so config updates take
+/// effect without restarting the server.
+pub struct Scheduler {
+    job: SchedulerJob,
+    running: AtomicBool,
+    last_run_at: Mutex<Option<String>>,
+    last_finished_at: Mutex<Option<String>>,
+    last_stats: Mutex<Option<Value>>,
+    last_error: Mutex<Option<String>>,
+    next_run_at: Mutex<Option<String>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    wake_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Scheduler {
+    pub fn new(job: SchedulerJob) -> Arc<Self> {
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (wake_tx, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(Self {
+            job,
+            running: AtomicBool::new(false),
+            last_run_at: Mutex::new(None),
+            last_finished_at: Mutex::new(None),
+            last_stats: Mutex::new(None),
+            last_error: Mutex::new(None),
+            next_run_at: Mutex::new(None),
+            shutdown_tx,
+            wake_tx,
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Wakes the scheduler loop so a config change takes effect immediately.
+    pub fn wake(&self) {
+        let next = self.wake_tx.borrow().wrapping_add(1);
+        let _ = self.wake_tx.send(next);
+    }
+
+    pub fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.wake_tx.subscribe()
+    }
+
+    pub fn set_next_run_at(&self, value: Option<String>) {
+        if let Ok(mut guard) = self.next_run_at.lock() {
+            *guard = value;
+        }
+    }
+
+    pub fn status(&self, enabled: bool, interval_minutes: i64) -> Value {
+        let interval = interval_minutes.max(1);
+        let last_run_at = self.last_run_at.lock().ok().and_then(|guard| guard.clone());
+        let last_finished_at = self
+            .last_finished_at
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let last_stats = self.last_stats.lock().ok().and_then(|guard| guard.clone());
+        let last_error = self.last_error.lock().ok().and_then(|guard| guard.clone());
+        let next_run_at = if enabled {
+            self.next_run_at
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .or_else(|| {
+                    let last = last_run_at.as_deref()?;
+                    chrono::DateTime::parse_from_rfc3339(last).ok().map(|stamp| {
+                        (stamp + chrono::Duration::minutes(interval)).to_rfc3339()
+                    })
+                })
+        } else {
+            None
+        };
+        json!({
+            "running": self.is_running(),
+            "enabled": enabled,
+            "scheduler": "in-process",
+            "interval_minutes": interval,
+            "last_run_at": last_run_at,
+            "last_finished_at": last_finished_at,
+            "next_run_at": next_run_at,
+            "stats": last_stats,
+            "last_error": last_error,
+        })
+    }
+
+    /// Runs one full cycle, rejecting concurrent runs with `SchedulerBusy`.
+    pub async fn run_now(&self) -> Result<SchedulerRunReport, SchedulerBusy> {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err(SchedulerBusy);
+        }
+        let started_at = now_utc();
+        if let Ok(mut guard) = self.last_run_at.lock() {
+            *guard = Some(started_at.clone());
+        }
+        let (stats, error) = match (self.job)().await {
+            Ok(stats) => (stats, None),
+            Err(err) => (Value::Null, Some(err)),
+        };
+        let finished_at = now_utc();
+        if let Ok(mut guard) = self.last_finished_at.lock() {
+            *guard = Some(finished_at.clone());
+        }
+        if let Ok(mut guard) = self.last_stats.lock() {
+            *guard = Some(stats.clone());
+        }
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = error.clone();
+        }
+        self.running.store(false, Ordering::SeqCst);
+        Ok(SchedulerRunReport {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            started_at,
+            finished_at,
+            stats,
+            error,
+        })
+    }
+}
 
 fn database(state: &ApiState) -> Result<Arc<Database>, ApiError> {
     state
@@ -313,6 +492,9 @@ async fn update_config(
             .into_response());
     }
     save_system_config(&db, &values).map_err(storage_error)?;
+    if let Some(scheduler) = state.extension::<Scheduler>() {
+        scheduler.wake();
+    }
     let next = config_version(&values);
     Ok(Json(json!({
         "config_version": next,
@@ -443,6 +625,9 @@ async fn import_config(
             .into_response());
     }
     save_system_config(&db, &values).map_err(storage_error)?;
+    if let Some(scheduler) = state.extension::<Scheduler>() {
+        scheduler.wake();
+    }
     Ok(Json(json!({
         "config_version": config_version(&values),
         "imported_count": imported_count,
@@ -791,40 +976,62 @@ async fn doctor(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiEr
 
 async fn scheduler_status(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
     let db = database(&state)?;
-    let values = load_system_config(&db);
-    let enabled = values
-        .get("scheduler_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let interval = values
-        .get("scheduler_interval_minutes")
-        .and_then(Value::as_i64)
-        .unwrap_or(60);
+    let settings = scheduler_settings(&db);
+    if let Some(scheduler) = state.extension::<Scheduler>() {
+        return Ok(Json(scheduler.status(settings.enabled, settings.interval_minutes)));
+    }
     let last_run = SCHEDULER_LAST_RUN
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
     Ok(Json(json!({
         "running": SCHEDULER_RUNNING.load(Ordering::SeqCst),
-        "enabled": enabled,
+        "enabled": settings.enabled,
         "scheduler": "in-process",
-        "interval_minutes": interval,
+        "interval_minutes": settings.interval_minutes,
         "last_run_at": last_run,
+        "last_finished_at": null,
         "next_run_at": null,
+        "stats": null,
+        "last_error": null,
     })))
 }
 
-async fn scheduler_run_now(State(_state): State<Arc<ApiState>>) -> Response {
+fn scheduler_busy_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "scheduler_busy",
+            "message": "A scheduled analysis is already running",
+            "reason": "analysis_already_running",
+        })),
+    )
+        .into_response()
+}
+
+async fn scheduler_run_now(State(state): State<Arc<ApiState>>) -> Response {
+    if let Some(scheduler) = state.extension::<Scheduler>() {
+        return match scheduler.run_now().await {
+            Err(_) => scheduler_busy_response(),
+            Ok(report) => Json(json!({
+                "accepted": true,
+                "task_id": report.task_id,
+                "started_at": report.started_at,
+                "finished_at": report.finished_at,
+                "message": if report.error.is_some() {
+                    "scheduled run failed"
+                } else {
+                    "scheduled run completed"
+                },
+                "stats": report.stats,
+                "error": report.error,
+                "running": scheduler.is_running(),
+            }))
+            .into_response(),
+        };
+    }
     if SCHEDULER_RUNNING.swap(true, Ordering::SeqCst) {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "scheduler_busy",
-                "message": "A scheduled analysis is already running",
-                "reason": "analysis_already_running",
-            })),
-        )
-            .into_response();
+        return scheduler_busy_response();
     }
     let started_at = now_utc();
     if let Ok(mut last) = SCHEDULER_LAST_RUN.lock() {
@@ -1028,5 +1235,122 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(accepted["accepted"], true);
+    }
+
+    #[tokio::test]
+    async fn scheduler_extension_runs_job_and_reports_state() {
+        let state = state();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_job = calls.clone();
+        let job: SchedulerJob = Arc::new(move || {
+            let calls = calls_for_job.clone();
+            Box::pin(async move {
+                let count = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(json!({"loaded": count}))
+            })
+        });
+        let scheduler = Scheduler::new(job);
+        state.extensions.insert_arc(scheduler.clone());
+
+        let (status, initial) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/system/scheduler/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(initial["enabled"], false);
+        assert_eq!(initial["running"], false);
+        assert!(initial["last_run_at"].is_null());
+        assert!(initial["next_run_at"].is_null());
+
+        let (status, accepted) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/scheduler/run-now",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert_eq!(accepted["accepted"], true);
+        assert_eq!(accepted["stats"]["loaded"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let (status, after) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/system/scheduler/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(after["running"], false);
+        assert_eq!(after["stats"]["loaded"], 1);
+        assert!(after["last_run_at"].is_string());
+        assert!(after["last_finished_at"].is_string());
+
+        let wake = scheduler.subscribe_wake();
+        let (status, _) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({
+                "items": [
+                    {"key": "scheduler_enabled", "value": true},
+                    {"key": "scheduler_interval_minutes", "value": 5}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(wake.has_changed().unwrap());
+
+        let (status, enabled) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/system/scheduler/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(enabled["enabled"], true);
+        assert_eq!(enabled["interval_minutes"], 5);
+        assert!(enabled["next_run_at"].is_string());
+
+        // A slow job makes a concurrent run-now report 409 busy.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_for_job = release.clone();
+        let slow_job: SchedulerJob = Arc::new(move || {
+            let release = release_for_job.clone();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(json!({"slow": true}))
+            })
+        });
+        state.extensions.insert_arc(Scheduler::new(slow_job));
+        let busy_state = state.clone();
+        let first = tokio::spawn(async move {
+            call(
+                busy_state,
+                "POST",
+                "/api/v1/system/scheduler/run-now",
+                None,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let (status, busy) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/scheduler/run-now",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(busy["error"], "scheduler_busy");
+        release.notify_waiters();
+        let (status, _) = first.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
     }
 }

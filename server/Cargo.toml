@@ -140,6 +140,7 @@ agent-core = ["dep:agent-core"]
 
 [dependencies]
 axum.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 dsa-plugin-api = { path = "../crates/dsa-plugin-api" }
 dsa-plugin-host = { path = "../crates/dsa-plugin-host" }
@@ -237,6 +238,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+dsa-service-config = { path = "../crates/dsa-service-config" }
 http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true

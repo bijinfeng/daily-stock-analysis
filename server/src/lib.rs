@@ -1,5 +1,6 @@
 //! Shared server composition for desktop (in-process) and standalone Web deployment.
 
+pub mod alert_worker;
 pub mod llm;
 pub mod notify;
 
@@ -457,6 +458,7 @@ fn api_state(
     let database = portfolio
         .as_ref()
         .map(|service| service.db.clone())
+        .or_else(|| alerts.as_ref().map(|service| service.db.clone()))
         .or_else(|| screening.as_ref().map(|service| service.database.clone()));
     if let Some(database) = database {
         state.extensions.insert_arc(database.clone());
@@ -464,6 +466,16 @@ fn api_state(
         state
             .extensions
             .insert(agent_core::AgentService::new(database));
+    }
+    if let Some(alerts) = alerts.as_ref() {
+        let worker = alert_worker::build_alert_worker(
+            alerts.clone(),
+            market.clone(),
+            notify.clone(),
+        );
+        let scheduler = alert_worker::scheduler_for_worker(worker);
+        state.extensions.insert_arc(scheduler.clone());
+        alert_worker::spawn_scheduler(scheduler, alerts.db.clone());
     }
     if let Some(registry) = market {
         state.extensions.insert_arc(registry);
@@ -780,6 +792,135 @@ mod tests {
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(body["total"], 0);
+    }
+
+    #[cfg(feature = "market-tencent")]
+    #[tokio::test]
+    async fn scheduler_run_now_evaluates_alert_rules_and_reports_stats() {
+        use alert_core::service::{RuleInput, TriggerFilter};
+
+        let host = Arc::new(PluginHost::new());
+        let transport = Arc::new(FixtureTransport::default());
+        let code = "sh600519";
+        let quote_body = format!(
+            "v_{code}=\"1~贵州茅台~600519~1728.00~1700.00~0~10~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~2026-12-28 15:00:00~1.65~0.10~0~0~0~0~0~0~0~0~100.0\";"
+        );
+        transport.add(
+            format!("GET https://qt.gtimg.cn/q={code}"),
+            response(quote_body),
+        );
+        let runtime = fixture_runtime_with(&host, transport);
+        runtime.only_providers(&["market.tencent"]);
+        let alerts = runtime.alerts.clone().expect("alerts service");
+        let rule = alerts
+            .create_rule(&RuleInput {
+                name: Some("茅台突破".into()),
+                target_scope: Some("single_symbol".into()),
+                target: Some("600519".into()),
+                alert_type: Some("price_cross".into()),
+                parameters: Some(serde_json::json!({"direction": "above", "price": 1600.0})),
+                severity: Some("warning".into()),
+                enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            Some(alerts.clone()),
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            None,
+            None,
+        );
+
+        let get = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(get("/api/v1/system/scheduler/status")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let initial: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(initial["enabled"], false);
+        assert_eq!(initial["running"], false);
+        assert!(initial["last_run_at"].is_null());
+
+        let config_body = serde_json::json!({
+            "items": [
+                {"key": "scheduler_enabled", "value": true},
+                {"key": "scheduler_interval_minutes", "value": 5}
+            ]
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/system/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(config_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/system/scheduler/run-now")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let run: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(run["accepted"], true, "{run}");
+        assert_eq!(run["stats"]["loaded"], 1);
+        assert_eq!(run["stats"]["evaluated"], 1);
+        assert_eq!(run["stats"]["triggered"], 1, "run={run}");
+        assert_eq!(run["stats"]["recorded"], 1, "run={run}");
+        assert_eq!(run["stats"]["notified"], 0);
+        assert!(run["stats"]["notification_attempts"].as_u64().unwrap_or(0) >= 1, "run={run}");
+        assert_eq!(run["running"], false);
+        assert!(run["finished_at"].is_string());
+
+        let triggers = alerts.list_triggers(&TriggerFilter::default()).unwrap();
+        assert_eq!(triggers.items.len(), 1, "triggers={triggers:?}");
+        assert_eq!(triggers.items[0].rule_id, Some(rule.id));
+
+        let response = app
+            .oneshot(get("/api/v1/system/scheduler/status"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let status: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["interval_minutes"], 5);
+        assert_eq!(status["running"], false);
+        assert_eq!(status["stats"]["triggered"], 1);
+        assert!(status["last_run_at"].is_string());
+        assert!(status["last_finished_at"].is_string());
+        assert!(status["next_run_at"].is_string());
     }
 
     #[cfg(feature = "market-tencent")]
