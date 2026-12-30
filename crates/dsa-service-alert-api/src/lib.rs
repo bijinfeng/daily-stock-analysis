@@ -202,10 +202,22 @@ async fn market_context(
     state: &ApiState,
     rule: &alert_core::service::AlertRule,
 ) -> TestContext {
+    let registry = state.extension::<MarketRegistry>();
+    market_context_for(registry.as_deref(), rule).await
+}
+
+/// Builds the market data context for a rule from the market registry: a quote
+/// for price rules and daily history bars for indicator rules. Shared with the
+/// server's background alert worker so dry-run tests and scheduled evaluation
+/// see the same data.
+pub async fn market_context_for(
+    registry: Option<&MarketRegistry>,
+    rule: &alert_core::service::AlertRule,
+) -> TestContext {
     if rule.target_scope != "single_symbol" {
         return TestContext::default();
     }
-    let Some(registry) = state.extension::<MarketRegistry>() else {
+    let Some(registry) = registry else {
         return TestContext {
             evaluation_error: Some("market data service is not available".into()),
             ..Default::default()
