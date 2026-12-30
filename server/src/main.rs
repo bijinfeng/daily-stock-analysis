@@ -44,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         builtin.screening.clone(),
         Some(builtin.llm.clone()),
         builtin.usage.clone(),
+        Some(builtin.search.clone()),
     );
     let addr = std::env::var("DSA_LISTEN_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8000".into());

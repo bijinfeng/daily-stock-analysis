@@ -839,6 +839,14 @@ dependencies = [
  "portfolio-core",
  "rand 0.8.8",
  "screening-core",
+ "search-bocha",
+ "search-brave",
+ "search-core",
+ "search-minimax",
+ "search-searxng",
+ "search-sentiment",
+ "search-serpapi",
+ "search-tavily",
  "serde",
  "serde_json",
  "tempfile",
@@ -1015,6 +1023,7 @@ dependencies = [
  "dsa-ui-api",
  "http-body-util",
  "rusqlite",
+ "search-core",
  "serde",
  "serde_json",
  "tokio",
@@ -4209,6 +4218,88 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "search-bocha"
+version = "0.1.0"
+dependencies = [
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "search-core",
+ "serde_json",
+]
+
+[[package]]
+name = "search-brave"
+version = "0.1.0"
+dependencies = [
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "search-core",
+ "serde_json",
+]
+
+[[package]]
+name = "search-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dsa-plugin-api",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+]
+
+[[package]]
+name = "search-minimax"
+version = "0.1.0"
+dependencies = [
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "search-core",
+ "serde_json",
+]
+
+[[package]]
+name = "search-searxng"
+version = "0.1.0"
+dependencies = [
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "search-core",
+ "serde_json",
+]
+
+[[package]]
+name = "search-sentiment"
+version = "0.1.0"
+dependencies = [
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "search-core",
+ "serde_json",
+]
+
+[[package]]
+name = "search-serpapi"
+version = "0.1.0"
+dependencies = [
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "search-core",
+ "serde_json",
+]
+
+[[package]]
+name = "search-tavily"
+version = "0.1.0"
+dependencies = [
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "search-core",
+ "serde_json",
 ]
 
 [[package]]

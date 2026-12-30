@@ -52,6 +52,13 @@ standard = [
   "llm-volcengine",
   "llm-x6ai",
   "llm-zhipu",
+  "search-serpapi",
+  "search-tavily",
+  "search-bocha",
+  "search-brave",
+  "search-minimax",
+  "search-searxng",
+  "search-sentiment",
   "market-sina",
   "market-eastmoney",
   "market-stooq",
@@ -136,6 +143,14 @@ llm-vertex = ["dep:llm-vertex"]
 llm-volcengine = ["dep:llm-volcengine"]
 llm-x6ai = ["dep:llm-x6ai"]
 llm-zhipu = ["dep:llm-zhipu"]
+# Search provider plugins (the `search-core` kernel is always compiled in).
+search-serpapi = ["dep:search-serpapi"]
+search-tavily = ["dep:search-tavily"]
+search-bocha = ["dep:search-bocha"]
+search-brave = ["dep:search-brave"]
+search-minimax = ["dep:search-minimax"]
+search-searxng = ["dep:search-searxng"]
+search-sentiment = ["dep:search-sentiment"]
 agent-core = ["dep:agent-core"]
 
 [dependencies]
@@ -208,6 +223,14 @@ llm-vertex = { path = "../plugins/llm-vertex", optional = true }
 llm-volcengine = { path = "../plugins/llm-volcengine", optional = true }
 llm-x6ai = { path = "../plugins/llm-x6ai", optional = true }
 llm-zhipu = { path = "../plugins/llm-zhipu", optional = true }
+search-core = { path = "../plugins/search-core" }
+search-serpapi = { path = "../plugins/search-serpapi", optional = true }
+search-tavily = { path = "../plugins/search-tavily", optional = true }
+search-bocha = { path = "../plugins/search-bocha", optional = true }
+search-brave = { path = "../plugins/search-brave", optional = true }
+search-minimax = { path = "../plugins/search-minimax", optional = true }
+search-searxng = { path = "../plugins/search-searxng", optional = true }
+search-sentiment = { path = "../plugins/search-sentiment", optional = true }
 decision-signals-core = { path = "../plugins/decision-signals" }
 market-core = { path = "../plugins/market-core" }
 market-akshare = { path = "../plugins/market-akshare", optional = true }

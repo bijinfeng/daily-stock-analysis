@@ -14,13 +14,14 @@ use dsa_service_llm_api::LlmProbe;
 use dsa_service_storage::Database;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use search_core::{SearchError, SearchRegistry, SearchRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const NULL_SCOPE_SENTINEL: &str = "__dsa_null_scope_value__";
 const RETENTION_DAYS: i64 = 30;
 
-const SOURCE_TYPES: &[&str] = &["rss", "atom", "newsnow"];
+const SOURCE_TYPES: &[&str] = &["rss", "atom", "newsnow", "search"];
 const SCOPE_TYPES: &[&str] = &["symbol", "market", "sector"];
 const MARKETS: &[&str] = &["cn", "hk", "us", "jp", "kr", "tw", "au", "global"];
 
@@ -108,6 +109,15 @@ const BUILTIN_TEMPLATES: &[SourceTemplate] = &[
         market: "hk",
         description: "NewsNow 格隆汇事件资讯，适合港股和中概股市场上下文。",
     },
+    SourceTemplate {
+        template_id: "search-market-news",
+        name: "Search Market News",
+        source_type: "search",
+        url: "A股 市场 最新 新闻",
+        scope_type: "market",
+        market: "cn",
+        description: "Search-provider backed market news query; requires a configured search provider.",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +165,7 @@ fn source_from_row(row: &Row<'_>) -> rusqlite::Result<Source> {
 struct SourceInput {
     name: String,
     url: String,
+    query: Option<String>,
     source_type: String,
     enabled: bool,
     scope_type: String,
@@ -168,6 +179,7 @@ impl Default for SourceInput {
         Self {
             name: String::new(),
             url: String::new(),
+            query: None,
             source_type: "rss".into(),
             enabled: true,
             scope_type: "market".into(),
@@ -185,6 +197,10 @@ fn validation_error(message: impl Into<String>) -> ApiError {
 fn normalize_source(mut input: SourceInput) -> Result<SourceInput, ApiError> {
     input.name = input.name.trim().to_owned();
     input.url = input.url.trim().to_owned();
+    input.query = input
+        .query
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     input.source_type = input.source_type.trim().to_ascii_lowercase();
     input.scope_type = input.scope_type.trim().to_ascii_lowercase();
     input.market = input.market.trim().to_ascii_lowercase();
@@ -206,19 +222,30 @@ fn normalize_source(mut input: SourceInput) -> Result<SourceInput, ApiError> {
             "source name must be between 1 and 100 characters",
         ));
     }
-    if input.url.is_empty() || input.url.chars().count() > 1000 {
-        return Err(validation_error(
-            "source url must be between 1 and 1000 characters",
-        ));
-    }
-    if !(input.url.starts_with("http://") || input.url.starts_with("https://")) {
-        return Err(validation_error("source url must use http or https"));
-    }
     if !SOURCE_TYPES.contains(&input.source_type.as_str()) {
         return Err(validation_error(format!(
             "unsupported source_type: {}",
             input.source_type
         )));
+    }
+    if input.source_type == "search" {
+        let query = input.query.take().unwrap_or_else(|| input.url.clone());
+        let query = query.trim().to_owned();
+        if query.is_empty() || query.chars().count() > 1000 {
+            return Err(validation_error(
+                "search query must be between 1 and 1000 characters",
+            ));
+        }
+        input.url = query;
+    } else {
+        if input.url.is_empty() || input.url.chars().count() > 1000 {
+            return Err(validation_error(
+                "source url must be between 1 and 1000 characters",
+            ));
+        }
+        if !(input.url.starts_with("http://") || input.url.starts_with("https://")) {
+            return Err(validation_error("source url must use http or https"));
+        }
     }
     if !SCOPE_TYPES.contains(&input.scope_type.as_str()) {
         return Err(validation_error(format!(
@@ -481,6 +508,7 @@ async fn create_from_template(
             .name
             .unwrap_or_else(|| template.name.to_owned()),
         url: template.url.to_owned(),
+        query: None,
         source_type: template.source_type.to_owned(),
         enabled: overrides.enabled.unwrap_or(true),
         scope_type: overrides
@@ -533,6 +561,7 @@ async fn create_defaults(
         let input = SourceInput {
             name: template.name.to_owned(),
             url: template.url.to_owned(),
+            query: None,
             source_type: template.source_type.to_owned(),
             enabled,
             scope_type: template.scope_type.to_owned(),
@@ -563,6 +592,7 @@ struct FeedEntry {
     url: String,
     source: Option<String>,
     published_at: Option<String>,
+    provider: Option<String>,
 }
 
 impl FeedEntry {
@@ -573,6 +603,7 @@ impl FeedEntry {
             "url": self.url,
             "source": self.source,
             "published_at": self.published_at,
+            "provider": self.provider,
         })
     }
 }
@@ -691,6 +722,7 @@ fn parse_xml_feed(body: &str) -> Vec<FeedEntry> {
                 url,
                 source,
                 published_at,
+                provider: None,
             })
         })
         .collect()
@@ -748,6 +780,7 @@ fn parse_newsnow(body: &str) -> Vec<FeedEntry> {
                 url,
                 source,
                 published_at,
+                provider: None,
             })
         })
         .collect()
@@ -772,18 +805,108 @@ fn fetch_entries(
     Ok(entries)
 }
 
+#[derive(Debug)]
+struct SourceFetchError {
+    error: ApiError,
+    message: String,
+}
+
+fn map_search_error(error: &SearchError) -> ApiError {
+    match error {
+        SearchError::NoProvider | SearchError::NotConfigured(_) => {
+            ApiError::service_unavailable(error.to_string())
+        }
+        SearchError::InvalidRequest(_) => validation_error(error.to_string()),
+        _ => ApiError::bad_gateway(format!("source fetch failed: {error}")),
+    }
+}
+
+fn feed_entries_from_search(response: search_core::SearchResponse) -> Vec<FeedEntry> {
+    let provider = Some(response.provider);
+    response
+        .results
+        .into_iter()
+        .map(|result| FeedEntry {
+            title: result.title,
+            summary: (!result.snippet.trim().is_empty()).then_some(result.snippet),
+            url: result.url,
+            source: (!result.source.trim().is_empty()).then_some(result.source),
+            published_at: result.published_at,
+            provider: provider.clone(),
+        })
+        .collect()
+}
+
+async fn fetch_search_entries(
+    registry: SearchRegistry,
+    query: String,
+    limit: usize,
+) -> Result<Vec<FeedEntry>, SourceFetchError> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        registry.search_with(None, &SearchRequest::new(query, limit))
+    })
+    .await
+    .map_err(|error| SourceFetchError {
+        message: error.to_string(),
+        error: ApiError::internal_error(error.to_string()),
+    })?;
+    match outcome {
+        Ok(response) => Ok(feed_entries_from_search(response)),
+        Err(error) => {
+            let message = error.to_string();
+            let api_error = map_search_error(&error);
+            Err(SourceFetchError {
+                error: api_error,
+                message,
+            })
+        }
+    }
+}
+
+async fn fetch_entries_for_source(
+    state: &ApiState,
+    source_type: &str,
+    url_or_query: &str,
+    limit: usize,
+) -> Result<Vec<FeedEntry>, SourceFetchError> {
+    if source_type == "search" {
+        let Some(registry) = state.extension::<SearchRegistry>() else {
+            let message = "search registry is not attached";
+            return Err(SourceFetchError {
+                error: ApiError::service_unavailable(message),
+                message: message.to_owned(),
+            });
+        };
+        return fetch_search_entries((*registry).clone(), url_or_query.to_owned(), limit).await;
+    }
+    let transport = transport(state).map_err(|error| SourceFetchError {
+        message: "http transport is not attached".into(),
+        error,
+    })?;
+    let source_type = source_type.to_owned();
+    let url = url_or_query.to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        fetch_entries(&transport, &source_type, &url, limit)
+    })
+    .await
+    .map_err(|error| SourceFetchError {
+        message: error.to_string(),
+        error: ApiError::internal_error(error.to_string()),
+    })?;
+    outcome.map_err(|message| SourceFetchError {
+        error: ApiError::bad_gateway(format!("source fetch failed: {message}")),
+        message,
+    })
+}
+
 async fn test_source(
     State(state): State<Arc<ApiState>>,
     Json(input): Json<SourceInput>,
 ) -> Result<Json<Value>, ApiError> {
     let normalized = normalize_source(input)?;
-    let transport = transport(&state)?;
-    let source_type = normalized.source_type.clone();
-    let url = normalized.url.clone();
-    let entries = tokio::task::spawn_blocking(move || fetch_entries(&transport, &source_type, &url, 5))
+    let entries = fetch_entries_for_source(&state, &normalized.source_type, &normalized.url, 5)
         .await
-        .map_err(|error| ApiError::internal_error(error.to_string()))?
-        .map_err(|error| ApiError::bad_gateway(format!("source fetch failed: {error}")))?;
+        .map_err(|failure| failure.error)?;
     let sample_items: Vec<Value> = entries.iter().map(FeedEntry::to_sample_json).collect();
     Ok(Json(json!({
         "ok": true,
@@ -846,6 +969,54 @@ fn upsert_items(
     Ok(saved)
 }
 
+fn upsert_news_intel(
+    conn: &Connection,
+    source: &Source,
+    entries: &[FeedEntry],
+    fetched_at: &str,
+) -> Result<usize, ApiError> {
+    if source.source_type != "search" || source.scope_type != "symbol" {
+        return Ok(0);
+    }
+    let Some(code) = source
+        .scope_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(0);
+    };
+    let code = code.to_ascii_uppercase();
+    let query_id = format!("intelligence-{}", source.id);
+    let mut saved = 0;
+    for entry in entries {
+        let provider = entry.provider.as_deref().unwrap_or("search");
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO news_intel(query_id, code, name, dimension, query, \
+                 provider, title, snippet, url, source, published_date, fetched_at, query_source) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'intelligence_search')",
+                params![
+                    query_id,
+                    code,
+                    source.name,
+                    "search",
+                    source.url,
+                    provider,
+                    entry.title,
+                    entry.summary,
+                    entry.url,
+                    entry.source,
+                    entry.published_at,
+                    fetched_at,
+                ],
+            )
+            .map_err(storage_error)?;
+        saved += changed;
+    }
+    Ok(saved)
+}
+
 fn apply_retention(conn: &Connection) -> Result<usize, ApiError> {
     let cutoff = (Utc::now() - Duration::days(RETENTION_DAYS)).to_rfc3339();
     conn.execute(
@@ -861,7 +1032,6 @@ async fn fetch_source(
     Query(query): Query<FetchQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let db = database(&state)?;
-    let transport = transport(&state)?;
     let source = {
         let conn = db.connection().map_err(storage_error)?;
         conn.query_row(
@@ -878,63 +1048,63 @@ async fn fetch_source(
             "intelligence source is disabled: {source_id}"
         )));
     }
-    let source_type = source.source_type.clone();
-    let url = source.url.clone();
-    let fetched = tokio::task::spawn_blocking(move || fetch_entries(&transport, &source_type, &url, 100))
-        .await
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    let now = Utc::now().to_rfc3339();
-    let conn = db.connection().map_err(storage_error)?;
-    match fetched {
-        Ok(entries) => {
-            let saved = if query.dry_run {
-                0
-            } else {
-                upsert_items(&conn, &source, &entries, &now)?
-            };
-            let deleted = if query.dry_run {
-                0
-            } else {
-                apply_retention(&conn)?
-            };
+    let entries = match fetch_entries_for_source(&state, &source.source_type, &source.url, 100).await
+    {
+        Ok(entries) => entries,
+        Err(failure) => {
             if !query.dry_run {
-                conn.execute(
-                    "UPDATE intelligence_sources SET last_status = 'success', last_error = NULL, \
-                     last_fetched_at = ?1, updated_at = ?1 WHERE id = ?2",
-                    params![now, source.id],
-                )
-                .map_err(storage_error)?;
-            }
-            let sample_items: Vec<Value> =
-                entries.iter().take(5).map(FeedEntry::to_sample_json).collect();
-            Ok(Json(json!({
-                "ok": true,
-                "source_id": source.id,
-                "fetched_count": entries.len(),
-                "saved_count": saved,
-                "retention_deleted": deleted,
-                "dry_run": query.dry_run,
-                "sample_items": sample_items,
-            })))
-        }
-        Err(error) => {
-            if !query.dry_run {
+                let now = Utc::now().to_rfc3339();
+                let conn = db.connection().map_err(storage_error)?;
                 let _ = conn.execute(
                     "UPDATE intelligence_sources SET last_status = 'failed', last_error = ?1, \
                      updated_at = ?2 WHERE id = ?3",
-                    params![error, now, source.id],
+                    params![failure.message, now, source.id],
                 );
             }
-            Err(ApiError::bad_gateway(format!(
-                "source fetch failed: {error}"
-            )))
+            return Err(failure.error);
         }
+    };
+    let now = Utc::now().to_rfc3339();
+    let conn = db.connection().map_err(storage_error)?;
+    let saved = if query.dry_run {
+        0
+    } else {
+        upsert_items(&conn, &source, &entries, &now)?
+    };
+    let news_saved = if query.dry_run {
+        0
+    } else {
+        upsert_news_intel(&conn, &source, &entries, &now)?
+    };
+    let deleted = if query.dry_run {
+        0
+    } else {
+        apply_retention(&conn)?
+    };
+    if !query.dry_run {
+        conn.execute(
+            "UPDATE intelligence_sources SET last_status = 'success', last_error = NULL, \
+             last_fetched_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, source.id],
+        )
+        .map_err(storage_error)?;
     }
+    let sample_items: Vec<Value> =
+        entries.iter().take(5).map(FeedEntry::to_sample_json).collect();
+    Ok(Json(json!({
+        "ok": true,
+        "source_id": source.id,
+        "fetched_count": entries.len(),
+        "saved_count": saved,
+        "news_intel_saved_count": news_saved,
+        "retention_deleted": deleted,
+        "dry_run": query.dry_run,
+        "sample_items": sample_items,
+    })))
 }
 
 async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
     let db = database(&state)?;
-    let transport = transport(&state)?;
     let sources = {
         let conn = db.connection().map_err(storage_error)?;
         let mut stmt = conn
@@ -947,22 +1117,26 @@ async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?
     };
+    if sources.iter().any(|source| source.source_type == "search")
+        && state.extension::<SearchRegistry>().is_none()
+    {
+        return Err(ApiError::service_unavailable(
+            "search registry is not attached",
+        ));
+    }
     let mut results = Vec::new();
     let mut saved_total = 0usize;
     for source in &sources {
-        let source_type = source.source_type.clone();
-        let url = source.url.clone();
-        let transport_for_fetch = transport.clone();
-        let fetched = tokio::task::spawn_blocking(move || {
-            fetch_entries(&transport_for_fetch, &source_type, &url, 100)
-        })
-        .await
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        let fetched =
+            fetch_entries_for_source(&state, &source.source_type, &source.url, 100).await;
         let now = Utc::now().to_rfc3339();
         let conn = db.connection().map_err(storage_error)?;
         match fetched {
             Ok(entries) => {
                 let saved = upsert_items(&conn, source, &entries, &now)?;
+                if source.source_type == "search" {
+                    let _ = upsert_news_intel(&conn, source, &entries, &now)?;
+                }
                 saved_total += saved;
                 let _ = apply_retention(&conn);
                 let _ = conn.execute(
@@ -977,16 +1151,16 @@ async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>
                     "saved_count": saved,
                 }));
             }
-            Err(error) => {
+            Err(failure) => {
                 let _ = conn.execute(
                     "UPDATE intelligence_sources SET last_status = 'failed', last_error = ?1, \
                      updated_at = ?2 WHERE id = ?3",
-                    params![error, now, source.id],
+                    params![failure.message, now, source.id],
                 );
                 results.push(json!({
                     "ok": false,
                     "source_id": source.id,
-                    "error": error,
+                    "error": failure.message,
                 }));
             }
         }
@@ -1149,9 +1323,45 @@ mod tests {
     use dsa_service_http::{FixtureResponse, FixtureTransport};
     use dsa_ui_api::UiRegistry;
     use http_body_util::BodyExt;
+    use search_core::{
+        SearchProvider, SearchProviderDescriptor, SearchResponse, SearchResult,
+    };
     use std::collections::HashMap;
     use std::sync::RwLock;
     use tower::ServiceExt;
+
+    struct SearchStub {
+        configured: bool,
+    }
+
+    impl SearchProvider for SearchStub {
+        fn descriptor(&self) -> SearchProviderDescriptor {
+            SearchProviderDescriptor {
+                id: "stub".into(),
+                plugin_id: "search.stub".into(),
+                display_name: "Stub Search".into(),
+                configured: self.configured,
+                enabled: true,
+                requires_key: false,
+                priority: 10,
+                endpoint: "https://search.example.test".into(),
+            }
+        }
+
+        fn search(&self, request: &SearchRequest) -> Result<SearchResponse, SearchError> {
+            Ok(SearchResponse::ok(
+                request.query.clone(),
+                "stub",
+                vec![SearchResult::new(
+                    "Stub headline",
+                    "https://example.com/stub",
+                    "Stub snippet",
+                    "Stub Source",
+                )
+                .with_published_at(Some("2026-12-30T00:00:00Z".into()))],
+            ))
+        }
+    }
 
     fn state() -> (Arc<ApiState>, Arc<FixtureTransport>) {
         let db = Arc::new(Database::in_memory().unwrap());
@@ -1203,7 +1413,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(templates["total"], 8);
+        assert_eq!(templates["total"], 9);
         let (status, defaults) = call(
             state.clone(),
             "POST",
@@ -1212,7 +1422,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{defaults}");
-        assert_eq!(defaults["created_count"], 8);
+        assert_eq!(defaults["created_count"], 9);
         let (_, defaults_again) = call(
             state,
             "POST",
@@ -1271,5 +1481,156 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(items["total"], 1);
         assert_eq!(items["items"][0]["title"], "Hello & world");
+    }
+
+    #[tokio::test]
+    async fn search_source_test_fetch_and_news_intel() {
+        let (state, _) = state();
+        let registry = SearchRegistry::default();
+        registry.register(Arc::new(SearchStub { configured: true }));
+        state.extensions.insert(registry);
+
+        let (status, tested) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/test",
+            Some(json!({
+                "name": "Search Probe",
+                "source_type": "search",
+                "query": "A股 最新 新闻",
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tested}");
+        assert_eq!(tested["fetched_count"], 1);
+        assert_eq!(tested["sample_items"][0]["title"], "Stub headline");
+
+        let (status, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Symbol Search",
+                "source_type": "search",
+                "query": "贵州茅台 最新 消息",
+                "scope_type": "symbol",
+                "scope_value": "600519",
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_i64().unwrap();
+
+        let (status, fetched) = call(
+            state.clone(),
+            "POST",
+            &format!("/api/v1/intelligence/sources/{id}/fetch"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fetched}");
+        assert_eq!(fetched["fetched_count"], 1);
+        assert_eq!(fetched["saved_count"], 1);
+        assert_eq!(fetched["news_intel_saved_count"], 1);
+
+        let (status, items) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/intelligence/items?scope_value=600519",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(items["total"], 1);
+        assert_eq!(items["items"][0]["source_type"], "search");
+
+        let db = state.extension::<Database>().unwrap();
+        let conn = db.connection().unwrap();
+        let (code, query_source, url): (String, String, String) = conn
+            .query_row(
+                "SELECT code, query_source, url FROM news_intel WHERE code = '600519'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(code, "600519");
+        assert_eq!(query_source, "intelligence_search");
+        assert_eq!(url, "https://example.com/stub");
+    }
+
+    #[tokio::test]
+    async fn search_source_without_registry_returns_503() {
+        let (state, _) = state();
+        let (status, tested) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/test",
+            Some(json!({
+                "name": "Search Probe",
+                "source_type": "search",
+                "query": "A股 最新 新闻"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{tested}");
+        assert_eq!(tested["error"], "service_unavailable");
+
+        let (status, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Search Source",
+                "source_type": "search",
+                "query": "A股 最新 新闻"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_i64().unwrap();
+
+        let (status, fetched) = call(
+            state.clone(),
+            "POST",
+            &format!("/api/v1/intelligence/sources/{id}/fetch"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{fetched}");
+        assert_eq!(fetched["error"], "service_unavailable");
+
+        let (status, enabled) = call(
+            state,
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{enabled}");
+        assert_eq!(enabled["error"], "service_unavailable");
+    }
+
+    #[tokio::test]
+    async fn search_source_without_configured_provider_returns_503() {
+        let (state, _) = state();
+        let registry = SearchRegistry::default();
+        registry.register(Arc::new(SearchStub { configured: false }));
+        state.extensions.insert(registry);
+
+        let (status, tested) = call(
+            state,
+            "POST",
+            "/api/v1/intelligence/sources/test",
+            Some(json!({
+                "name": "Search Probe",
+                "source_type": "search",
+                "query": "A股 最新 新闻"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{tested}");
+        assert_eq!(tested["error"], "service_unavailable");
     }
 }
