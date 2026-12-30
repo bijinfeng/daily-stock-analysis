@@ -1,6 +1,6 @@
 {
   "name": "Daily Stock Analysis",
-  "id": "com.example.dailystockanalysis",
+  "id": "com.dailystockanalysis.app",
   "version": "1.0.0",
   "build": 1,
   "icon": "assets/icon.svg",
@@ -56,5 +56,9 @@
     "nsh-ui": "^0.2.0",
     "nsh-icon": "^0.2.6",
     "nsh-icon-lucide": "^0.2.6"
+  },
+  "updater": {
+    "url": "https://updates.dailystockanalysis.app/latest.json",
+    "publicKey": "keys/update.pub"
   }
 }
