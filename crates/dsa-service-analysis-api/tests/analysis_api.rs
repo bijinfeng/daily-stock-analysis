@@ -242,11 +242,13 @@ async fn sentiment_api_persists_snapshot_and_narrative_and_lists_trend() {
     let (status, body) = call(
         &app,
         "GET",
-        "/api/v1/market-sentiment/trend?end_date=2026-11-11&limit=10",
+        "/api/v1/market-sentiment/trend?end_date=2026-11-12&limit=10",
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window_sessions"], 10);
+    assert_eq!(body["session_dates"].as_array().unwrap().len(), 10);
 }
 
 #[tokio::test]
@@ -259,8 +261,13 @@ async fn no_provider_and_stage_four_routes_fail_explicitly_and_disabled_plugin_i
         Some(json!({"trade_date":"2026-11-13","previous_date":"2026-11-12"})),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert!(body["message"].as_str().unwrap().contains("phase-4"));
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("no stock_daily market data")
+    );
 
     let (status, body) = call(
         &app,
@@ -506,4 +513,218 @@ async fn share_image_and_export_render_report_or_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(&app, "GET", "/api/v1/history/999/share-image", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn history_flow_reconstructs_steps_from_stored_record() {
+    let (app, db, _) = app();
+    seed_history(&db);
+    let (status, flow) = call(&app, "GET", "/api/v1/history/1/flow", None).await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    assert_eq!(flow["stock_code"], "600519");
+    assert_eq!(flow["record_id"], "1");
+    assert_eq!(flow["status"], "completed");
+    let steps = flow["steps"].as_array().unwrap();
+    assert!(steps.len() >= 4);
+    let names: Vec<&str> = steps
+        .iter()
+        .map(|step| step["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"load_record"));
+    assert!(names.contains(&"analysis"));
+    assert!(names.contains(&"llm_narrative"));
+    let analysis = steps
+        .iter()
+        .find(|step| step["name"] == "analysis")
+        .unwrap();
+    assert_eq!(analysis["status"], "completed");
+
+    let (status, missing) = call(&app, "GET", "/api/v1/history/999/flow", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[tokio::test]
+async fn snapshot_derives_breadth_from_stock_daily_when_no_input_supplied() {
+    let (app, db, _) = app();
+    {
+        let conn = db.connection().unwrap();
+        for (code, pct, amount) in [
+            ("600519", 2.0, 1_000_000.0),
+            ("000001", -1.5, 2_000_000.0),
+            ("000002", 0.0, 500_000.0),
+        ] {
+            conn.execute(
+                "INSERT INTO stock_daily(code, date, close, volume, pct_chg, amount) \
+                 VALUES (?1, '2026-11-13', 10.0, 1000, ?2, ?3)",
+                params![code, pct, amount],
+            )
+            .unwrap();
+        }
+    }
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/market-sentiment/snapshots",
+        Some(json!({
+            "trade_date": "2026-11-13",
+            "previous_date": "2026-11-12",
+            "persist": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["metrics"]["advancing_count"], 1);
+    assert_eq!(body["metrics"]["declining_count"], 1);
+    assert_eq!(body["metrics"]["unchanged_count"], 1);
+    assert_eq!(
+        body["provider_trace"]["market_stats"]["provider"],
+        "stock_daily"
+    );
+}
+
+#[tokio::test]
+async fn narrative_falls_back_to_deterministic_summary_without_llm() {
+    let (app, _, _) = app();
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/market-sentiment/narratives",
+        Some(json!({
+            "trade_date": "2026-11-13",
+            "persist": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["analysis"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(
+        body["risk_notes"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+}
+
+
+#[tokio::test]
+async fn history_delete_by_ids_and_by_code_removes_rows() {
+    let (app, db, _) = app();
+    seed_history(&db);
+    {
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO analysis_history (query_id, code, name, report_type, created_at) \
+             VALUES ('q2', '000001', '平安银行', 'detailed', '2024-01-02T12:00:00')",
+            [],
+        )
+        .unwrap();
+    }
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history",
+        Some(json!({"record_ids": [1]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 1);
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history",
+        Some(json!({"record_ids": [1]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 0);
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history",
+        Some(json!({"record_ids": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history",
+        Some(json!({"record_ids": [-3]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history/by-code/000001",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 1);
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/api/v1/history/by-code/999999",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 0);
+}
+
+#[tokio::test]
+async fn trend_derives_sessions_from_stock_daily_and_weekday_fallback() {
+    let (app_bars, db, _) = app();
+    seed_bars(&db);
+    {
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO stock_daily(code, date, close, volume, pct_chg, volume_ratio) \
+             VALUES ('600519', '2025-12-31', 9.8, 1000, 1.0, 1.2)",
+            [],
+        )
+        .unwrap();
+    }
+    let (status, body) = call(
+        &app_bars,
+        "GET",
+        "/api/v1/market-sentiment/trend?end_date=2026-01-10&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["session_dates"].as_array().unwrap().len(), 10);
+    assert_eq!(body["session_dates"][0], "2025-12-31");
+    assert_eq!(body["session_dates"][1], "2026-01-01");
+    assert_eq!(body["session_dates"][9], "2026-01-09");
+
+    let (app_empty, _db_empty, _) = app();
+    let (status, body) = call(
+        &app_empty,
+        "GET",
+        "/api/v1/market-sentiment/trend?end_date=2026-11-12&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dates: Vec<&str> = body["session_dates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(dates.len(), 10);
+    assert_eq!(dates[9], "2026-11-11");
+    assert!(dates.iter().all(|date| {
+        let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .unwrap()
+            .format("%a")
+            .to_string();
+        day != "Sat" && day != "Sun"
+    }));
 }

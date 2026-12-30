@@ -53,12 +53,12 @@ SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数�
 | GET | `/api/v1/history/comparison/{stock_code}` | 历史对比 |
 | GET | `/api/v1/history/stocks` | 某股票历史列表 |
 | GET | `/api/v1/history/daily` | 日报历史 |
-| DELETE | `/api/v1/history/{record_id}` | 删除单条 |
-| DELETE | `/api/v1/history/by-code/{stock_code}` | 按股票删除 |
+| DELETE | `/api/v1/history` | body `{record_ids:[...]}` → 从 `analysis_history` 删除并返回 `{deleted,record_ids}`；空列表或非正整数 id 422，缺失 id 返回 `{deleted:0}` |
+| DELETE | `/api/v1/history/by-code/{stock_code}` | 按股票删除并返回 `{deleted,stock_code}`；空 code 422，无记录返回 `{deleted:0}` |
 | GET | `/api/v1/market-sentiment/snapshots` | 情绪快照列表 |
 | POST | `/api/v1/market-sentiment/snapshots` | 创建快照 |
 | GET | `/api/v1/market-sentiment/snapshots/{trade_date}` | 指定日快照 |
-| GET | `/api/v1/market-sentiment/trend` | 情绪趋势 |
+| GET | `/api/v1/market-sentiment/trend` | 情绪趋势；`sessions` 显式提供时按其计算，否则从 `stock_daily` 去重交易日推导（不足时按工作日回退）；`end_date` 必须为交易日且具备完整窗口，否则 422 |
 | POST | `/api/v1/market-sentiment/narratives` | 创建叙事 |
 | GET | `/api/v1/history/{record_id}/share-image-html` | 报告分享页 HTML（`text/html`），记录不存在 404 |
 | GET | `/api/v1/history/{record_id}/share-image` | 报告分享图 SVG（`image/svg+xml`），记录不存在 404 |
@@ -70,6 +70,16 @@ SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数�
 | GET | `/api/v1/analysis/tasks/{task_id}/flow` | 任务流程步骤 |
 | GET | `/api/v1/analysis/tasks/stream` | 任务列表 SSE 快照（`data: {"type":"tasks",...}`） |
 | GET | `/api/v1/market-sentiment/tasks/{task_id}` | 市场复盘/情绪任务状态 |
+| GET | `/api/v1/history/{record_id}/flow` | 从已存储历史记录/诊断重建运行步骤 `{record_id,id,stock_code,status,steps:[{name,step,status,detail}],diagnostics}`；缺记录 404 |
+| POST | `/api/v1/market-sentiment/snapshots` | 未提供 `closed`/`breadth` 输入时从 SQLite `stock_daily` 最新 session 推导广度计数（无数据 422） |
+| POST | `/api/v1/market-sentiment/narratives` | 有启用且已配置的 LLM provider 时生成叙事；否则从字段/文本或已存快照生成确定性叙事，不返回 503 |
+
+## 资讯 / 搜索 / 舆情（`search-core` + `dsa-service-intelligence-api`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/intelligence/search?q=&limit=` | 通过 SearchRegistry 搜索，返回 `{query,provider,count,results:[{title,url,snippet,source,published_at,provider}]}`；空 `q` 400，未挂载 registry 503 |
+| GET | `/api/v1/intelligence/sentiment/{stock_code}` | 优先经 `sentiment` provider 查询个股舆情，返回 `{stock_code,provider,count,score,items:[...]}`；未挂载 registry 503 |
 
 ## 决策信号（`decision-signals-core`）
 
@@ -101,6 +111,9 @@ status, expires_at, created_at, updated_at`。
 | POST | `/api/v1/screening/screen` | `{strategy,market,max_results?,variant_seed?,rows:[...],post_analyzers?,risk_enabled?,portfolio_diversity_enabled?}` → `ScreeningResult` 并落库 |
 | GET | `/api/v1/screening/history?limit=N` | `{runs:[{run_id,strategy,market,snapshot_count,after_filter_count,candidate_count,created_at}]}` |
 | GET | `/api/v1/screening/history/{run_id}` | `ScreeningRunDetail`（含 `result`） |
+| GET | `/api/v1/screening/views` | `{views:[{id,name,strategy,market,params,created_at,updated_at}]}`（`screening_saved_views`） |
+| POST | `/api/v1/screening/views` | `{name,strategy?,market?,params}` → 保存视图；空 `name` 或空 `params` 返回 422 `unprocessable` |
+| DELETE | `/api/v1/screening/views/{id}` | `{deleted:1}`；不存在返回 404 `screening_view_not_found` |
 
 `StrategyInfo`：`name,display_name,description,version,category,tags,market_scope,
 analysis_skills,requires_daily_features,data_requirements,required_snapshot_fields,
@@ -112,7 +125,8 @@ ranking_mode,degradation,snapshot_source,source_errors,...`。
 risk_summary,price,change_pct,amount,industry,factor_scores,risk_level,risk_flags,
 portfolio_flags,...`。
 错误码：`screening_invalid_strategy`、`screening_invalid_market`、
-`screening_invalid_snapshot`、`screening_invalid_request`、`screening_not_found`；
+`screening_invalid_snapshot`、`screening_invalid_request`、`screening_not_found`、
+`screening_view_not_found`、`unprocessable`；
 插件禁用返回 `503 service_unavailable`。
 界面封装在 `src/api.ts`：`fetchScreeningStrategies`、`checkScreeningHardFilters`、
 `runScreening`、`fetchScreeningHistory`、`fetchScreeningRun`。
@@ -136,6 +150,13 @@ portfolio_flags,...`。
 | POST | `/api/v1/portfolio/imports/csv/commit` | multipart 提交导入 |
 | POST | `/api/v1/portfolio/imports/csv/parse-json` | `{broker,content_base64}`：UTF-8 CSV 的 Base64，返回 `CsvParseResult` |
 | POST | `/api/v1/portfolio/imports/csv/commit-json` | `{broker,content_base64,account_id,dry_run}`：提交导入，返回 `CsvCommitResult`（按 `dedup_hash` 去重） |
+| GET | `/api/v1/portfolio/imports/formats` | `{formats:[{format,brokers?,description,available}]}`；当前 `csv`、`flex`、`xlsx`、`text` 可用，`image` 标记为 `available:false`（离线无 OCR 引擎） |
+| POST | `/api/v1/portfolio/imports/flex/parse-json` | `{content_base64}`：IBKR Flex Query XML 或 IBKR Activity Statement CSV 的 Base64，返回 `CsvParseResult` 同形结果 |
+| POST | `/api/v1/portfolio/imports/flex/commit-json` | `{content_base64,account_id,dry_run}`：提交 Flex 导入，返回 `CsvCommitResult` 同形结果（`dedup_hash` / `trade_uid` 去重） |
+| POST | `/api/v1/portfolio/imports/xlsx/parse-json` | `{content_base64,broker?}`：Excel `.xlsx` 首个工作表（日期/代码/方向/数量/价格表头，支持共享字符串与 Excel 序列日期），返回 `CsvParseResult` 同形结果 |
+| POST | `/api/v1/portfolio/imports/xlsx/commit-json` | `{content_base64,broker?,account_id,dry_run}`：提交 XLSX 导入，返回 `CsvCommitResult` 同形结果 |
+| POST | `/api/v1/portfolio/imports/text/parse-json` | `{content,content_base64?,broker?}`：粘贴文本/剪贴板（如 `600519 买入 100 1500.00 2025-01-02`，也支持 `代码:... 数量:...` 与表头行），返回 `CsvParseResult` 同形结果 |
+| POST | `/api/v1/portfolio/imports/text/commit-json` | `{content,content_base64?,broker?,account_id,dry_run}`：提交文本导入，返回 `CsvCommitResult` 同形结果 |
 
 `Account`：`id,name,broker,market,base_currency,is_active,...`。
 `Position`：`symbol,market,currency,quantity,avg_cost,total_cost,last_price,

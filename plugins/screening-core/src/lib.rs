@@ -456,6 +456,128 @@ pub fn get_run(service: &ScreeningService, run_id: &str) -> Result<Option<Stored
     }
 }
 
+/// A persisted screening saved view (name + strategy/market + params JSON).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedView {
+    pub id: i64,
+    pub name: String,
+    pub strategy: Option<String>,
+    pub market: Option<String>,
+    pub params: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub struct SavedViewInput {
+    pub name: String,
+    pub strategy: Option<String>,
+    pub market: Option<String>,
+    pub params: Value,
+}
+
+fn validate_saved_view(input: &SavedViewInput) -> Result<(String, Option<String>, Option<String>)> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(ScreeningError::Validation("name must not be empty".into()));
+    }
+    let params_empty = match &input.params {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    };
+    if params_empty {
+        return Err(ScreeningError::Validation("params must not be empty".into()));
+    }
+    let strategy = input
+        .strategy
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let market = input
+        .market
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok((name.to_owned(), strategy, market))
+}
+
+pub fn list_saved_views(service: &ScreeningService) -> Result<Vec<SavedView>> {
+    let connection = service
+        .database
+        .connection()
+        .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    let mut statement = connection
+        .prepare(
+            "SELECT id, name, strategy, market, params_json, \
+             COALESCE(created_at, ''), COALESCE(updated_at, '') \
+             FROM screening_saved_views ORDER BY id DESC",
+        )
+        .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    let rows = statement
+        .query_map([], |row| {
+            let params_json: String = row.get(4)?;
+            Ok(SavedView {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                strategy: row.get(2)?,
+                market: row.get(3)?,
+                params: serde_json::from_str(&params_json).unwrap_or(Value::Null),
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })
+        .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    let mut views = Vec::new();
+    for row in rows {
+        views.push(row.map_err(|error| ScreeningError::Storage(error.to_string()))?);
+    }
+    Ok(views)
+}
+
+pub fn create_saved_view(service: &ScreeningService, input: SavedViewInput) -> Result<SavedView> {
+    let (name, strategy, market) = validate_saved_view(&input)?;
+    let params_json = serde_json::to_string(&input.params)
+        .map_err(|error| ScreeningError::Validation(format!("invalid params: {error}")))?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let connection = service
+        .database
+        .connection()
+        .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    connection
+        .execute(
+            "INSERT INTO screening_saved_views \
+             (name, strategy, market, params_json, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            rusqlite::params![name, strategy, market, params_json, now],
+        )
+        .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    let id = connection.last_insert_rowid();
+    Ok(SavedView {
+        id,
+        name,
+        strategy,
+        market,
+        params: input.params,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub fn delete_saved_view(service: &ScreeningService, id: i64) -> Result<bool> {
+    let connection = service
+        .database
+        .connection()
+        .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    let deleted = connection
+        .execute("DELETE FROM screening_saved_views WHERE id = ?1", [id])
+        .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    Ok(deleted > 0)
+}
+
 #[derive(Clone)]
 pub struct ScreeningCore {
     manifest: PluginManifest,
@@ -497,4 +619,64 @@ impl Plugin for ScreeningCore {
 /// Build a one-off validation error from a filter result (helper for callers).
 pub fn filter_error_message(error: FilterError) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod saved_view_tests {
+    use super::*;
+
+    fn service() -> ScreeningService {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        ScreeningService::new(db)
+    }
+
+    #[test]
+    fn saved_views_crud_and_validation() {
+        let service = service();
+        assert!(list_saved_views(&service).unwrap().is_empty());
+        let empty_name = create_saved_view(
+            &service,
+            SavedViewInput {
+                name: " ".into(),
+                strategy: None,
+                market: None,
+                params: serde_json::json!({"strategy": "momentum"}),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(empty_name, ScreeningError::Validation(_)));
+        let empty_params = create_saved_view(
+            &service,
+            SavedViewInput {
+                name: "My view".into(),
+                strategy: None,
+                market: None,
+                params: serde_json::json!({}),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(empty_params, ScreeningError::Validation(_)));
+        let view = create_saved_view(
+            &service,
+            SavedViewInput {
+                name: "My view".into(),
+                strategy: Some("momentum".into()),
+                market: Some("cn".into()),
+                params: serde_json::json!({"strategy": "momentum", "max_results": 20}),
+            },
+        )
+        .unwrap();
+        assert!(view.id > 0);
+        assert_eq!(view.name, "My view");
+        assert_eq!(view.strategy.as_deref(), Some("momentum"));
+        assert_eq!(view.market.as_deref(), Some("cn"));
+        assert_eq!(view.params["max_results"], 20);
+        let views = list_saved_views(&service).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, view.id);
+        assert!(delete_saved_view(&service, view.id).unwrap());
+        assert!(!delete_saved_view(&service, view.id).unwrap());
+        assert!(list_saved_views(&service).unwrap().is_empty());
+    }
 }

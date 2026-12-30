@@ -643,6 +643,49 @@ export function commitCsvImport(input: {
 }
 
 // ---------------------------------------------------------------------------
+// 组合导入格式（flex / xlsx / text）
+// ---------------------------------------------------------------------------
+
+export interface PortfolioImportFormat {
+  format: string;
+  brokers?: string[] | null;
+  description?: string | null;
+}
+
+export type PortfolioImportInput = {
+  content_base64?: string;
+  content?: string;
+  account_id?: number;
+  dry_run?: boolean;
+};
+
+export function fetchPortfolioImportFormats(
+  signal?: AbortSignal,
+): Promise<{ formats: PortfolioImportFormat[] }> {
+  return getJson<{ formats: PortfolioImportFormat[] }>("/api/v1/portfolio/imports/formats", signal);
+}
+
+export function parsePortfolioImport(
+  format: string,
+  input: PortfolioImportInput,
+): Promise<CsvParseResult> {
+  return postJson<CsvParseResult>(
+    `/api/v1/portfolio/imports/${encodeURIComponent(format)}/parse-json`,
+    input,
+  );
+}
+
+export function commitPortfolioImport(
+  format: string,
+  input: PortfolioImportInput & { account_id: number; dry_run: boolean },
+): Promise<CsvCommitResult> {
+  return postJson<CsvCommitResult>(
+    `/api/v1/portfolio/imports/${encodeURIComponent(format)}/commit-json`,
+    input,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 回测
 // ---------------------------------------------------------------------------
 
@@ -1243,6 +1286,37 @@ export function fetchScreeningRun(runId: string, signal?: AbortSignal): Promise<
   return getJson<ScreeningRunDetail>(`/api/v1/screening/history/${encodeURIComponent(runId)}`, signal);
 }
 
+export interface ScreeningSavedView {
+  id: number | string;
+  name: string;
+  strategy: string;
+  market: string;
+  params: Record<string, unknown>;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export function fetchScreeningViews(
+  signal?: AbortSignal,
+): Promise<{ views: ScreeningSavedView[] }> {
+  return getJson<{ views: ScreeningSavedView[] }>("/api/v1/screening/views", signal);
+}
+
+export function createScreeningView(input: {
+  name: string;
+  strategy?: string;
+  market?: string;
+  params: Record<string, unknown>;
+}): Promise<ScreeningSavedView> {
+  return postJson<ScreeningSavedView>("/api/v1/screening/views", input);
+}
+
+export function deleteScreeningView(viewId: number | string): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(
+    `/api/v1/screening/views/${encodeURIComponent(String(viewId))}`,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // 策略问股（agent-core）
 // ---------------------------------------------------------------------------
@@ -1252,6 +1326,7 @@ export interface AgentStrategy {
   name: string;
   description: string;
   category?: string | null;
+  source?: "builtin" | "custom" | string | null;
 }
 
 export interface AgentStrategies {
@@ -1329,6 +1404,109 @@ export function deleteAgentSession(sessionId: string): Promise<{ deleted: number
   return deleteJson<{ deleted: number }>(
     `/api/v1/agent/chat/sessions/${encodeURIComponent(sessionId)}`,
   );
+}
+
+export async function exportAgentSession(
+  sessionId: string,
+  format: "markdown" | "json" = "markdown",
+): Promise<string> {
+  const response = await fetch(
+    `${apiBase()}/api/v1/agent/chat/sessions/${encodeURIComponent(sessionId)}/export?format=${format}`,
+    {
+      method: "GET",
+      headers: {
+        Accept: format === "json" ? "application/json" : "text/markdown, text/plain;q=0.9, application/json;q=0.8",
+      },
+      credentials: "include",
+    },
+  );
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+  const text = await response.text();
+  if (format === "json") {
+    try {
+      return JSON.stringify(JSON.parse(text), null, 2);
+    } catch {
+      return text;
+    }
+  }
+  return text;
+}
+
+export function createAgentStrategy(input: {
+  name: string;
+  yaml: string;
+}): Promise<AgentStrategy> {
+  return postJson<AgentStrategy>("/api/v1/agent/strategies", input);
+}
+
+export function deleteAgentStrategy(name: string): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(
+    `/api/v1/agent/strategies/${encodeURIComponent(name)}`,
+  );
+}
+
+export interface AgentRun {
+  run_id: string;
+  session_id: string;
+  status: "queued" | "running" | "succeeded" | "failed" | string;
+  content?: string | null;
+  error?: string | null;
+}
+
+export function createAgentRun(input: {
+  message: string;
+  session_id?: string | null;
+  skills?: string[] | null;
+}): Promise<AgentRun> {
+  return postJson<AgentRun>("/api/v1/agent/runs", {
+    message: input.message,
+    ...(input.session_id ? { session_id: input.session_id } : {}),
+    ...(input.skills && input.skills.length ? { skills: input.skills } : {}),
+  });
+}
+
+export function fetchAgentRun(runId: string, signal?: AbortSignal): Promise<AgentRun> {
+  return getJson<AgentRun>(`/api/v1/agent/runs/${encodeURIComponent(runId)}`, signal);
+}
+
+export function fetchAgentRuns(
+  params: { session_id?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<{ runs: AgentRun[] }> {
+  return getJson<{ runs: AgentRun[] }>(`/api/v1/agent/runs${query(params)}`, signal);
+}
+
+export interface AgentOrchestrateRole {
+  name: string;
+  instruction?: string;
+}
+
+export interface AgentOrchestrateRound {
+  role: string;
+  content: string;
+  error?: string | null;
+}
+
+export interface AgentOrchestrateResult {
+  synthesis: string;
+  rounds: AgentOrchestrateRound[];
+  session_id: string;
+}
+
+export function orchestrateAgent(input: {
+  message: string;
+  session_id?: string | null;
+  skills?: string[] | null;
+  roles?: AgentOrchestrateRole[];
+}): Promise<AgentOrchestrateResult> {
+  return postJson<AgentOrchestrateResult>("/api/v1/agent/orchestrate", {
+    message: input.message,
+    ...(input.session_id ? { session_id: input.session_id } : {}),
+    ...(input.skills && input.skills.length ? { skills: input.skills } : {}),
+    ...(input.roles && input.roles.length ? { roles: input.roles } : {}),
+  });
 }
 
 export function sendAgentChat(input: {

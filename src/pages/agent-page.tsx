@@ -15,7 +15,12 @@ import {
   AlertTitle,
   Badge,
   Button,
+  Field,
+  FieldError,
+  FieldLabel,
   Input,
+  Switch,
+  Textarea,
   toast,
 } from "nsh-ui";
 import {
@@ -27,15 +32,22 @@ import {
   createBasicCatalogRegistry,
 } from "../../vendor/a2ui-nsh/src/index";
 import {
+  createAgentRun,
+  createAgentStrategy,
   deleteAgentSession,
+  deleteAgentStrategy,
   errorMessage,
+  exportAgentSession,
+  fetchAgentRun,
   fetchAgentSessions,
   fetchAgentSessionMessages,
   fetchAgentStatus,
   fetchAgentStrategies,
   isServiceUnavailable,
+  orchestrateAgent,
   streamRun,
   type AgentChatMessage,
+  type AgentOrchestrateRound,
   type AgentStreamEvent,
   type AgentStrategy,
 } from "../api";
@@ -62,6 +74,7 @@ interface ChatTurn {
   content: string;
   streaming?: boolean;
   tools: ToolTraceItem[];
+  rounds?: AgentOrchestrateRound[];
   a2ui?: A2uiStore;
   a2uiError?: string | null;
 }
@@ -113,27 +126,53 @@ function excerpt(value: unknown, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
-function StrategyCard(props: { strategy: AgentStrategy; selected: boolean; isDefault: boolean; onSelect: () => void }) {
+function StrategyCard(props: {
+  strategy: AgentStrategy;
+  selected: boolean;
+  isDefault: boolean;
+  onSelect: () => void;
+  onDelete: () => void;
+}) {
+  const custom = () => props.strategy.source === "custom";
   return (
-    <Button
-      variant={props.selected ? "default" : "outline"}
-      class="h-auto w-full justify-start px-3 py-2"
-      onPress={props.onSelect}
-      accessibilityLabel={`选择策略 ${props.strategy.name}`}
-    >
-      <View class="min-w-0 flex-1 items-start gap-1">
-        <View class="w-full flex-row items-center justify-between gap-2">
-          <Text class="min-w-0 flex-1 truncate text-sm font-medium text-current">{props.strategy.name}</Text>
-          <If when={props.isDefault}>
-            <Badge variant={props.selected ? "secondary" : "success"} presentation="dot">默认</Badge>
+    <View class="w-full flex-row items-stretch gap-1">
+      <Button
+        variant={props.selected ? "default" : "outline"}
+        class="h-auto min-w-0 flex-1 justify-start px-3 py-2"
+        onPress={props.onSelect}
+        accessibilityLabel={`选择策略 ${props.strategy.name}`}
+      >
+        <View class="min-w-0 flex-1 items-start gap-1">
+          <View class="w-full flex-row items-center justify-between gap-2">
+            <Text class="min-w-0 flex-1 truncate text-sm font-medium text-current">{props.strategy.name}</Text>
+            <View class="flex-row items-center gap-1">
+              <Badge variant={props.selected ? "secondary" : custom() ? "warning" : "outline"}>
+                {custom() ? "自定义" : "内置"}
+              </Badge>
+              <If when={props.isDefault}>
+                <Badge variant={props.selected ? "secondary" : "success"} presentation="dot">默认</Badge>
+              </If>
+            </View>
+          </View>
+          <Text class="text-xs text-current opacity-80">{props.strategy.description}</Text>
+          <If when={props.strategy.category}>
+            <Text class="text-[11px] text-current opacity-70">{props.strategy.category}</Text>
           </If>
         </View>
-        <Text class="text-xs text-current opacity-80">{props.strategy.description}</Text>
-        <If when={props.strategy.category}>
-          <Text class="text-[11px] text-current opacity-70">{props.strategy.category}</Text>
-        </If>
-      </View>
-    </Button>
+      </Button>
+      <If when={custom()}>
+        <Button
+          variant="ghost"
+          size="xs"
+          iconOnly
+          class="shrink-0 self-center"
+          accessibilityLabel={`删除策略 ${props.strategy.name}`}
+          onPress={props.onDelete}
+        >
+          <Icon icon={Trash2} size={14} class="text-destructive" />
+        </Button>
+      </If>
+    </View>
   );
 }
 
@@ -193,6 +232,21 @@ function MessageBubble(props: { turn: ChatTurn }) {
         <If when={props.turn.tools.length > 0}>
           <ToolTrace tools={props.turn.tools} />
         </If>
+        <If when={(props.turn.rounds?.length ?? 0) > 0}>
+          <View class="gap-1 rounded-(--radius-md) border border-border bg-muted/40 p-2">
+            <Text class="text-[11px] font-medium text-muted-foreground">多角色轮次</Text>
+            <Each of={props.turn.rounds ?? []} key={(round, index) => `${index}-${round.role}`}>
+              {(round) => (
+                <View class="gap-0.5 rounded-(--radius-sm) bg-card px-2 py-1.5">
+                  <Text class="text-xs font-medium text-foreground">{round().role}</Text>
+                  <Text class="text-xs text-foreground">
+                    {round().content || (round().error ? `错误：${round().error}` : "—")}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
         <If when={props.turn.a2ui}>
           {(store) => (
             <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-2">
@@ -222,6 +276,18 @@ export function AgentPage() {
   const chatError = signal<string | null>(null);
   const chatUnavailable = signal(false);
   const formError = signal("");
+  const background = signal(false);
+  const orchestrateMode = signal(false);
+  const showStrategyForm = signal(false);
+  const newStrategyName = signal("");
+  const newStrategyYaml = signal("");
+  const strategyFormError = signal("");
+  const savingStrategy = signal(false);
+  const deletingStrategy = signal<string | null>(null);
+  const exportResult = signal<string | null>(null);
+  const exportFormat = signal<"markdown" | "json">("markdown");
+  const exporting = signal<"markdown" | "json" | "">("");
+  const exportError = signal<string | null>(null);
 
   const strategies = resource(refreshTick, async (_tick, { signal: abort }) =>
     fetchAgentStrategies(abort),
@@ -265,6 +331,8 @@ export function AgentPage() {
     chatError.set(null);
     formError.set("");
     draft.set("");
+    exportResult.set(null);
+    exportError.set(null);
   };
 
   const openSession = async (sessionId: string) => {
@@ -273,6 +341,8 @@ export function AgentPage() {
     turns.set([]);
     chatError.set(null);
     formError.set("");
+    exportResult.set(null);
+    exportError.set(null);
     loadingSession.set(true);
     try {
       const detail = await fetchAgentSessionMessages(sessionId);
@@ -294,6 +364,68 @@ export function AgentPage() {
       toast("会话已删除", { kind: "success", description: title });
     } catch (err) {
       toast("删除会话失败", { kind: "error", description: errorMessage(err) });
+    }
+  };
+
+  const submitStrategy = async () => {
+    if (savingStrategy()) return;
+    const name = newStrategyName().trim();
+    const yaml = newStrategyYaml().trim();
+    if (!name) {
+      strategyFormError.set("请输入策略名称");
+      return;
+    }
+    if (!yaml) {
+      strategyFormError.set("请输入策略 YAML");
+      return;
+    }
+    strategyFormError.set("");
+    savingStrategy.set(true);
+    try {
+      await createAgentStrategy({ name, yaml });
+      newStrategyName.set("");
+      newStrategyYaml.set("");
+      showStrategyForm.set(false);
+      strategies.refetch();
+      toast("自定义策略已创建", { kind: "success", description: name });
+    } catch (err) {
+      strategyFormError.set(errorMessage(err));
+    } finally {
+      savingStrategy.set(false);
+    }
+  };
+
+  const removeStrategy = async (strategy: AgentStrategy) => {
+    if (deletingStrategy()) return;
+    deletingStrategy.set(strategy.name);
+    try {
+      await deleteAgentStrategy(strategy.name);
+      if (selectedStrategyId() === strategy.id) selectedStrategyId.set("");
+      strategies.refetch();
+      toast("策略已删除", { kind: "success", description: strategy.name });
+    } catch (err) {
+      toast("删除策略失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      deletingStrategy.set(null);
+    }
+  };
+
+  const doExport = async (format: "markdown" | "json") => {
+    const sessionId = activeSession();
+    if (!sessionId || exporting()) return;
+    exporting.set(format);
+    exportFormat.set(format);
+    exportError.set(null);
+    exportResult.set(null);
+    try {
+      const text = await exportAgentSession(sessionId, format);
+      exportResult.set(text || "（空导出内容）");
+    } catch (err) {
+      const message = errorMessage(err);
+      exportError.set(message);
+      toast("导出会话失败", { kind: "error", description: message });
+    } finally {
+      exporting.set("");
     }
   };
 
@@ -422,7 +554,7 @@ export function AgentPage() {
       formError.set("请输入股票代码或问题");
       return;
     }
-    if (pending()) return;
+    if (pending() || background()) return;
     formError.set("");
     chatError.set(null);
     chatUnavailable.set(false);
@@ -434,6 +566,22 @@ export function AgentPage() {
     pending.set(true);
     let finished = false;
     try {
+      if (orchestrateMode()) {
+        const response = await orchestrateAgent({
+          message: text,
+          session_id: activeSession(),
+          skills: strategy ? [strategy] : null,
+        });
+        if (response.session_id) activeSession.set(response.session_id);
+        patchTurn(assistantTurn.id, (item) => ({
+          ...item,
+          content: response.synthesis || "（空响应）",
+          rounds: response.rounds ?? [],
+          streaming: false,
+        }));
+        refreshSessions();
+        return;
+      }
       await streamRun(
         {
           message: text,
@@ -461,11 +609,74 @@ export function AgentPage() {
       } else {
         const message = errorMessage(err);
         chatError.set(message);
-        toast("发送失败", { kind: "error", description: message });
+        toast(orchestrateMode() ? "多角色编排失败" : "发送失败", { kind: "error", description: message });
       }
       patchTurn(assistantTurn.id, (item) => ({ ...item, streaming: false }));
     } finally {
       pending.set(false);
+    }
+  };
+
+  const runBackground = async () => {
+    const text = draft().trim();
+    if (!text) {
+      formError.set("请输入股票代码或问题");
+      return;
+    }
+    if (pending() || background()) return;
+    formError.set("");
+    chatError.set(null);
+    chatUnavailable.set(false);
+    const strategy = selectedStrategy();
+    const userTurn = turn("user", text);
+    const assistantTurn = turn("assistant", "", true);
+    turns.set([...turns(), userTurn, assistantTurn]);
+    draft.set("");
+    background.set(true);
+    try {
+      const created = await createAgentRun({
+        message: text,
+        session_id: activeSession(),
+        skills: strategy ? [strategy] : null,
+      });
+      if (created.session_id) activeSession.set(created.session_id);
+      let current = created;
+      let attempts = 0;
+      while (current.status === "queued" || current.status === "running") {
+        if (attempts >= 240) throw new Error("后台任务等待超时");
+        attempts += 1;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        current = await fetchAgentRun(created.run_id);
+      }
+      if (current.session_id) activeSession.set(current.session_id);
+      if (current.status === "failed") {
+        const message = current.error || "后台执行失败";
+        chatError.set(message);
+        patchTurn(assistantTurn.id, (item) => ({
+          ...item,
+          content: `后台执行失败：${message}`,
+          streaming: false,
+        }));
+      } else {
+        patchTurn(assistantTurn.id, (item) => ({
+          ...item,
+          content: current.content || "（空响应）",
+          streaming: false,
+        }));
+        refreshSessions();
+      }
+    } catch (err) {
+      if (isServiceUnavailable(err)) {
+        chatUnavailable.set(true);
+        chatError.set(errorMessage(err));
+      } else {
+        const message = errorMessage(err);
+        chatError.set(message);
+        toast("后台执行失败", { kind: "error", description: message });
+      }
+      patchTurn(assistantTurn.id, (item) => ({ ...item, streaming: false }));
+    } finally {
+      background.set(false);
     }
   };
 
@@ -517,17 +728,91 @@ export function AgentPage() {
                 title="分析策略"
                 meta={strategies() ? `${strategyItems().length} 个` : undefined}
                 action={
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    iconOnly
-                    accessibilityLabel="刷新策略列表"
-                    onPress={() => strategies.refetch()}
-                  >
-                    <Icon icon={RefreshCw} size={14} class="text-current" />
-                  </Button>
+                  <View class="flex-row items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onPress={() => {
+                        showStrategyForm.set(!showStrategyForm());
+                        strategyFormError.set("");
+                      }}
+                      accessibilityLabel="新增自定义策略"
+                    >
+                      <Icon icon={Plus} size={14} class="text-current" />
+                      <Text class="text-xs text-current">自定义</Text>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      iconOnly
+                      accessibilityLabel="刷新策略列表"
+                      onPress={() => strategies.refetch()}
+                    >
+                      <Icon icon={RefreshCw} size={14} class="text-current" />
+                    </Button>
+                  </View>
                 }
               />
+              <If when={showStrategyForm()}>
+                <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-2">
+                  <Field class="min-w-0">
+                    <FieldLabel>
+                      <Text>策略名称</Text>
+                    </FieldLabel>
+                    <Input
+                      value={newStrategyName()}
+                      onChange={({ value }) => {
+                        newStrategyName.set(value);
+                        if (strategyFormError()) strategyFormError.set("");
+                      }}
+                      placeholder="例如：我的均线策略"
+                      accessibilityLabel="策略名称"
+                    />
+                  </Field>
+                  <Field class="min-w-0">
+                    <FieldLabel>
+                      <Text>策略 YAML</Text>
+                    </FieldLabel>
+                    <Textarea
+                      value={newStrategyYaml()}
+                      onChange={({ value }) => {
+                        newStrategyYaml.set(value);
+                        if (strategyFormError()) strategyFormError.set("");
+                      }}
+                      placeholder="例如：name: my_strategy; factors: []"
+                      accessibilityLabel="策略 YAML"
+                      size="sm"
+                      class="max-h-32"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                  </Field>
+                  <If when={strategyFormError()}>
+                    <FieldError>{strategyFormError()}</FieldError>
+                  </If>
+                  <View class="flex-row items-center gap-1">
+                    <Button
+                      size="sm"
+                      onPress={submitStrategy}
+                      loading={savingStrategy()}
+                      accessibilityLabel="保存自定义策略"
+                    >
+                      <Text class="text-xs text-current">保存</Text>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => {
+                        showStrategyForm.set(false);
+                        strategyFormError.set("");
+                      }}
+                      accessibilityLabel="取消新增策略"
+                    >
+                      <Text class="text-xs text-current">取消</Text>
+                    </Button>
+                  </View>
+                </View>
+              </If>
               <If when={strategies.error()}>
                 <ErrorAlert
                   title="无法加载策略列表"
@@ -559,6 +844,7 @@ export function AgentPage() {
                         selected={selectedStrategy() === item().id}
                         isDefault={strategies()?.default_strategy_id === item().id}
                         onSelect={() => selectStrategy(item().id)}
+                        onDelete={() => removeStrategy(item())}
                       />
                     )}
                   </Each>
@@ -646,11 +932,66 @@ export function AgentPage() {
                   {selectedStrategyInfo() ? ` · ${selectedStrategyInfo()?.description}` : ""}
                 </Text>
               </View>
-              <Button variant="outline" size="xs" onPress={newSession} accessibilityLabel="开始新会话">
-                <Icon icon={Plus} size={14} class="text-current" />
-                <Text class="text-xs text-current">新会话</Text>
-              </Button>
+              <View class="flex-row items-center gap-1">
+                <If when={activeSession()}>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onPress={() => doExport("markdown")}
+                    loading={exporting() === "markdown"}
+                    accessibilityLabel="导出会话 Markdown"
+                  >
+                    <Text class="text-xs text-current">Markdown</Text>
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onPress={() => doExport("json")}
+                    loading={exporting() === "json"}
+                    accessibilityLabel="导出会话 JSON"
+                  >
+                    <Text class="text-xs text-current">JSON</Text>
+                  </Button>
+                </If>
+                <Button variant="outline" size="xs" onPress={newSession} accessibilityLabel="开始新会话">
+                  <Icon icon={Plus} size={14} class="text-current" />
+                  <Text class="text-xs text-current">新会话</Text>
+                </Button>
+              </View>
             </View>
+
+            <If when={exportError()}>
+              <View class="border-b border-border px-3 py-2">
+                <Text class="text-xs text-destructive">导出失败：{exportError()}</Text>
+              </View>
+            </If>
+            <If when={exportResult() !== null}>
+              <View class="gap-1 border-b border-border bg-card px-3 py-2">
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs font-medium text-foreground">
+                    会话导出（{exportFormat() === "json" ? "JSON" : "Markdown"}）
+                  </Text>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => {
+                      exportResult.set(null);
+                      exportError.set(null);
+                    }}
+                    accessibilityLabel="关闭导出预览"
+                  >
+                    <Text class="text-xs text-current">关闭</Text>
+                  </Button>
+                </View>
+                <Scroll class="max-h-40" contentClass="gap-0">
+                  <Each of={(exportResult() ?? "").split("\n")} key={(line, index) => `${index}-${line}`}>
+                    {(line) => (
+                      <Text class="select-text font-mono text-xs text-foreground">{line() || " "}</Text>
+                    )}
+                  </Each>
+                </Scroll>
+              </View>
+            </If>
 
             <Scroll class="min-h-0 flex-1" contentClass="gap-3 p-4">
               <If when={loadingSession()}>
@@ -672,10 +1013,12 @@ export function AgentPage() {
                   {(item) => <MessageBubble turn={item()} />}
                 </Each>
               </If>
-              <If when={pending()}>
+              <If when={pending() || background()}>
                 <View class="flex-row items-center gap-2">
                   <Icon icon={Sparkles} size={14} class="text-muted-foreground" />
-                  <Text class="text-xs text-muted-foreground">策略助手正在分析…</Text>
+                  <Text class="text-xs text-muted-foreground">
+                    {background() ? "后台任务执行中…" : "策略助手正在分析…"}
+                  </Text>
                 </View>
               </If>
             </Scroll>
@@ -707,11 +1050,31 @@ export function AgentPage() {
                 <Button
                   onPress={() => send()}
                   loading={pending()}
-                  disabled={pending()}
+                  disabled={pending() || background()}
                   accessibilityLabel="发送问题"
                 >
                   <Icon icon={Sparkles} size={16} class="text-current" />
                   <Text class="text-sm text-current">发送</Text>
+                </Button>
+              </View>
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Switch
+                  checked={orchestrateMode()}
+                  onChange={({ checked }) => orchestrateMode.set(checked)}
+                  accessibilityLabel="多角色编排"
+                  size="sm"
+                >
+                  <Text class="text-xs text-foreground">多角色编排</Text>
+                </Switch>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onPress={() => runBackground()}
+                  loading={background()}
+                  disabled={pending() || background()}
+                  accessibilityLabel="后台执行"
+                >
+                  <Text class="text-xs text-current">后台执行</Text>
                 </Button>
               </View>
               <If when={formError()}>

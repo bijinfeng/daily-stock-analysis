@@ -52,21 +52,25 @@ import {
 } from "nsh-ui";
 import {
   commitCsvImport,
+  commitPortfolioImport,
   createPortfolioAccount,
   createPortfolioTrade,
   deletePortfolioTrade,
   errorMessage,
   fetchCsvBrokers,
   fetchPortfolioAccounts,
+  fetchPortfolioImportFormats,
   fetchPortfolioRisk,
   fetchPortfolioSnapshot,
   fetchPortfolioTrades,
   isServiceUnavailable,
   parseCsvImport,
+  parsePortfolioImport,
   type AccountSnapshot,
   type CsvCommitResult,
   type CsvParseResult,
   type PortfolioAccount,
+  type PortfolioImportFormat,
   type PortfolioPosition,
   type PortfolioTrade,
   type RiskReport,
@@ -108,6 +112,17 @@ function toBase64(text: string): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary);
+}
+
+const IMPORT_FORMAT_LABEL: Record<string, string> = {
+  csv: "CSV",
+  flex: "Flex",
+  xlsx: "XLSX",
+  text: "文本",
+};
+
+function importFormatLabel(format: string): string {
+  return IMPORT_FORMAT_LABEL[format] ?? format.toUpperCase();
 }
 
 function todayText(): string {
@@ -863,6 +878,8 @@ function ImportTab(props: {
   onImportDone: () => void;
 }) {
   const brokers = resource(async ({ signal: abort }) => fetchCsvBrokers(abort));
+  const formats = resource(async ({ signal: abort }) => fetchPortfolioImportFormats(abort));
+  const format = signal("csv");
   const broker = signal("");
   const accountId = signal<number | null>(props.accountId);
   const content = signal("");
@@ -871,6 +888,20 @@ function ImportTab(props: {
   const error = signal("");
   const busy = signal(false);
 
+  const formatItems = (): SelectItem[] => {
+    const items: SelectItem[] = [{ value: "csv", title: importFormatLabel("csv") }];
+    const seen = new Set(["csv"]);
+    for (const item of formats()?.formats ?? []) {
+      if (!item.format || seen.has(item.format)) continue;
+      seen.add(item.format);
+      items.push({ value: item.format, title: importFormatLabel(item.format) });
+    }
+    return items;
+  };
+  const currentLabel = () => importFormatLabel(format());
+  const csvMode = () => format() === "csv";
+  const formatInfo = (): PortfolioImportFormat | null =>
+    (formats()?.formats ?? []).find((item) => item.format === format()) ?? null;
   const brokerItems = (): SelectItem[] =>
     (brokers()?.brokers ?? []).map((item) => ({
       value: item.broker,
@@ -881,22 +912,31 @@ function ImportTab(props: {
     for (const item of brokers()?.brokers ?? []) map[item.broker] = item.display_name || item.broker;
     return map;
   };
+  const changeFormat = (next: string) => {
+    if (next === format()) return;
+    format.set(next);
+    parsed.set(null);
+    committed.set(null);
+    error.set("");
+  };
 
   const doParse = async () => {
     if (busy()) return;
-    if (!broker()) {
+    if (csvMode() && !broker()) {
       error.set("请选择券商标识");
       return;
     }
     if (!content().trim()) {
-      error.set("请粘贴 CSV 内容");
+      error.set(csvMode() ? "请粘贴 CSV 内容" : `请粘贴 ${currentLabel()} 内容`);
       return;
     }
     error.set("");
     committed.set(null);
     busy.set(true);
     try {
-      const response = await parseCsvImport({ broker: broker(), content_base64: toBase64(content()) });
+      const response = csvMode()
+        ? await parseCsvImport({ broker: broker(), content_base64: toBase64(content()) })
+        : await parsePortfolioImport(format(), { content_base64: toBase64(content()) });
       parsed.set(response);
       toast(`解析完成：${response.record_count} 条记录`, { kind: "success" });
     } catch (err) {
@@ -916,12 +956,18 @@ function ImportTab(props: {
     error.set("");
     busy.set(true);
     try {
-      const response = await commitCsvImport({
-        broker: broker(),
-        content_base64: toBase64(content()),
-        account_id: accountId()!,
-        dry_run: false,
-      });
+      const response = csvMode()
+        ? await commitCsvImport({
+            broker: broker(),
+            content_base64: toBase64(content()),
+            account_id: accountId()!,
+            dry_run: false,
+          })
+        : await commitPortfolioImport(format(), {
+            content_base64: toBase64(content()),
+            account_id: accountId()!,
+            dry_run: false,
+          });
       committed.set(response);
       toast(`已导入 ${response.inserted_count} 条交易`, { kind: "success" });
       props.onImportDone();
@@ -935,20 +981,36 @@ function ImportTab(props: {
   return (
     <View class="gap-4">
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
-        <If when={brokers.error()}>
+        <If when={brokers.error() && csvMode()}>
           <ErrorAlert title="无法加载券商列表" error={brokers.error()} onRetry={() => brokers.refetch()} />
         </If>
+        <If when={formats.error()}>
+          <Text class="text-xs text-muted-foreground">
+            扩展导入格式暂不可用：{errorMessage(formats.error())}
+          </Text>
+        </If>
         <View class="flex-row flex-wrap items-end gap-2">
-          <Field class="min-w-[180px] flex-1">
-            <FieldLabel><Text>券商</Text></FieldLabel>
+          <Field class="min-w-[160px] flex-none">
+            <FieldLabel><Text>导入格式</Text></FieldLabel>
             <Select
-              items={brokerItems()}
-              value={broker() || null}
-              onChange={({ value }) => { if (value) broker.set(value); }}
-              placeholder="选择券商"
-              accessibilityLabel="CSV 券商"
+              items={formatItems()}
+              value={format()}
+              onChange={({ value }) => { if (value) changeFormat(value); }}
+              accessibilityLabel="导入格式"
             />
           </Field>
+          <If when={csvMode()}>
+            <Field class="min-w-[180px] flex-1">
+              <FieldLabel><Text>券商</Text></FieldLabel>
+              <Select
+                items={brokerItems()}
+                value={broker() || null}
+                onChange={({ value }) => { if (value) broker.set(value); }}
+                placeholder="选择券商"
+                accessibilityLabel="CSV 券商"
+              />
+            </Field>
+          </If>
           <Field class="min-w-[180px] flex-1">
             <FieldLabel><Text>导入账户</Text></FieldLabel>
             <Select
@@ -956,17 +1018,24 @@ function ImportTab(props: {
               value={accountId() === null ? null : String(accountId())}
               onChange={({ value }) => accountId.set(value ? Number(value) : null)}
               placeholder="选择账户"
-              accessibilityLabel="CSV 导入账户"
+              accessibilityLabel={csvMode() ? "CSV 导入账户" : `${currentLabel()} 导入账户`}
             />
           </Field>
         </View>
+        <If when={!csvMode() && formatInfo()?.description}>
+          <Text class="text-xs text-muted-foreground">{formatInfo()?.description}</Text>
+        </If>
         <Field>
-          <FieldLabel><Text>CSV 内容</Text></FieldLabel>
+          <FieldLabel><Text>{currentLabel()} 内容</Text></FieldLabel>
           <Textarea
             value={content()}
             onChange={({ value }) => content.set(value)}
-            placeholder="粘贴券商导出的 CSV 文本（含表头）"
-            accessibilityLabel="CSV 内容"
+            placeholder={
+              csvMode()
+                ? "粘贴券商导出的 CSV 文本（含表头）"
+                : `粘贴 ${currentLabel()} 导出内容`
+            }
+            accessibilityLabel={`${currentLabel()} 内容`}
             size="sm"
             autoCapitalize="none"
             autoCorrect={false}
@@ -980,14 +1049,14 @@ function ImportTab(props: {
           <FieldError>{error()}</FieldError>
         </If>
         <View class="flex-row flex-wrap items-center gap-2">
-          <Button variant="outline" onPress={doParse} loading={busy()} accessibilityLabel="解析 CSV">
+          <Button variant="outline" onPress={doParse} loading={busy()} accessibilityLabel={`解析 ${currentLabel()}`}>
             <Icon icon={FileUp} size={16} class="text-current" />
-            <Text class="text-sm text-current">解析 CSV</Text>
+            <Text class="text-sm text-current">解析 {currentLabel()}</Text>
           </Button>
-          <Button onPress={doCommit} loading={busy()} disabled={!parsed()} accessibilityLabel="导入 CSV 到账户">
+          <Button onPress={doCommit} loading={busy()} disabled={!parsed()} accessibilityLabel={`导入 ${currentLabel()} 到账户`}>
             <Text class="text-sm text-current">导入到账户</Text>
           </Button>
-          <Button variant="ghost" onPress={() => { content.set(""); parsed.set(null); committed.set(null); }} accessibilityLabel="清空导入">
+          <Button variant="ghost" onPress={() => { content.set(""); parsed.set(null); committed.set(null); error.set(""); }} accessibilityLabel="清空导入">
             <Text class="text-sm text-current">清空</Text>
           </Button>
         </View>
@@ -1000,7 +1069,7 @@ function ImportTab(props: {
             <StatTile label="跳过" value={String(parsed()!.skipped_count)} tone="warning" icon={CircleAlert} />
             <StatTile label="错误" value={String(parsed()!.error_count)} tone="destructive" icon={CircleAlert} />
             <StatTile
-              label="券商"
+              label="来源"
               value={brokerLabels()[parsed()!.broker] ?? parsed()!.broker}
               icon={Briefcase}
             />
@@ -1013,7 +1082,7 @@ function ImportTab(props: {
             </View>
           </If>
           <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-            <Table size="sm" accessibilityLabel="CSV 解析结果">
+            <Table size="sm" accessibilityLabel={`${currentLabel()} 解析结果`}>
               <TableHeader>
                 <TableRow>
                   <TableHead class="w-[110px] flex-none px-3">日期</TableHead>
@@ -1071,8 +1140,12 @@ function ImportTab(props: {
       <If when={!parsed() && !error()}>
         <EmptyState
           icon={FileUp}
-          title="尚未解析 CSV"
-          description="选择券商并粘贴导出的 CSV 文本，先解析预览，再导入到目标账户。"
+          title={`尚未解析 ${currentLabel()}`}
+          description={
+            csvMode()
+              ? "选择券商并粘贴导出的 CSV 文本，先解析预览，再导入到目标账户。"
+              : `选择格式并粘贴 ${currentLabel()} 内容，先解析预览，再导入到目标账户。`
+          }
         />
       </If>
     </View>

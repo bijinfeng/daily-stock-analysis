@@ -715,6 +715,7 @@ function screeningRoutes(overrides: Record<string, unknown> = {}) {
     [`GET ${API}/api/v1/screening/strategies`]: {
       body: { strategies: [screeningStrategy] },
     },
+    [`GET ${API}/api/v1/screening/views`]: { body: { views: [] } },
     [`GET ${API}/api/v1/screening/history?limit=20`]: {
       body: {
         runs: [
@@ -831,6 +832,74 @@ test("opens a persisted screening run from history", async () => {
   expect(text).toContain("运行 run-1");
 });
 
+
+test("loads and deletes a saved screening view", async () => {
+  let deletedId = "";
+  const savedView = {
+    id: "view-1",
+    name: "A 股双低稳健",
+    strategy: "dual_low",
+    market: "cn",
+    params: { max_results: 5, risk_enabled: false, portfolio_diversity_enabled: true },
+    created_at: "2026-12-28T15:00:00",
+    updated_at: "2026-12-28T15:00:00",
+  };
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes({
+      [`GET ${API}/api/v1/screening/views`]: { body: { views: [savedView] } },
+      [`DELETE ${API}/api/v1/screening/views/view-1`]: () => {
+        deletedId = "view-1";
+        return { body: { deleted: 1 } };
+      },
+    }),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("A 股双低稳健");
+  expect(app.texts().join(" ")).toContain("双低选股");
+  await app.press("label:载入视图 A 股双低稳健");
+  await app.waitFor("已载入视图：A 股双低稳健");
+  await app.press("label:删除视图 A 股双低稳健");
+  await app.waitFor("视图已删除");
+  expect(deletedId).toBe("view-1");
+});
+
+test("saves current screening settings as a view", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes({
+      [`POST ${API}/api/v1/screening/views`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          status: 201,
+          body: {
+            id: "view-2",
+            name: "我的选股视图",
+            strategy: "dual_low",
+            market: "cn",
+            params: { max_results: null, risk_enabled: true, portfolio_diversity_enabled: true },
+            created_at: null,
+            updated_at: null,
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("保存的视图");
+  await app.type("label:视图名称", "我的选股视图");
+  await app.press("label:保存当前视图");
+  await app.waitFor("视图已保存");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.name).toBe("我的选股视图");
+  expect(body?.strategy).toBe("dual_low");
+  expect(body?.market).toBe("cn");
+  expect((body?.params as Record<string, unknown> | undefined)?.risk_enabled).toBe(true);
+});
+
 // ---------------------------------------------------------------------------
 // 真实持仓（portfolio-core）
 // ---------------------------------------------------------------------------
@@ -941,6 +1010,15 @@ function portfolioRoutes(overrides: Record<string, unknown> = {}) {
     },
     [`GET ${API}/api/v1/portfolio/imports/csv/brokers`]: {
       body: { brokers: [{ broker: "huatai", aliases: ["ht"], display_name: "华泰证券" }] },
+    },
+    [`GET ${API}/api/v1/portfolio/imports/formats`]: {
+      body: {
+        formats: [
+          { format: "flex", brokers: ["ibkr"], description: "Interactive Brokers Flex 报表" },
+          { format: "xlsx", brokers: [], description: "Excel 交易流水" },
+          { format: "text", brokers: [], description: "纯文本交易记录" },
+        ],
+      },
     },
     ...overrides,
   };
@@ -1084,6 +1162,79 @@ test("parses and commits a CSV import", async () => {
   expect(typeof parse?.content_base64).toBe("string");
   expect((parse?.content_base64 as string).length).toBeGreaterThan(10);
   expect((committedBody as Record<string, unknown> | null)?.account_id).toBe(1);
+});
+
+
+test("parses and commits a Flex portfolio import", async () => {
+  let parsedBody: Record<string, unknown> | null = null;
+  let committedBody: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`POST ${API}/api/v1/portfolio/imports/flex/parse-json`]: (request: { body: string }) => {
+        parsedBody = JSON.parse(request.body);
+        return {
+          body: {
+            broker: "flex",
+            record_count: 1,
+            skipped_count: 0,
+            error_count: 0,
+            records: [
+              {
+                trade_date: "2026-12-02",
+                symbol: "AAPL",
+                side: "buy",
+                quantity: 10,
+                price: 210.5,
+                fee: 1,
+                tax: 0,
+                trade_uid: null,
+                dedup_hash: "flex-hash-1",
+                currency: "USD",
+              },
+            ],
+            errors: [],
+          },
+        };
+      },
+      [`POST ${API}/api/v1/portfolio/imports/flex/commit-json`]: (request: { body: string }) => {
+        committedBody = JSON.parse(request.body);
+        return {
+          body: {
+            account_id: 1,
+            record_count: 1,
+            inserted_count: 1,
+            duplicate_count: 0,
+            failed_count: 0,
+            dry_run: false,
+            errors: [],
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("华泰主账户");
+  await app.press("role:tab[CSV 导入]");
+  await app.waitFor("尚未解析 CSV");
+  await app.press("label:导入格式");
+  await app.press("Flex");
+  await app.waitFor("Flex 内容");
+  await app.press("label:Flex 导入账户");
+  await app.press("华泰主账户");
+  await app.type("label:Flex 内容", "<FlexQueryResponse></FlexQueryResponse>");
+  await app.press("label:解析 Flex");
+  await app.waitFor("解析完成：1 条记录");
+  expect(app.texts()).toContain("AAPL");
+  await app.press("label:导入 Flex 到账户");
+  await app.waitFor("导入完成");
+  const parse = parsedBody as Record<string, unknown> | null;
+  expect(typeof parse?.content_base64).toBe("string");
+  expect((parse?.content_base64 as string).length).toBeGreaterThan(10);
+  const commit = committedBody as Record<string, unknown> | null;
+  expect(commit?.account_id).toBe(1);
+  expect(commit?.dry_run).toBe(false);
 });
 
 test("shows the disabled-plugin state when portfolio answers 503", async () => {
@@ -1668,6 +1819,163 @@ test("shows empty states when agent has no strategies or sessions", async () => 
   await app.waitFor("暂无可用策略");
   await app.waitFor("暂无历史会话，发送第一条问题后会出现在这里。");
   await app.waitFor("开始新的策略对话");
+});
+
+
+test("creates and deletes custom agent strategies", async () => {
+  let posted: Record<string, unknown> | null = null;
+  let deleted = "";
+  const customStrategy = {
+    id: "custom_demo",
+    name: "我的均线策略",
+    description: "用户自定义策略说明",
+    category: "自定义",
+    source: "custom",
+  };
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`GET ${API}/api/v1/agent/strategies`]: {
+        body: { strategies: [agentStrategies[0], customStrategy], default_strategy_id: "bull_trend" },
+      },
+      [`POST ${API}/api/v1/agent/strategies`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return { status: 201, body: customStrategy };
+      },
+      [`DELETE ${API}/api/v1/agent/strategies/${encodeURIComponent("我的均线策略")}`]: () => {
+        deleted = "我的均线策略";
+        return { body: { deleted: 1 } };
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("我的均线策略");
+  const initial = app.texts().join(" ");
+  expect(initial).toContain("自定义");
+  expect(initial).toContain("内置");
+  await app.press("label:新增自定义策略");
+  await app.waitFor("策略 YAML");
+  await app.type("label:策略名称", "新自定义策略");
+  await app.type("label:策略 YAML", "name: new_custom_strategy");
+  await app.press("label:保存自定义策略");
+  await app.waitFor("自定义策略已创建");
+  expect((posted as Record<string, unknown> | null)?.name).toBe("新自定义策略");
+  expect((posted as Record<string, unknown> | null)?.yaml).toContain("new_custom_strategy");
+  await app.press("label:删除策略 我的均线策略");
+  await app.waitFor("策略已删除");
+  expect(deleted).toBe("我的均线策略");
+});
+
+test("exports the active agent session as markdown", async () => {
+  let exported = false;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`GET ${API}/api/v1/agent/chat/sessions/sess-1`]: {
+        body: {
+          session_id: "sess-1",
+          messages: [
+            { role: "user", content: "茅台的趋势如何？" },
+            { role: "assistant", content: "当前处于上升通道。" },
+          ],
+          session_state: { selected_skill_ids: ["bull_trend"] },
+        },
+      },
+      [`GET ${API}/api/v1/agent/chat/sessions/sess-1/export?format=markdown`]: () => {
+        exported = true;
+        return {
+          headers: { "content-type": "text/markdown; charset=utf-8" },
+          body: "# 策略问股会话\n\n- 用户：茅台的趋势如何？\n- 助手：当前处于上升通道。",
+        };
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("茅台趋势分析");
+  await app.press("label:打开会话 茅台趋势分析");
+  await app.waitFor("当前处于上升通道。");
+  await app.press("label:导出会话 Markdown");
+  await app.waitFor("# 策略问股会话");
+  expect(exported).toBe(true);
+  expect(app.texts().join(" ")).toContain("当前处于上升通道。");
+});
+
+test("runs an agent background run and polls until done", async () => {
+  let posted: Record<string, unknown> | null = null;
+  let polls = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/runs`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          status: 202,
+          body: { run_id: "run-bg", session_id: "sess-bg", status: "queued" },
+        };
+      },
+      [`GET ${API}/api/v1/agent/runs/run-bg`]: () => {
+        polls += 1;
+        return {
+          body:
+            polls < 2
+              ? { run_id: "run-bg", session_id: "sess-bg", status: "running" }
+              : {
+                  run_id: "run-bg",
+                  session_id: "sess-bg",
+                  status: "succeeded",
+                  content: "后台分析完成：均线多头。",
+                },
+        };
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.type("label:策略问股输入", "后台分析 600519");
+  await app.press("label:后台执行");
+  await app.waitFor("后台分析完成：均线多头。");
+  expect(polls).toBeGreaterThanOrEqual(2);
+  expect((posted as Record<string, unknown> | null)?.message).toBe("后台分析 600519");
+  expect(app.texts().join(" ")).toContain("会话 sess-bg");
+});
+
+test("orchestrates multiple agent roles and shows rounds plus synthesis", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/orchestrate`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          body: {
+            synthesis: "综合结论：趋势偏多但需控制仓位。",
+            rounds: [
+              { role: "多头研究员", content: "均线多头排列。" },
+              { role: "空头研究员", content: "估值偏高。" },
+            ],
+            session_id: "sess-orch",
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.press("label:多角色编排");
+  await app.type("label:策略问股输入", "多角色分析 600519");
+  await app.press("label:发送问题");
+  await app.waitFor("综合结论：趋势偏多但需控制仓位。");
+  const text = app.texts().join(" ");
+  expect(text).toContain("多头研究员");
+  expect(text).toContain("均线多头排列。");
+  expect(text).toContain("空头研究员");
+  expect(text).toContain("估值偏高。");
+  expect((posted as Record<string, unknown> | null)?.message).toBe("多角色分析 600519");
+  expect(text).toContain("会话 sess-orch");
 });
 
 // ---------------------------------------------------------------------------

@@ -463,6 +463,170 @@ async fn import_brokers(State(state): State<Arc<ApiState>>) -> Result<Json<Value
     })))
 }
 
+async fn import_formats(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let _service = service(&state)?;
+    Ok(Json(serde_json::json!({
+        "formats": portfolio_core::import::list_formats()
+    })))
+}
+
+fn decode_base64(content: &str) -> Result<Vec<u8>, ApiError> {
+    base64::engine::general_purpose::STANDARD
+        .decode(content.trim())
+        .map_err(|_| ApiError::bad_request_code("validation_error", "invalid base64 content"))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct FlexImportRequest {
+    content_base64: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct FlexCommitRequest {
+    content_base64: String,
+    account_id: i64,
+    dry_run: bool,
+}
+
+async fn parse_flex_json(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<FlexImportRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let _service = service(&state)?;
+    let bytes = decode_base64(&request.content_base64)?;
+    let parsed = portfolio_core::import::parse_flex(&bytes).map_err(map_error)?;
+    Ok(Json(serde_json::to_value(parsed).unwrap_or(Value::Null)))
+}
+
+async fn commit_flex_json(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<FlexCommitRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let bytes = decode_base64(&request.content_base64)?;
+    let parsed = portfolio_core::import::parse_flex(&bytes).map_err(map_error)?;
+    let result = portfolio_core::import::commit(
+        &service,
+        request.account_id,
+        &parsed.broker,
+        &parsed.records,
+        request.dry_run,
+    )
+    .map_err(map_error)?;
+    Ok(Json(serde_json::to_value(result).unwrap_or(Value::Null)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct XlsxImportRequest {
+    content_base64: String,
+    broker: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct XlsxCommitRequest {
+    content_base64: String,
+    broker: Option<String>,
+    account_id: i64,
+    dry_run: bool,
+}
+
+async fn parse_xlsx_json(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<XlsxImportRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let _service = service(&state)?;
+    let bytes = decode_base64(&request.content_base64)?;
+    let parsed = portfolio_core::import::parse_xlsx(&bytes, request.broker.as_deref())
+        .map_err(map_error)?;
+    Ok(Json(serde_json::to_value(parsed).unwrap_or(Value::Null)))
+}
+
+async fn commit_xlsx_json(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<XlsxCommitRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let bytes = decode_base64(&request.content_base64)?;
+    let parsed = portfolio_core::import::parse_xlsx(&bytes, request.broker.as_deref())
+        .map_err(map_error)?;
+    let result = portfolio_core::import::commit(
+        &service,
+        request.account_id,
+        &parsed.broker,
+        &parsed.records,
+        request.dry_run,
+    )
+    .map_err(map_error)?;
+    Ok(Json(serde_json::to_value(result).unwrap_or(Value::Null)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TextImportRequest {
+    content: String,
+    content_base64: Option<String>,
+    broker: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TextCommitRequest {
+    content: String,
+    content_base64: Option<String>,
+    broker: Option<String>,
+    account_id: i64,
+    dry_run: bool,
+}
+
+fn resolve_text_content(content: String, content_base64: Option<&str>) -> Result<String, ApiError> {
+    if !content.is_empty() {
+        return Ok(content);
+    }
+    match content_base64.filter(|value| !value.trim().is_empty()) {
+        Some(encoded) => {
+            let bytes = decode_base64(encoded)?;
+            String::from_utf8(bytes).map_err(|_| {
+                ApiError::bad_request_code("validation_error", "content_base64 is not valid UTF-8")
+            })
+        }
+        None => Ok(String::new()),
+    }
+}
+
+async fn parse_text_json(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<TextImportRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let _service = service(&state)?;
+    let content = resolve_text_content(request.content, request.content_base64.as_deref())?;
+    let parsed =
+        portfolio_core::import::parse_text(&content, request.broker.as_deref()).map_err(map_error)?;
+    Ok(Json(serde_json::to_value(parsed).unwrap_or(Value::Null)))
+}
+
+async fn commit_text_json(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<TextCommitRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let content = resolve_text_content(request.content, request.content_base64.as_deref())?;
+    let parsed =
+        portfolio_core::import::parse_text(&content, request.broker.as_deref()).map_err(map_error)?;
+    let result = portfolio_core::import::commit(
+        &service,
+        request.account_id,
+        &parsed.broker,
+        &parsed.records,
+        request.dry_run,
+    )
+    .map_err(map_error)?;
+    Ok(Json(serde_json::to_value(result).unwrap_or(Value::Null)))
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct FxRefreshQuery {
@@ -676,6 +840,13 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/api/v1/portfolio/imports/csv/parse-json", axum::routing::post(parse_import_json))
         .route("/api/v1/portfolio/imports/csv/commit", axum::routing::post(commit_import))
         .route("/api/v1/portfolio/imports/csv/commit-json", axum::routing::post(commit_import_json))
+        .route("/api/v1/portfolio/imports/formats", get(import_formats))
+        .route("/api/v1/portfolio/imports/flex/parse-json", axum::routing::post(parse_flex_json))
+        .route("/api/v1/portfolio/imports/flex/commit-json", axum::routing::post(commit_flex_json))
+        .route("/api/v1/portfolio/imports/xlsx/parse-json", axum::routing::post(parse_xlsx_json))
+        .route("/api/v1/portfolio/imports/xlsx/commit-json", axum::routing::post(commit_xlsx_json))
+        .route("/api/v1/portfolio/imports/text/parse-json", axum::routing::post(parse_text_json))
+        .route("/api/v1/portfolio/imports/text/commit-json", axum::routing::post(commit_text_json))
         .route("/api/v1/portfolio/fx/refresh", axum::routing::post(refresh_fx))
         .route(
             "/api/v1/portfolio/positions/{symbol}/analysis",
@@ -908,5 +1079,162 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(missing["message"].as_str().unwrap().contains("000001"));
+    }
+
+    #[tokio::test]
+    async fn import_formats_lists_supported_and_blocked_formats() {
+        let (status, body) = call(state(true), "GET", "/api/v1/portfolio/imports/formats", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let formats = body["formats"].as_array().unwrap();
+        let ids: Vec<&str> = formats
+            .iter()
+            .map(|item| item["format"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["csv", "flex", "xlsx", "text", "image"]);
+        let csv = formats.iter().find(|item| item["format"] == "csv").unwrap();
+        assert!(csv["brokers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|broker| broker == "huatai"));
+        let image = formats.iter().find(|item| item["format"] == "image").unwrap();
+        assert_eq!(image["available"], false);
+    }
+
+    #[tokio::test]
+    async fn flex_import_parses_and_commits_with_dedup() {
+        let state = state(true);
+        let (_, account) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/accounts",
+            Some(serde_json::json!({"name": "Main"})),
+        )
+        .await;
+        let account_id = account["id"].as_i64().unwrap();
+        let xml = r#"<FlexQueryResponse><FlexStatements count="1"><FlexStatement accountId="U1"><Trades><Trade symbol="AAPL" tradeDate="20250102" quantity="100" tradePrice="150.5" buySell="BUY" ibCommission="-1.25" currency="USD" tradeID="T1"/></Trades></FlexStatement></FlexStatements></FlexQueryResponse>"#;
+        let content = base64::engine::general_purpose::STANDARD.encode(xml);
+        let (status, parsed) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/imports/flex/parse-json",
+            Some(serde_json::json!({"content_base64": content})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{parsed}");
+        assert_eq!(parsed["record_count"], 1);
+        assert_eq!(parsed["records"][0]["symbol"], "AAPL");
+        assert_eq!(parsed["records"][0]["fee"], 1.25);
+        let request = serde_json::json!({
+            "content_base64": content,
+            "account_id": account_id,
+            "dry_run": false
+        });
+        let (status, first) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/imports/flex/commit-json",
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["inserted_count"], 1);
+        let (_, second) = call(
+            state,
+            "POST",
+            "/api/v1/portfolio/imports/flex/commit-json",
+            Some(request),
+        )
+        .await;
+        assert_eq!(second["inserted_count"], 0);
+        assert_eq!(second["duplicate_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn text_import_parses_and_commits_with_dedup() {
+        let state = state(true);
+        let (_, account) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/accounts",
+            Some(serde_json::json!({"name": "Main"})),
+        )
+        .await;
+        let account_id = account["id"].as_i64().unwrap();
+        let text = "600519 买入 100 1500.00 2025-01-02\n2025-01-03,000001,买入,200,10.5,手续费5\n";
+        let (status, parsed) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/imports/text/parse-json",
+            Some(serde_json::json!({"content": text})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{parsed}");
+        assert_eq!(parsed["record_count"], 2);
+        assert_eq!(parsed["records"][1]["side"], "buy");
+        assert_eq!(parsed["records"][1]["fee"], 5.0);
+        let request = serde_json::json!({
+            "content": text,
+            "account_id": account_id,
+            "dry_run": false
+        });
+        let (status, first) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/imports/text/commit-json",
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["inserted_count"], 2);
+        let (_, second) = call(
+            state,
+            "POST",
+            "/api/v1/portfolio/imports/text/commit-json",
+            Some(request),
+        )
+        .await;
+        assert_eq!(second["inserted_count"], 0);
+        assert_eq!(second["duplicate_count"], 2);
+    }
+
+    fn minimal_xlsx() -> Vec<u8> {
+        use std::io::Write;
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file("xl/worksheets/sheet1.xml", options)
+                .unwrap();
+            writer
+                .write_all(
+                    r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="B1" t="inlineStr"><is><t>Symbol</t></is></c><c r="C1" t="inlineStr"><is><t>Side</t></is></c><c r="D1" t="inlineStr"><is><t>Quantity</t></is></c><c r="E1" t="inlineStr"><is><t>Price</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>2025-01-02</t></is></c><c r="B2" t="inlineStr"><is><t>600519</t></is></c><c r="C2" t="inlineStr"><is><t>买入</t></is></c><c r="D2"><v>100</v></c><c r="E2"><v>1500</v></c></row></sheetData></worksheet>"#
+                        .as_bytes(),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        buffer.into_inner()
+    }
+
+    #[tokio::test]
+    async fn xlsx_import_parses_json_base64() {
+        let state = state(true);
+        let content = base64::engine::general_purpose::STANDARD.encode(minimal_xlsx());
+        let (status, parsed) = call(
+            state,
+            "POST",
+            "/api/v1/portfolio/imports/xlsx/parse-json",
+            Some(serde_json::json!({"content_base64": content})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{parsed}");
+        assert_eq!(parsed["record_count"], 1);
+        assert_eq!(parsed["records"][0]["symbol"], "600519");
+        assert_eq!(parsed["records"][0]["side"], "buy");
+        assert_eq!(parsed["records"][0]["quantity"], 100.0);
+        assert_eq!(parsed["records"][0]["price"], 1500.0);
     }
 }

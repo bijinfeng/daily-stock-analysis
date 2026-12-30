@@ -593,6 +593,20 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 11,
+        name: "screening_saved_views_init",
+        sql: "CREATE TABLE IF NOT EXISTS screening_saved_views (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              name TEXT NOT NULL,\n\
+              strategy TEXT,\n\
+              market TEXT,\n\
+              params_json TEXT NOT NULL,\n\
+              created_at TEXT,\n\
+              updated_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_screening_saved_views_created ON screening_saved_views(created_at);",
+    },
+    Migration {
+        version: 12,
         name: "agent_custom_strategies_and_run_content",
         sql: "CREATE TABLE IF NOT EXISTS agent_custom_strategies (\n\
               name TEXT PRIMARY KEY,\n\
