@@ -41,7 +41,7 @@
 - `config_fields` 审计 91/202 命中：仅源码大小写不敏感扫描的提示信息，非门禁。
 - Docker 镜像构建未在本环境验证（镜像 registry 访问受限）；`Dockerfile`/`docker-compose.yml` 已提交，`just docker-build` 需在可访问 registry 的环境执行。
 - 无真实 API key 端到端验证：LLM / Agent / 搜索 / Bot 测试使用 MockCompletionModel、fixture 与无凭据 503 路径。
-- 分析任务仍在请求内同步执行，无后台 worker 认领/实时推送；`/api/v1/history` 删除仍为占位。
+- 分析任务仍在请求内同步执行，无后台 worker 认领/实时推送（`/api/v1/history` 删除已实现）。
 - 桌面/Web 真机切换与 Electron 数据迁移仅文档与导入向导覆盖，未做真实安装包升级演练。
 - 路由审计 143/148：剩余 5 条为 Web 静态包路由，`route_inventory` 显式豁免。
 
