@@ -1,6 +1,7 @@
 //! Shared server composition for desktop (in-process) and standalone Web deployment.
 
 pub mod alert_worker;
+pub mod bot;
 pub mod llm;
 pub mod notify;
 pub mod search;
@@ -30,6 +31,7 @@ pub struct BuiltinRuntime {
     pub screening: Option<screening_core::ScreeningService>,
     pub llm: llm_core::LlmRegistry,
     pub search: search_core::SearchRegistry,
+    pub bot: bot::BotRuntime,
     pub usage: Option<usage_core::UsageService>,
     #[cfg(feature = "agent-core")]
     pub agent: Option<agent_core::AgentService>,
@@ -375,6 +377,15 @@ pub fn register_builtin_plugins_with(
         }
         Some(agent)
     };
+    let bot_runtime = bot::register_bot_plugins(
+        host,
+        transport.clone(),
+        database.clone(),
+        Some(registry.clone()),
+        Some(analysis_service.clone()),
+        #[cfg(feature = "agent-core")]
+        agent_service.clone(),
+    );
     tracing::info!(
         feature_set = %features,
         providers = registry.ids().len(),
@@ -392,6 +403,7 @@ pub fn register_builtin_plugins_with(
         screening: Some(screening_service),
         llm: llm_registry_for_runtime,
         search: search_registry,
+        bot: bot_runtime,
         usage: Some(usage_service),
         #[cfg(feature = "agent-core")]
         agent: agent_service,
@@ -1205,6 +1217,60 @@ mod tests {
             Some(Arc::new(FixtureTransport::default())),
         );
         assert!(state.extension::<search_core::SearchRegistry>().is_some());
+    }
+
+    #[cfg(feature = "standard")]
+    #[test]
+    fn builtin_registration_exposes_bot_core_and_platforms() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let statuses = host.report().statuses;
+        assert!(statuses.iter().any(|status| status.id == "bot-core"));
+        for plugin_id in [
+            "bot.feishu_stream",
+            "bot.dingtalk",
+            "bot.wecom_aibot",
+            "bot.discord",
+        ] {
+            assert!(
+                statuses.iter().any(|status| status.id == plugin_id),
+                "missing bot plugin {plugin_id}"
+            );
+        }
+        assert_eq!(
+            runtime.bot.registry.ids(),
+            vec!["feishu_stream", "dingtalk", "wecom_aibot", "discord"]
+        );
+        // Without credentials the platforms stay registered but inactive.
+        assert_eq!(runtime.bot.active_count(), 0);
+        assert_eq!(runtime.bot.task_count(), 0);
+    }
+
+    #[cfg(feature = "standard")]
+    #[test]
+    fn host_toggle_is_synced_to_bot_registry() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        host.set_enabled("bot.discord", false).unwrap();
+        assert!(!runtime.bot.registry.is_enabled("discord"));
+        host.set_enabled("bot.discord", true).unwrap();
+        assert!(runtime.bot.registry.is_enabled("discord"));
+    }
+
+    #[cfg(feature = "standard")]
+    #[tokio::test]
+    async fn bot_dispatcher_answers_help_and_status_without_network() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let help = runtime.bot.dispatcher.respond("bot:test:1", "/help").await;
+        assert!(help.contains("/quote"));
+        assert!(help.contains("/analyze"));
+        let status = runtime.bot.dispatcher.respond("bot:test:1", "/status").await;
+        assert!(status.contains("DSA bot online"));
+        let unknown = runtime.bot.dispatcher.respond("bot:test:1", "/nope").await;
+        assert!(unknown.contains("未知命令"));
+        let chat = runtime.bot.dispatcher.respond("bot:test:1", "hello").await;
+        assert!(chat.contains("分析助手"));
     }
 
     #[tokio::test]

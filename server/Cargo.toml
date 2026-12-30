@@ -59,6 +59,10 @@ standard = [
   "search-minimax",
   "search-searxng",
   "search-sentiment",
+  "bot-feishu-stream",
+  "bot-dingtalk",
+  "bot-wecom-aibot",
+  "bot-discord",
   "market-sina",
   "market-eastmoney",
   "market-stooq",
@@ -151,6 +155,11 @@ search-brave = ["dep:search-brave"]
 search-minimax = ["dep:search-minimax"]
 search-searxng = ["dep:search-searxng"]
 search-sentiment = ["dep:search-sentiment"]
+# Bot long-connection platform plugins (the `bot-core` kernel is always compiled in).
+bot-feishu-stream = ["dep:bot-feishu-stream"]
+bot-dingtalk = ["dep:bot-dingtalk"]
+bot-wecom-aibot = ["dep:bot-wecom-aibot"]
+bot-discord = ["dep:bot-discord"]
 agent-core = ["dep:agent-core"]
 
 [dependencies]
@@ -233,6 +242,11 @@ search-brave = { path = "../plugins/search-brave", optional = true }
 search-minimax = { path = "../plugins/search-minimax", optional = true }
 search-searxng = { path = "../plugins/search-searxng", optional = true }
 search-sentiment = { path = "../plugins/search-sentiment", optional = true }
+bot-core = { path = "../plugins/bot-core" }
+bot-feishu-stream = { path = "../plugins/bot-feishu-stream", optional = true }
+bot-dingtalk = { path = "../plugins/bot-dingtalk", optional = true }
+bot-wecom-aibot = { path = "../plugins/bot-wecom-aibot", optional = true }
+bot-discord = { path = "../plugins/bot-discord", optional = true }
 decision-signals-core = { path = "../plugins/decision-signals" }
 market-core = { path = "../plugins/market-core" }
 market-akshare = { path = "../plugins/market-akshare", optional = true }
