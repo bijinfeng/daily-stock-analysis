@@ -57,6 +57,10 @@ verify: test-rust test-native test-ui
 build-server:
     CARGO_BUILD_JOBS={{jobs}} cargo +{{toolchain}} build --release -p dsa-server
 
+# Trimmed release server binary (`lite`: tencent + ollama + local-cli only)
+build-server-lite:
+    CARGO_BUILD_JOBS={{jobs}} cargo +{{toolchain}} build --release -p dsa-server --no-default-features --features lite
+
 # Full 16-source server; requires protoc (set PROTOC to the binary path)
 build-server-full:
     PROTOC={{protoc}} CARGO_BUILD_JOBS={{jobs}} cargo +{{toolchain}} build --release -p dsa-server --features full
@@ -80,6 +84,18 @@ upstream-golden kind:
 # Web bundle
 build-web:
     nsh build
+
+# Deployable static web site (index.html + content-hashed assets in .nsh/out)
+package-web:
+    nsh package --target web
+
+# Docker image for a feature tier: `just docker-build lite|standard|full`
+docker-build features="standard":
+    docker build --build-arg DSA_FEATURES={{features}} -t dsa-server:{{features}} .
+
+# API server + nginx static bundle; run `just package-web` first
+docker-up:
+    docker compose up --build
 
 # Run the API server locally
 server:
