@@ -19,6 +19,14 @@ import {
   toast,
 } from "nsh-ui";
 import {
+  A2uiStore,
+  A2uiSurface,
+  BASIC_CATALOG_V1_ID,
+  Catalog,
+  buildV10BasicCatalogDocument,
+  createBasicCatalogRegistry,
+} from "../../vendor/a2ui-nsh/src/index";
+import {
   deleteAgentSession,
   errorMessage,
   fetchAgentSessions,
@@ -26,8 +34,9 @@ import {
   fetchAgentStatus,
   fetchAgentStrategies,
   isServiceUnavailable,
-  sendAgentChat,
+  streamRun,
   type AgentChatMessage,
+  type AgentStreamEvent,
   type AgentStrategy,
 } from "../api";
 import {
@@ -39,13 +48,34 @@ import {
   SectionHeading,
 } from "../components";
 
+interface ToolTraceItem {
+  id: string;
+  name: string;
+  args: string;
+  result: string;
+  done: boolean;
+}
+
 interface ChatTurn {
   id: number;
   role: string;
   content: string;
+  streaming?: boolean;
+  tools: ToolTraceItem[];
+  a2ui?: A2uiStore;
+  a2uiError?: string | null;
 }
 
+const A2UI_REGISTRY = createBasicCatalogRegistry(BASIC_CATALOG_V1_ID);
+
 let turnSeq = 0;
+
+function createA2uiStore(): A2uiStore {
+  return new A2uiStore({
+    catalogs: [Catalog.fromJson(buildV10BasicCatalogDocument())],
+    strictMode: true,
+  });
+}
 
 function turnOf(message: AgentChatMessage): ChatTurn {
   turnSeq += 1;
@@ -53,18 +83,34 @@ function turnOf(message: AgentChatMessage): ChatTurn {
     id: turnSeq,
     role: String(message.role ?? "assistant"),
     content: String(message.content ?? ""),
+    tools: [],
   };
 }
 
-function turn(role: string, content: string): ChatTurn {
+function turn(role: string, content: string, streaming = false): ChatTurn {
   turnSeq += 1;
-  return { id: turnSeq, role, content };
+  return { id: turnSeq, role, content, streaming, tools: [] };
 }
 
 function roleLabel(role: string): string {
   if (role === "user") return "我";
   if (role === "assistant") return "策略助手";
   return role;
+}
+
+function excerpt(value: unknown, max: number): string {
+  let text = "";
+  if (typeof value === "string") {
+    text = value;
+  } else if (value !== undefined && value !== null) {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = String(value);
+    }
+  }
+  text = text.trim();
+  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 function StrategyCard(props: { strategy: AgentStrategy; selected: boolean; isDefault: boolean; onSelect: () => void }) {
@@ -91,8 +137,41 @@ function StrategyCard(props: { strategy: AgentStrategy; selected: boolean; isDef
   );
 }
 
+function ToolTrace(props: { tools: ToolTraceItem[] }) {
+  return (
+    <View class="gap-1 rounded-(--radius-md) border border-border bg-muted/60 p-2">
+      <Text class="text-[11px] font-medium text-muted-foreground">工具调用</Text>
+      <Each of={props.tools} key={(tool) => tool.id}>
+        {(tool) => (
+          <View class="gap-0.5 rounded-(--radius-sm) bg-card px-2 py-1.5">
+            <View class="flex-row items-center gap-1.5">
+              <Icon icon={Sparkles} size={12} class="text-muted-foreground" />
+              <Text class="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">{tool().name}</Text>
+              <Badge variant={tool().done ? "success" : "secondary"} presentation="dot">
+                {tool().done ? "已完成" : "运行中"}
+              </Badge>
+            </View>
+            <If when={tool().args}>
+              <Text class="font-mono text-[11px] text-muted-foreground">{tool().args}</Text>
+            </If>
+            <If when={tool().result}>
+              <Text class="text-xs text-foreground">{tool().result}</Text>
+            </If>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
 function MessageBubble(props: { turn: ChatTurn }) {
   const isUser = () => props.turn.role === "user";
+  const showBubble = () =>
+    isUser() || props.turn.content.length > 0 || props.turn.streaming === true;
+  const contentText = () => {
+    if (props.turn.content.length > 0) return props.turn.content;
+    return props.turn.streaming ? "正在生成…" : "";
+  };
   return (
     <View class={`w-full flex-row gap-2 ${isUser() ? "justify-end" : "justify-start"}`}>
       <If when={!isUser()}>
@@ -100,13 +179,32 @@ function MessageBubble(props: { turn: ChatTurn }) {
           <Icon icon={Bot} size={14} class="text-muted-foreground" />
         </View>
       </If>
-      <View class={`max-w-[80%] gap-1 rounded-(--radius-md) px-3 py-2 ${isUser() ? "bg-primary" : "border border-border bg-card"}`}>
-        <Text class={`text-xs font-medium ${isUser() ? "text-primary-foreground" : "text-muted-foreground"}`}>
-          {roleLabel(props.turn.role)}
-        </Text>
-        <Text class={`select-text text-sm ${isUser() ? "text-primary-foreground" : "text-foreground"}`}>
-          {props.turn.content}
-        </Text>
+      <View class={`min-w-0 gap-2 ${isUser() ? "max-w-[80%]" : "max-w-[85%] flex-1"}`}>
+        <If when={showBubble()}>
+          <View class={`gap-1 rounded-(--radius-md) px-3 py-2 ${isUser() ? "bg-primary" : "border border-border bg-card"}`}>
+            <Text class={`text-xs font-medium ${isUser() ? "text-primary-foreground" : "text-muted-foreground"}`}>
+              {roleLabel(props.turn.role)}
+            </Text>
+            <Text class={`select-text text-sm ${isUser() ? "text-primary-foreground" : "text-foreground"}`}>
+              {contentText()}
+            </Text>
+          </View>
+        </If>
+        <If when={props.turn.tools.length > 0}>
+          <ToolTrace tools={props.turn.tools} />
+        </If>
+        <If when={props.turn.a2ui}>
+          {(store) => (
+            <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-2">
+              <Each of={store().surfaces()} key={(surface) => surface.surfaceId}>
+                {(surface) => <A2uiSurface store={surface()} registry={A2UI_REGISTRY} />}
+              </Each>
+            </View>
+          )}
+        </If>
+        <If when={props.turn.a2uiError}>
+          <Text class="text-xs text-destructive">A2UI 渲染失败：{props.turn.a2uiError}</Text>
+        </If>
       </View>
     </View>
   );
@@ -122,6 +220,7 @@ export function AgentPage() {
   const pending = signal(false);
   const loadingSession = signal(false);
   const chatError = signal<string | null>(null);
+  const chatUnavailable = signal(false);
   const formError = signal("");
 
   const strategies = resource(refreshTick, async (_tick, { signal: abort }) =>
@@ -135,7 +234,9 @@ export function AgentPage() {
   );
 
   const unavailable = () =>
-    isServiceUnavailable(strategies.error()) || isServiceUnavailable(sessions.error());
+    chatUnavailable() ||
+    isServiceUnavailable(strategies.error()) ||
+    isServiceUnavailable(sessions.error());
 
   const strategyItems = () => strategies()?.strategies ?? [];
   const sessionItems = () => sessions()?.sessions ?? [];
@@ -147,10 +248,16 @@ export function AgentPage() {
   const selectedStrategyInfo = () =>
     strategyItems().find((item) => item.id === selectedStrategy()) ?? null;
   const retryAll = () => {
+    chatUnavailable.set(false);
+    chatError.set(null);
     refreshTick.set(refreshTick() + 1);
     sessionsTick.set(sessionsTick() + 1);
   };
   const refreshSessions = () => sessionsTick.set(sessionsTick() + 1);
+
+  const patchTurn = (id: number, patch: (current: ChatTurn) => ChatTurn) => {
+    turns.set(turns().map((item) => (item.id === id ? patch(item) : item)));
+  };
 
   const newSession = () => {
     activeSession.set(null);
@@ -194,6 +301,121 @@ export function AgentPage() {
     selectedStrategyId.set(id);
   };
 
+  const handleStreamEvent = (assistantId: number, event: AgentStreamEvent) => {
+    switch (event.type) {
+      case "RUN_STARTED": {
+        if (typeof event.threadId === "string" && event.threadId) {
+          activeSession.set(event.threadId);
+        }
+        break;
+      }
+      case "TEXT_MESSAGE_START": {
+        patchTurn(assistantId, (item) => ({ ...item, streaming: true }));
+        break;
+      }
+      case "TEXT_MESSAGE_CONTENT": {
+        const delta = typeof event.delta === "string" ? event.delta : "";
+        if (!delta) break;
+        patchTurn(assistantId, (item) => ({ ...item, content: item.content + delta, streaming: true }));
+        break;
+      }
+      case "TEXT_MESSAGE_END": {
+        patchTurn(assistantId, (item) => ({ ...item, streaming: false }));
+        break;
+      }
+      case "TOOL_CALL_START": {
+        const toolCallId = String(event.toolCallId ?? `tool-${Date.now()}`);
+        const name = String(event.toolCallName ?? "tool");
+        patchTurn(assistantId, (item) => ({
+          ...item,
+          tools: [
+            ...item.tools,
+            { id: toolCallId, name, args: "", result: "", done: false },
+          ],
+        }));
+        break;
+      }
+      case "TOOL_CALL_ARGS": {
+        const toolCallId = String(event.toolCallId ?? "");
+        const delta = typeof event.delta === "string" ? event.delta : "";
+        if (!toolCallId || !delta) break;
+        patchTurn(assistantId, (item) => ({
+          ...item,
+          tools: item.tools.map((tool) =>
+            tool.id === toolCallId ? { ...tool, args: excerpt(tool.args + delta, 160) } : tool,
+          ),
+        }));
+        break;
+      }
+      case "TOOL_CALL_END": {
+        break;
+      }
+      case "TOOL_CALL_RESULT": {
+        const toolCallId = String(event.toolCallId ?? "");
+        const content = excerpt(event.content, 220);
+        patchTurn(assistantId, (item) => {
+          const existing = item.tools.find((tool) => tool.id === toolCallId);
+          if (existing) {
+            return {
+              ...item,
+              tools: item.tools.map((tool) =>
+                tool.id === toolCallId ? { ...tool, result: content, done: true } : tool,
+              ),
+            };
+          }
+          return {
+            ...item,
+            tools: [
+              ...item.tools,
+              { id: toolCallId || `tool-${Date.now()}`, name: String(event.role ?? "tool"), args: "", result: content, done: true },
+            ],
+          };
+        });
+        break;
+      }
+      case "ACTIVITY_SNAPSHOT": {
+        if (event.activityType !== "a2ui") break;
+        let failure: string | null = null;
+        let store = turns().find((item) => item.id === assistantId)?.a2ui;
+        if (!store) {
+          try {
+            store = createA2uiStore();
+          } catch (err) {
+            failure = errorMessage(err);
+          }
+        }
+        if (store) {
+          try {
+            store.processMessages([event.content]);
+          } catch (err) {
+            failure = errorMessage(err);
+          }
+        }
+        patchTurn(assistantId, (item) => ({
+          ...item,
+          a2ui: store ?? item.a2ui,
+          a2uiError: failure,
+        }));
+        break;
+      }
+      case "RUN_FINISHED": {
+        if (typeof event.threadId === "string" && event.threadId) {
+          activeSession.set(event.threadId);
+        }
+        patchTurn(assistantId, (item) => ({ ...item, streaming: false }));
+        break;
+      }
+      case "RUN_ERROR": {
+        const message = typeof event.message === "string" && event.message ? event.message : "策略运行失败";
+        chatError.set(message);
+        patchTurn(assistantId, (item) => ({ ...item, streaming: false }));
+        break;
+      }
+      default:
+        break;
+    }
+  };
+
   const send = async () => {
     const text = draft().trim();
     if (!text) {
@@ -203,24 +425,45 @@ export function AgentPage() {
     if (pending()) return;
     formError.set("");
     chatError.set(null);
+    chatUnavailable.set(false);
     const strategy = selectedStrategy();
-    turns.set([...turns(), turn("user", text)]);
+    const userTurn = turn("user", text);
+    const assistantTurn = turn("assistant", "", true);
+    turns.set([...turns(), userTurn, assistantTurn]);
     draft.set("");
     pending.set(true);
+    let finished = false;
     try {
-      const response = await sendAgentChat({
-        message: text,
-        session_id: activeSession(),
-        skills: strategy ? [strategy] : null,
+      await streamRun(
+        {
+          message: text,
+          session_id: activeSession(),
+          skills: strategy ? [strategy] : null,
+        },
+        {
+          onEvent: (event) => {
+            if (event.type === "RUN_FINISHED") finished = true;
+            handleStreamEvent(assistantTurn.id, event);
+          },
+        },
+      );
+      patchTurn(assistantTurn.id, (item) => {
+        if (!item.content && item.tools.length === 0 && !item.a2ui) {
+          return { ...item, content: "（空响应）", streaming: false };
+        }
+        return { ...item, streaming: false };
       });
-      const content = response.content || response.error || "（空响应）";
-      turns.set([...turns(), turn("assistant", content)]);
-      if (response.session_id) activeSession.set(response.session_id);
-      if (!response.success && response.error) chatError.set(response.error);
-      refreshSessions();
+      if (finished) refreshSessions();
     } catch (err) {
-      chatError.set(errorMessage(err));
-      toast("发送失败", { kind: "error", description: errorMessage(err) });
+      if (isServiceUnavailable(err)) {
+        chatUnavailable.set(true);
+        chatError.set(errorMessage(err));
+      } else {
+        const message = errorMessage(err);
+        chatError.set(message);
+        toast("发送失败", { kind: "error", description: message });
+      }
+      patchTurn(assistantTurn.id, (item) => ({ ...item, streaming: false }));
     } finally {
       pending.set(false);
     }
