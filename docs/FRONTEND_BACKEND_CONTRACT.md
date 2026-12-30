@@ -53,12 +53,12 @@ SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数�
 | GET | `/api/v1/history/comparison/{stock_code}` | 历史对比 |
 | GET | `/api/v1/history/stocks` | 某股票历史列表 |
 | GET | `/api/v1/history/daily` | 日报历史 |
-| DELETE | `/api/v1/history/{record_id}` | 删除单条 |
-| DELETE | `/api/v1/history/by-code/{stock_code}` | 按股票删除 |
+| DELETE | `/api/v1/history` | body `{record_ids:[...]}` → 从 `analysis_history` 删除并返回 `{deleted,record_ids}`；空列表或非正整数 id 422，缺失 id 返回 `{deleted:0}` |
+| DELETE | `/api/v1/history/by-code/{stock_code}` | 按股票删除并返回 `{deleted,stock_code}`；空 code 422，无记录返回 `{deleted:0}` |
 | GET | `/api/v1/market-sentiment/snapshots` | 情绪快照列表 |
 | POST | `/api/v1/market-sentiment/snapshots` | 创建快照 |
 | GET | `/api/v1/market-sentiment/snapshots/{trade_date}` | 指定日快照 |
-| GET | `/api/v1/market-sentiment/trend` | 情绪趋势 |
+| GET | `/api/v1/market-sentiment/trend` | 情绪趋势；`sessions` 显式提供时按其计算，否则从 `stock_daily` 去重交易日推导（不足时按工作日回退）；`end_date` 必须为交易日且具备完整窗口，否则 422 |
 | POST | `/api/v1/market-sentiment/narratives` | 创建叙事 |
 | GET | `/api/v1/history/{record_id}/share-image-html` | 报告分享页 HTML（`text/html`），记录不存在 404 |
 | GET | `/api/v1/history/{record_id}/share-image` | 报告分享图 SVG（`image/svg+xml`），记录不存在 404 |
