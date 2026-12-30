@@ -1404,24 +1404,29 @@ function agentRoutes(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function sseBody(events: unknown[]): string {
+  return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+}
+
+const SSE_HEADERS = { "content-type": "text/event-stream; charset=utf-8" };
+
 test("lists agent strategies and sends a chat message", async () => {
   let posted: Record<string, unknown> | null = null;
   const app = await open("./App.tsx", {
     width: 1440,
     height: 900,
     network: agentRoutes({
-      [`POST ${API}/api/v1/agent/chat`]: (request: { body: string }) => {
+      [`POST ${API}/api/v1/agent/chat/stream`]: (request: { body: string }) => {
         posted = JSON.parse(request.body);
         return {
-          body: {
-            success: true,
-            content: "均线呈多头排列，建议关注回踩机会。",
-            session_id: "sess-new",
-            error: null,
-            session_state_version: 1,
-            session_generation: "g-1",
-            session_state: { selected_skill_ids: ["chan_theory"] },
-          },
+          headers: SSE_HEADERS,
+          body: sseBody([
+            { type: "RUN_STARTED", threadId: "sess-new", runId: "r-1" },
+            { type: "TEXT_MESSAGE_START", messageId: "m-1", role: "assistant" },
+            { type: "TEXT_MESSAGE_CONTENT", messageId: "m-1", delta: "均线呈多头排列，建议关注回踩机会。" },
+            { type: "TEXT_MESSAGE_END", messageId: "m-1" },
+            { type: "RUN_FINISHED", threadId: "sess-new", runId: "r-1" },
+          ]),
         };
       },
     }),
@@ -1442,6 +1447,137 @@ test("lists agent strategies and sends a chat message", async () => {
   expect(body?.message).toBe("分析 600519 的趋势");
   expect((body?.skills as string[])?.[0]).toBe("chan_theory");
   expect(body?.session_id).toBe(undefined);
+});
+
+test("streams agent text deltas and a tool trace across split SSE chunks", async () => {
+  const full = [
+    ": keep-alive comment\n\n",
+    sseBody([
+      { type: "RUN_STARTED", threadId: "sess-stream", runId: "r-2" },
+      { type: "TOOL_CALL_START", toolCallId: "tc-1", toolCallName: "get_realtime_quote", parentMessageId: "m-2" },
+      { type: "TOOL_CALL_ARGS", toolCallId: "tc-1", delta: '{"code":"600519"}' },
+      { type: "TOOL_CALL_END", toolCallId: "tc-1" },
+    ]),
+    // Multi-line `data:` frame (JSON whitespace may span lines).
+    'data: {"type":"TOOL_CALL_RESULT","messageId":"m-3",\ndata: "toolCallId":"tc-1","role":"tool","content":"贵州茅台 最新价 1728.00"}\n\n',
+    sseBody([
+      { type: "TEXT_MESSAGE_START", messageId: "m-2", role: "assistant" },
+      { type: "TEXT_MESSAGE_CONTENT", messageId: "m-2", delta: "均线" },
+      { type: "TEXT_MESSAGE_CONTENT", messageId: "m-2", delta: "多头排列。" },
+      { type: "TEXT_MESSAGE_END", messageId: "m-2" },
+      { type: "RUN_FINISHED", threadId: "sess-stream", runId: "r-2" },
+    ]),
+  ].join("");
+  const cut1 = 43;
+  const cut2 = Math.floor(full.length / 2);
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/chat/stream`]: {
+        headers: SSE_HEADERS,
+        body: full.slice(0, cut1),
+        parts: [
+          { body: full.slice(cut1, cut2), delay: 20 },
+          { body: full.slice(cut2), delay: 20 },
+        ],
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.type("label:策略问股输入", "看看茅台实时价格");
+  await app.press("label:发送问题");
+  await app.waitFor("均线多头排列。");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("工具调用");
+  expect(text).toContain("get_realtime_quote");
+  expect(text).toContain("已完成");
+  expect(text).toContain('{"code":"600519"}');
+  expect(text).toContain("贵州茅台 最新价 1728.00");
+  expect(text).toContain("会话 sess-stream");
+});
+
+test("renders an A2UI activity surface inside the assistant turn", async () => {
+  const surface = {
+    version: "1.0",
+    createSurface: {
+      surfaceId: "s_agent",
+      catalogId: "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      dataModel: { title: "回测结果卡片", summary: "年化收益 12.5%" },
+      components: [
+        { id: "root", component: "Column", children: ["t_title", "t_summary"] },
+        { id: "t_title", component: "Text", text: { "@path": "/title" }, variant: "body" },
+        { id: "t_summary", component: "Text", text: { "@path": "/summary" }, variant: "caption" },
+      ],
+    },
+  };
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/chat/stream`]: {
+        headers: SSE_HEADERS,
+        body: sseBody([
+          { type: "RUN_STARTED", threadId: "sess-a2ui", runId: "r-3" },
+          { type: "ACTIVITY_SNAPSHOT", messageId: "m-4", activityType: "a2ui", content: surface, replace: true },
+          { type: "RUN_FINISHED", threadId: "sess-a2ui", runId: "r-3" },
+        ]),
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.type("label:策略问股输入", "生成回测卡片");
+  await app.press("label:发送问题");
+  await app.waitFor("回测结果卡片");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("年化收益 12.5%");
+  expect(text).toContain("会话 sess-a2ui");
+});
+
+test("falls back to a plain JSON ChatResponse when the agent stream is not SSE", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/chat/stream`]: {
+        body: {
+          success: true,
+          content: "JSON 回退：趋势仍然向上。",
+          session_id: "sess-json",
+          error: null,
+          session_state_version: 1,
+          session_generation: "g-json",
+          session_state: { selected_skill_ids: null },
+        },
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.type("label:策略问股输入", "分析 600519");
+  await app.press("label:发送问题");
+  await app.waitFor("JSON 回退：趋势仍然向上。");
+  expect(app.texts().join(" ")).toContain("会话 sess-json");
+});
+
+test("shows the unavailable alert and error when the agent stream answers 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/chat/stream`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "no LLM provider configured" },
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.type("label:策略问股输入", "分析 600519");
+  await app.press("label:发送问题");
+  await app.waitFor("策略问股不可用 · 该功能插件已禁用");
 });
 
 test("opens an existing agent chat session and restores its messages", async () => {

@@ -1346,6 +1346,234 @@ export function sendAgentChat(input: {
   });
 }
 
+export interface AgentStreamEvent {
+  type: string;
+  threadId?: string;
+  runId?: string;
+  messageId?: string;
+  role?: string;
+  delta?: string;
+  toolCallId?: string;
+  toolCallName?: string;
+  parentMessageId?: string;
+  activityType?: string;
+  content?: unknown;
+  replace?: boolean;
+  message?: string;
+  code?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentStreamHandlers {
+  onEvent: (event: AgentStreamEvent) => void;
+}
+
+export interface AgentChatInput {
+  message: string;
+  session_id?: string | null;
+  skills?: string[] | null;
+  request_id?: string;
+  context?: Record<string, unknown>;
+}
+
+function agentChatBody(input: AgentChatInput): Record<string, unknown> {
+  return {
+    message: input.message,
+    ...(input.session_id ? { session_id: input.session_id } : {}),
+    ...(input.skills && input.skills.length ? { skills: input.skills } : {}),
+    ...(input.request_id ? { request_id: input.request_id } : {}),
+    ...(input.context ? { context: input.context } : {}),
+  };
+}
+
+/** Emits one parsed JSON value as AG-UI events, expanding ChatResponse fallbacks. */
+function emitAgentEvents(value: unknown, onEvent: (event: AgentStreamEvent) => void) {
+  if (Array.isArray(value)) {
+    for (const item of value) emitAgentEvents(item, onEvent);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.type === "string") {
+    onEvent(obj as AgentStreamEvent);
+    return;
+  }
+  // Non-streaming fallback: a plain ChatResponse ({success, content, session_id}).
+  if (typeof obj.content === "string") {
+    const messageId = "fallback-1";
+    onEvent({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" });
+    if (obj.content) onEvent({ type: "TEXT_MESSAGE_CONTENT", messageId, delta: obj.content });
+    onEvent({ type: "TEXT_MESSAGE_END", messageId });
+    if (obj.success === false && obj.error) {
+      onEvent({
+        type: "RUN_ERROR",
+        message: String(obj.error),
+        code: "run_error",
+        threadId: typeof obj.session_id === "string" ? obj.session_id : undefined,
+      });
+    } else {
+      onEvent({
+        type: "RUN_FINISHED",
+        threadId: typeof obj.session_id === "string" ? obj.session_id : undefined,
+        runId: "",
+      });
+    }
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof Error && error.name === "AbortError") ||
+    (typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError")
+  );
+}
+
+/**
+ * Runs one AG-UI 1.0 agent turn over POST `/api/v1/agent/chat/stream` and
+ * dispatches every parsed SSE event to `handlers.onEvent`. SSE framing is
+ * parsed incrementally so chunks may split anywhere (lines, multi-line `data:`,
+ * comments, CRLF). Non-SSE responses (plain JSON) are accepted as a fallback.
+ * Non-2xx answers throw `ApiError` with the HTTP status.
+ */
+export async function streamRun(
+  input: AgentChatInput,
+  handlers: AgentStreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException("aborted", "AbortError");
+  }
+  const response = await fetch(`${apiBase()}/api/v1/agent/chat/stream`, {
+    method: "POST",
+    headers: {
+      Accept: "text/event-stream, application/json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(agentChatBody(input)),
+    signal,
+    credentials: "include",
+  });
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+  const onEvent = handlers.onEvent;
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.includes("text/event-stream")) {
+    const text = await response.text();
+    if (!text.trim()) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new ApiError(response.status, "invalid_response", "服务端响应不是有效的 SSE 或 JSON");
+    }
+    emitAgentEvents(parsed, onEvent);
+    return;
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (!text.trim()) return;
+    for (const line of text.split(/\r\n|\n|\r/)) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("data:")) {
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        try {
+          emitAgentEvents(JSON.parse(payload), onEvent);
+        } catch {
+          // Ignore malformed frames.
+        }
+      }
+    }
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  const dataLines: string[] = [];
+
+  const dispatchFrame = () => {
+    if (dataLines.length === 0) return;
+    const payload = dataLines.join("\n").trim();
+    dataLines.length = 0;
+    if (!payload || payload === "[DONE]") return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    emitAgentEvents(parsed, onEvent);
+  };
+
+  const consumeLine = (line: string) => {
+    if (line === "") {
+      dispatchFrame();
+      return;
+    }
+    if (line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "data") dataLines.push(value);
+  };
+
+  const consumeText = (flush: boolean) => {
+    while (true) {
+      const match = /\r\n|\n|\r/.exec(pending);
+      if (!match) break;
+      if (match[0] === "\r" && match.index === pending.length - 1 && !flush) break;
+      const line = pending.slice(0, match.index);
+      pending = pending.slice(match.index + match[0].length);
+      consumeLine(line);
+    }
+    if (flush) {
+      if (pending.length > 0) {
+        consumeLine(pending);
+        pending = "";
+      }
+      dispatchFrame();
+    }
+  };
+
+  const cancelOnAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener("abort", cancelOnAbort, { once: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (signal?.aborted) {
+        throw new DOMException("aborted", "AbortError");
+      }
+      if (value) {
+        pending += decoder.decode(value, { stream: true });
+        consumeText(false);
+      }
+    }
+    if (signal?.aborted) {
+      throw new DOMException("aborted", "AbortError");
+    }
+    pending += decoder.decode();
+    consumeText(true);
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error)) {
+      throw error instanceof Error ? error : new DOMException("aborted", "AbortError");
+    }
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancelOnAbort);
+    try {
+      await reader.releaseLock();
+    } catch {
+      // Already released or cancelled.
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 错误工具
 // ---------------------------------------------------------------------------
