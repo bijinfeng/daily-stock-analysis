@@ -12,10 +12,12 @@ encoding_rs.workspace = true
 dsa-plugin-api = { path = "../../crates/dsa-plugin-api" }
 dsa-service-storage = { path = "../../crates/dsa-service-storage" }
 rusqlite.workspace = true
+roxmltree = "0.21"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

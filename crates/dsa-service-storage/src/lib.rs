@@ -591,6 +591,20 @@ pub const MIGRATIONS: &[Migration] = &[
               CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_candidate ON skill_opinion_outcomes(engine_version, eval_status, updated_at);\n\
               CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_horizon_status ON skill_opinion_outcomes(engine_version, horizon, eval_status);",
     },
+    Migration {
+        version: 11,
+        name: "screening_saved_views_init",
+        sql: "CREATE TABLE IF NOT EXISTS screening_saved_views (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              name TEXT NOT NULL,\n\
+              strategy TEXT,\n\
+              market TEXT,\n\
+              params_json TEXT NOT NULL,\n\
+              created_at TEXT,\n\
+              updated_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_screening_saved_views_created ON screening_saved_views(created_at);",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

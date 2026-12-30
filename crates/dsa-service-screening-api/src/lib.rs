@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dsa_service_api::{ApiError, ApiState};
@@ -20,7 +20,7 @@ use rusqlite::OptionalExtension;
 use screening_core::filter::check_hard_filters;
 use screening_core::models::{filters_for_market, Pick};
 use screening_core::strategy::{default_strategy_for_market, load_builtin_strategies};
-use screening_core::{ScreenRequest, ScreeningError, ScreeningService};
+use screening_core::{SavedViewInput, ScreenRequest, ScreeningError, ScreeningService};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -785,6 +785,72 @@ async fn analyze_top(
     })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct SavedViewRequest {
+    name: String,
+    strategy: Option<String>,
+    market: Option<String>,
+    params: Option<Value>,
+}
+
+fn is_empty_params(params: &Value) -> bool {
+    match params {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+async fn list_views(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let views = screening_core::list_saved_views(&service).map_err(map_error)?;
+    Ok(Json(json!({ "views": views })))
+}
+
+async fn create_view(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<SavedViewRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let name = request.name.trim().to_owned();
+    if name.is_empty() {
+        return Err(ApiError::unprocessable("name must not be empty"));
+    }
+    let params = match request.params {
+        Some(params) if !is_empty_params(&params) => params,
+        Some(_) => return Err(ApiError::unprocessable("params must not be empty")),
+        None => return Err(ApiError::unprocessable("params is required")),
+    };
+    let view = screening_core::create_saved_view(
+        &service,
+        SavedViewInput {
+            name,
+            strategy: request.strategy,
+            market: request.market,
+            params,
+        },
+    )
+    .map_err(map_error)?;
+    Ok(Json(serde_json::to_value(view).unwrap_or(Value::Null)))
+}
+
+async fn delete_view(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    if !screening_core::delete_saved_view(&service, id).map_err(map_error)? {
+        return Err(ApiError::not_found_code(
+            "screening_view_not_found",
+            format!("screening saved view not found: {id}"),
+        ));
+    }
+    Ok(Json(json!({ "deleted": 1 })))
+}
+
 pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
         .route("/api/v1/screening/status", get(status))
@@ -809,6 +875,8 @@ pub fn routes() -> Router<Arc<ApiState>> {
             "/api/v1/screening/runs/{run_id}/analyze-top",
             post(analyze_top),
         )
+        .route("/api/v1/screening/views", get(list_views).post(create_view))
+        .route("/api/v1/screening/views/{id}", delete(delete_view))
 }
 
 #[cfg(test)]
@@ -1045,5 +1113,80 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(source_history["runs_analyzed"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn saved_views_roundtrip_and_validation() {
+        let state = state(true);
+        let (status, empty) = call(state.clone(), "GET", "/api/v1/screening/views", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["views"].as_array().unwrap().len(), 0);
+
+        let (status, missing_name) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/views",
+            Some(json!({"name": " ", "params": {"strategy": "dual_low"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{missing_name}");
+
+        let (status, empty_params) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/views",
+            Some(json!({"name": "My view", "params": {}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{empty_params}");
+
+        let (status, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/views",
+            Some(json!({
+                "name": "My view",
+                "strategy": "dual_low",
+                "market": "cn",
+                "params": {"strategy": "dual_low", "max_results": 20}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_i64().unwrap();
+        assert_eq!(created["name"], "My view");
+        assert_eq!(created["strategy"], "dual_low");
+        assert_eq!(created["market"], "cn");
+        assert_eq!(created["params"]["max_results"], 20);
+        assert!(created["created_at"].as_str().is_some_and(|value| !value.is_empty()));
+
+        let (status, listed) = call(state.clone(), "GET", "/api/v1/screening/views", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let views = listed["views"].as_array().unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0]["id"], id);
+
+        let (status, deleted) = call(
+            state.clone(),
+            "DELETE",
+            &format!("/api/v1/screening/views/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        assert_eq!(deleted["deleted"], 1);
+
+        let (status, missing) = call(
+            state.clone(),
+            "DELETE",
+            &format!("/api/v1/screening/views/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+        assert_eq!(missing["error"], "screening_view_not_found");
+
+        let (_, listed) = call(state, "GET", "/api/v1/screening/views", None).await;
+        assert_eq!(listed["views"].as_array().unwrap().len(), 0);
     }
 }
