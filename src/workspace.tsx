@@ -594,12 +594,10 @@ export function HomePage(props: {
     const value = props.query.trim();
     if (!value) {
       analyzeError.set("请输入股票代码");
-      toast("请输入股票代码", { kind: "error" });
       return;
     }
     if (!validStockCode(value)) {
       analyzeError.set("股票代码格式无效：仅支持字母、数字和 .，最多 16 位");
-      toast("股票代码格式无效", { kind: "error", description: "仅支持字母、数字和 .，最多 16 位" });
       return;
     }
     analyzeError.set("");

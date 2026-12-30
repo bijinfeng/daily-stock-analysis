@@ -243,7 +243,7 @@ export function login(password: string): Promise<{ ok: boolean; authEnabled: boo
 }
 
 export function logout(): Promise<{ ok: boolean }> {
-  return postJson("/api/auth/logout");
+  return postJson("/api/v1/auth/logout");
 }
 
 export interface AuthSettingsInput {

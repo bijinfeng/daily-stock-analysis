@@ -33,8 +33,6 @@ import {
   FieldDescription,
   FieldError,
   FieldLabel,
-  Input,
-  NumberInput,
   Popover,
   PopoverDescription,
   PopoverHeader,
@@ -42,7 +40,6 @@ import {
   Progress,
   RadioGroup,
   RadioGroupItem,
-  Select,
   Sheet,
   SheetClose,
   SheetContent,
@@ -52,7 +49,6 @@ import {
   SheetTitle,
   Skeleton,
   Slider,
-  Switch,
   Table,
   TableBody,
   TableCell,
@@ -62,13 +58,11 @@ import {
   Tabs,
   TabsContent,
   TabsList,
-  TabsTrigger,
-  Textarea,
   Tooltip,
   toast,
   type SelectItem,
 } from "nsh-ui";
-import { Button } from "../components/ui";
+import { Button, Input, NumberInput, Select, Switch, TabsTrigger, Textarea } from "../components/ui";
 import {
   DisabledAlert,
   EmptyState,

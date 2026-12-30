@@ -34,17 +34,13 @@ import {
   FieldDescription,
   FieldError,
   FieldLabel,
-  Input,
-  Select,
-  Switch,
   Tabs,
   TabsContent,
   TabsList,
-  TabsTrigger,
   toast,
   type SelectItem,
 } from "nsh-ui";
-import { Button } from "../components/ui";
+import { Button, Input, Select, Switch, TabsTrigger } from "../components/ui";
 import {
   createAlertRule,
   deleteAlertRule,

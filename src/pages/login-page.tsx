@@ -25,14 +25,13 @@ import {
   FieldDescription,
   FieldError,
   FieldLabel,
-  Input,
   InputGroup,
   InputGroupAddon,
   InputGroupPasswordToggle,
   Skeleton,
   toast,
 } from "nsh-ui";
-import { Button } from "../components/ui";
+import { Button, Input } from "../components/ui";
 import {
   errorMessage,
   fetchAuthStatus,

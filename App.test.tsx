@@ -3562,6 +3562,40 @@ test("Round C: redirects to password login when auth is enabled and unauthentica
   expect(text).not.toContain("系统设置");
 });
 
+test("logs out through the API from the sidebar and returns to login", async () => {
+  let loggedIn = true;
+  let logoutCalls = 0;
+  const status = () => ({
+    authEnabled: true,
+    loggedIn,
+    passwordSet: true,
+    passwordChangeable: true,
+    setupState: "enabled",
+  });
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/v1/auth/status`]: () => ({ body: status() }),
+      [`GET ${API}/api/auth/status`]: () => ({ body: status() }),
+      [`POST ${API}/api/v1/auth/logout`]: () => {
+        logoutCalls += 1;
+        loggedIn = false;
+        return { body: { ok: true } };
+      },
+    }),
+  });
+  await app.waitFor("快速分析");
+  await app.press("label:退出登录");
+  await app.waitFor("退出登录？");
+  await app.press("label:确认退出登录");
+  await app.waitFor("输入管理员密码");
+  expect(logoutCalls).toBe(1);
+  const text = app.texts().join(" ");
+  expect(text).toContain("输入管理员密码");
+  expect(text).not.toContain("当前会话已通过登录验证");
+});
+
 test("Round C: creates a decision signal from the signals page form", async () => {
   let posted: Record<string, unknown> | null = null;
   const app = await open("./App.tsx", {

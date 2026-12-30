@@ -16,7 +16,7 @@ import { SignalsPage } from "./src/pages/signals-page";
 import { UsagePage } from "./src/pages/usage-page";
 import { initRouter, navigate, route, unknownRoute } from "./src/router";
 import { restorePreferences } from "./src/store";
-import { fetchAuthStatus } from "./src/api";
+import { errorMessage, fetchAuthStatus, logout } from "./src/api";
 import type { RouteId } from "./src/routes";
 
 function App() {
@@ -58,6 +58,16 @@ function App() {
     authOverride.set(false);
     navigate("login");
     authTick.set(authTick() + 1);
+  };
+
+  const logoutFromShell = async () => {
+    try {
+      await logout();
+    } catch (err) {
+      toast("退出登录失败", { kind: "error", description: errorMessage(err) });
+      return;
+    }
+    afterLogout();
   };
 
   const refresh = () => {
@@ -138,7 +148,7 @@ function App() {
       </View>
     </If>
     <If when={!authScreen()}>
-      <Shell onRefresh={refresh} refreshing={refreshing()} authEnabled={auth()?.authEnabled === true && auth()?.loggedIn === true} onLogout={afterLogout}>
+      <Shell onRefresh={refresh} refreshing={refreshing()} authEnabled={auth()?.authEnabled === true && auth()?.loggedIn === true} onLogout={logoutFromShell}>
         {page()}
         <Toaster class="max-w-sm self-end" offset={{ top: 56, right: 16, bottom: null }} />
       </Shell>

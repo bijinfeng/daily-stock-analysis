@@ -40,18 +40,15 @@ import {
   Field,
   FieldDescription,
   FieldLabel,
-  Input,
-  Select,
   Tabs,
   TabsContent,
   TabsList,
-  TabsTrigger,
   Tooltip,
   toast,
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
-import { Button } from "../components/ui";
+import { Button, Input, Select, TabsTrigger } from "../components/ui";
 import {
   applyLegacyImport,
   errorMessage,

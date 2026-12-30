@@ -933,12 +933,6 @@ export function AgentPage() {
               <SectionHeading
                 title="历史会话"
                 meta={sessions() ? `${sessionItems().length} 个` : undefined}
-                action={
-                  <Button variant="ghost" size="xs" onPress={newSession} accessibilityLabel="新建会话">
-                    <Icon icon={Plus} size={14} class="text-current" />
-                    <Text class="text-xs text-current">新会话</Text>
-                  </Button>
-                }
               />
               <If when={sessions.error()}>
                 <ErrorAlert

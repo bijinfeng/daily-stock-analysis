@@ -1,4 +1,4 @@
-import { Image, Scroll, Text, View, resource, signal, windowSize, type JSX } from "nsh";
+import { Image, Scroll, Text, View, effect, resource, signal, windowSize, type JSX } from "nsh";
 import { Head } from "nsh/web";
 import { Icon } from "nsh-icon";
 import {
@@ -278,6 +278,18 @@ function WindowDragArea() {
 
 function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled?: boolean; onLogout?: () => void }) {
   const compact = () => windowSize().width < 1050;
+  effect(() => {
+    if (!mobileNavOpen()) return;
+    const scope = globalThis as {
+      addEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+      removeEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+    };
+    const onKeyDown = (event: { key?: string }) => {
+      if (event.key === "Escape" || event.key === "escape") setMobileNavOpen(false);
+    };
+    scope.addEventListener?.("keydown", onKeyDown);
+    return () => scope.removeEventListener?.("keydown", onKeyDown);
+  });
   const alerts = resource(() => "topbar-alerts", async (_key, { signal: abort }) => {
     try {
       return await fetchAlertRules({ page_size: 100 }, abort);

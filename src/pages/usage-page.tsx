@@ -18,11 +18,10 @@ import {
   EmptyTitle,
   Field,
   FieldLabel,
-  Select,
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
-import { Button } from "../components/ui";
+import { Button, Select } from "../components/ui";
 import {
   fetchUsageDashboard,
   fetchUsageSummary,
