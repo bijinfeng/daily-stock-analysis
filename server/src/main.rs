@@ -17,9 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "lite"
     };
-    let builtin = register_builtin_plugins(&host, feature_set)?;
+    let mut builtin = register_builtin_plugins(&host, feature_set)?;
     host.init().await?;
     host.start().await?;
+    builtin.bot.start();
 
     let ui = Arc::new(RwLock::new(default_ui_registry()));
     let state = AuthState {
@@ -55,6 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    builtin.bot.shutdown().await;
     let stopped = host.stop_all().await?;
     tracing::info!("stopped {} plugins in reverse order", stopped.len());
     Ok(())

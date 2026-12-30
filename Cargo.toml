@@ -92,6 +92,7 @@ members = [
   "plugins/notify-serverchan3",
   "plugins/screening-core",
   "plugins/agent-core",
+  "plugins/bot-core",
   "plugins/bot-dingtalk",
   "plugins/bot-discord",
   "plugins/bot-feishu-stream",

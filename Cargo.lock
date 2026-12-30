@@ -320,11 +320,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "bot-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "dsa-plugin-api",
+ "dsa-service-storage",
+ "futures-util",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-tungstenite 0.27.0",
+ "tracing",
+]
+
+[[package]]
 name = "bot-dingtalk"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bot-core",
  "dsa-plugin-api",
+ "dsa-service-http",
  "serde_json",
  "tokio",
 ]
@@ -334,7 +355,9 @@ name = "bot-discord"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bot-core",
  "dsa-plugin-api",
+ "dsa-service-http",
  "serde_json",
  "tokio",
 ]
@@ -344,7 +367,9 @@ name = "bot-feishu-stream"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bot-core",
  "dsa-plugin-api",
+ "dsa-service-http",
  "serde_json",
  "tokio",
 ]
@@ -354,7 +379,9 @@ name = "bot-wecom-aibot"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bot-core",
  "dsa-plugin-api",
+ "dsa-service-http",
  "serde_json",
  "tokio",
 ]
@@ -754,6 +781,11 @@ dependencies = [
  "async-trait",
  "axum",
  "backtest-core",
+ "bot-core",
+ "bot-dingtalk",
+ "bot-discord",
+ "bot-feishu-stream",
+ "bot-wecom-aibot",
  "chrono",
  "decision-signals-core",
  "dsa-plugin-api",
@@ -4914,6 +4946,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite 0.27.0",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
