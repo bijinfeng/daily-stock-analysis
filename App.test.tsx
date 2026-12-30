@@ -1371,6 +1371,170 @@ test("runs archived evaluation and reports processed counts", async () => {
 });
 
 // ---------------------------------------------------------------------------
+// 策略问股（agent-core）
+// ---------------------------------------------------------------------------
+
+const agentStrategies = [
+  { id: "bull_trend", name: "趋势多头", description: "识别均线多头排列与回踩买点", category: "技术面" },
+  { id: "chan_theory", name: "缠论结构", description: "基于缠论识别中枢与买卖点", category: "技术面" },
+];
+
+const agentStatus = {
+  backend: "rig",
+  available: true,
+  experimental: false,
+  version: "0.1.0",
+  error_code: null,
+  message: null,
+};
+
+const agentSessions = [
+  { session_id: "sess-1", title: "茅台趋势分析", message_count: 2, created_at: "2026-12-28T09:30:00", last_active: "2026-12-28T09:35:00" },
+  { session_id: "sess-2", title: "宁德时代风险", message_count: 1, created_at: "2026-12-27T14:00:00", last_active: "2026-12-27T14:02:00" },
+];
+
+function agentRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/agent/strategies`]: {
+      body: { strategies: agentStrategies, default_strategy_id: "bull_trend" },
+    },
+    [`GET ${API}/api/v1/agent/status`]: { body: agentStatus },
+    [`GET ${API}/api/v1/agent/chat/sessions?limit=50`]: { body: { sessions: agentSessions } },
+    ...overrides,
+  };
+}
+
+test("lists agent strategies and sends a chat message", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/chat`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          body: {
+            success: true,
+            content: "均线呈多头排列，建议关注回踩机会。",
+            session_id: "sess-new",
+            error: null,
+            session_state_version: 1,
+            session_generation: "g-1",
+            session_state: { selected_skill_ids: ["chan_theory"] },
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.waitFor("趋势多头");
+  await app.waitFor("缠论结构");
+  expect(app.texts()).toContain("茅台趋势分析");
+  await app.press("label:选择策略 缠论结构");
+  await app.type("label:策略问股输入", "分析 600519 的趋势");
+  await app.press("label:发送问题");
+  await app.waitFor("均线呈多头排列，建议关注回踩机会。");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("分析 600519 的趋势");
+  expect(text).toContain("会话 sess-new");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.message).toBe("分析 600519 的趋势");
+  expect((body?.skills as string[])?.[0]).toBe("chan_theory");
+  expect(body?.session_id).toBe(undefined);
+});
+
+test("opens an existing agent chat session and restores its messages", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`GET ${API}/api/v1/agent/chat/sessions/sess-1`]: {
+        body: {
+          session_id: "sess-1",
+          messages: [
+            { role: "user", content: "茅台的趋势如何？" },
+            { role: "assistant", content: "当前处于上升通道，注意量能变化。" },
+          ],
+          session_state: { selected_skill_ids: ["chan_theory"] },
+          active_stock_context: null,
+          session_state_version: 3,
+          session_generation: "g-3",
+        },
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("茅台趋势分析");
+  await app.press("label:打开会话 茅台趋势分析");
+  await app.waitFor("当前处于上升通道，注意量能变化。");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("茅台的趋势如何？");
+  expect(text).toContain("当前策略：缠论结构");
+});
+
+test("deletes an agent chat session", async () => {
+  let deleted = "";
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`DELETE ${API}/api/v1/agent/chat/sessions/sess-2`]: () => {
+        deleted = "sess-2";
+        return { body: { deleted: 1 } };
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("宁德时代风险");
+  await app.press("label:删除会话 宁德时代风险");
+  await app.waitFor("会话已删除");
+  expect(deleted).toBe("sess-2");
+});
+
+test("validates an empty agent chat message", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes(),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.press("label:发送问题");
+  await app.waitFor("请输入股票代码或问题");
+});
+
+test("shows the disabled-plugin state when agent answers 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`GET ${API}/api/v1/agent/strategies`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "agent-core plugin is disabled" },
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("策略问股不可用 · 该功能插件已禁用");
+});
+
+test("shows empty states when agent has no strategies or sessions", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`GET ${API}/api/v1/agent/strategies`]: { body: { strategies: [], default_strategy_id: "" } },
+      [`GET ${API}/api/v1/agent/chat/sessions?limit=50`]: { body: { sessions: [] } },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("暂无可用策略");
+  await app.waitFor("暂无历史会话，发送第一条问题后会出现在这里。");
+  await app.waitFor("开始新的策略对话");
+});
+
+// ---------------------------------------------------------------------------
 // 组件画廊（设计系统验收页）
 // ---------------------------------------------------------------------------
 

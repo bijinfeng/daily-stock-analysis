@@ -1,4 +1,5 @@
 import { Image, Scroll, Text, View, signal, windowSize, type JSX } from "nsh";
+import { Head } from "nsh/web";
 import { Icon } from "nsh-icon";
 import {
   Activity,
@@ -294,10 +295,18 @@ function StatusBar() {
   );
 }
 
+const PRODUCT_TITLE = "股票智能分析";
+
+/** The document/window title for page `id`: the product name on the home page. */
+export function titleOf(id: RouteId): string {
+  return id === "home" ? PRODUCT_TITLE : `${ROUTE_TITLES[id]} · ${PRODUCT_TITLE}`;
+}
+
 export function Shell(props: { onRefresh: () => void; refreshing: boolean; children?: JSX.Element }) {
   const showSidebar = () => windowSize().width >= 1050;
   return (
     <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
+      <Head title={titleOf(route())} />
       <TopBar onRefresh={props.onRefresh} refreshing={props.refreshing} />
       <View class="flex-1 min-h-0 flex-row">
         <If when={showSidebar()}>

@@ -1243,6 +1243,110 @@ export function fetchScreeningRun(runId: string, signal?: AbortSignal): Promise<
 }
 
 // ---------------------------------------------------------------------------
+// 策略问股（agent-core）
+// ---------------------------------------------------------------------------
+
+export interface AgentStrategy {
+  id: string;
+  name: string;
+  description: string;
+  category?: string | null;
+}
+
+export interface AgentStrategies {
+  strategies: AgentStrategy[];
+  default_strategy_id: string;
+}
+
+export interface AgentStatus {
+  backend: string;
+  available: boolean;
+  experimental: boolean;
+  version?: string | null;
+  error_code?: string | null;
+  message?: string | null;
+}
+
+export interface AgentSessionItem {
+  session_id: string;
+  title: string;
+  message_count: number;
+  created_at?: string | null;
+  last_active?: string | null;
+}
+
+export interface AgentChatMessage {
+  role: string;
+  content: string;
+  created_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface AgentSessionDetail {
+  session_id: string;
+  messages: AgentChatMessage[];
+  session_state?: { selected_skill_ids?: string[] | null };
+  active_stock_context?: Record<string, unknown> | null;
+  session_state_version?: number;
+  session_generation?: string | null;
+}
+
+export interface AgentChatResponse {
+  success: boolean;
+  content: string;
+  session_id: string;
+  error?: string | null;
+  total_steps?: number;
+}
+
+export function fetchAgentStrategies(signal?: AbortSignal): Promise<AgentStrategies> {
+  return getJson<AgentStrategies>("/api/v1/agent/strategies", signal);
+}
+
+export function fetchAgentStatus(signal?: AbortSignal): Promise<AgentStatus> {
+  return getJson<AgentStatus>("/api/v1/agent/status", signal);
+}
+
+export function fetchAgentSessions(
+  params: { limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<{ sessions: AgentSessionItem[] }> {
+  return getJson<{ sessions: AgentSessionItem[] }>(`/api/v1/agent/chat/sessions${query(params)}`, signal);
+}
+
+export function fetchAgentSessionMessages(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<AgentSessionDetail> {
+  return getJson<AgentSessionDetail>(
+    `/api/v1/agent/chat/sessions/${encodeURIComponent(sessionId)}`,
+    signal,
+  );
+}
+
+export function deleteAgentSession(sessionId: string): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(
+    `/api/v1/agent/chat/sessions/${encodeURIComponent(sessionId)}`,
+  );
+}
+
+export function sendAgentChat(input: {
+  message: string;
+  session_id?: string | null;
+  skills?: string[] | null;
+  request_id?: string;
+  context?: Record<string, unknown>;
+}): Promise<AgentChatResponse> {
+  return postJson<AgentChatResponse>("/api/v1/agent/chat", {
+    message: input.message,
+    ...(input.session_id ? { session_id: input.session_id } : {}),
+    ...(input.skills && input.skills.length ? { skills: input.skills } : {}),
+    ...(input.request_id ? { request_id: input.request_id } : {}),
+    ...(input.context ? { context: input.context } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------
 // 错误工具
 // ---------------------------------------------------------------------------
 
