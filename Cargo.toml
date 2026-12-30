@@ -82,6 +82,7 @@ members = [
   "plugins/notify-pushplus",
   "plugins/notify-serverchan3",
   "plugins/screening-core",
+  "plugins/agent-core",
   "plugins/bot-dingtalk",
   "plugins/bot-discord",
   "plugins/bot-feishu-stream",
@@ -119,7 +120,8 @@ http-body-util = "0.1.5"
 pbkdf2 = "0.13.0"
 rand = "0.8.8"
 regex = "1.13.2"
-rig-core = { version = "=0.47.2", default-features = false }
+rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "rustls"] }
+rig-agent = "=0.47.2"
 rust_decimal = "1.37.2"
 rusqlite = { version = "0.42.0", features = ["backup", "bundled"] }
 semver = "1.0.28"

@@ -6,7 +6,7 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-toolchain := "1.97.0"
+toolchain := "1.97.1"
 jobs := env_var_or_default("CARGO_BUILD_JOBS", "2")
 
 # `full` feature needs protoc; only the tasks that build it set PROTOC.
