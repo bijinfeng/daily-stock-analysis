@@ -51,11 +51,35 @@ fn map_error(error: PortfolioError) -> ApiError {
     }
 }
 
+const STRIPPABLE_PREFIXES: &[&str] = &[
+    "validation",
+    "validation_error",
+    "not_found",
+    "conflict",
+    "oversell",
+    "portfolio",
+    "position",
+    "trade",
+];
+
+/// Strip a known short error prefix such as `portfolio: ...`, but keep full readable
+/// messages like `invalid min_drop: None` or `invalid direction: sideways`.
 fn without_prefix(message: &str) -> String {
-    message
-        .split_once(": ")
-        .map(|(_, rest)| rest.to_owned())
-        .unwrap_or_else(|| message.to_owned())
+    let Some((prefix, rest)) = message.split_once(": ") else {
+        return message.to_owned();
+    };
+    let rest = rest.trim();
+    let known = STRIPPABLE_PREFIXES
+        .iter()
+        .any(|candidate| prefix.trim().eq_ignore_ascii_case(candidate));
+    let looks_like_option = rest.is_empty()
+        || rest.eq_ignore_ascii_case("none")
+        || (rest.starts_with("Some(") && rest.ends_with(')'));
+    if known && !looks_like_option {
+        rest.to_owned()
+    } else {
+        message.to_owned()
+    }
 }
 
 fn today() -> NaiveDate {
@@ -1237,4 +1261,24 @@ mod tests {
         assert_eq!(parsed["records"][0]["quantity"], 100.0);
         assert_eq!(parsed["records"][0]["price"], 1500.0);
     }
+    #[test]
+    fn without_prefix_keeps_readable_validation_messages() {
+        assert_eq!(
+            without_prefix("invalid quantity: None"),
+            "invalid quantity: None"
+        );
+        assert_eq!(
+            without_prefix("invalid side: sideways"),
+            "invalid side: sideways"
+        );
+        assert_eq!(
+            without_prefix("portfolio: name is required"),
+            "name is required"
+        );
+        assert_eq!(without_prefix("conflict: None"), "conflict: None");
+        assert_eq!(without_prefix("conflict: Some(1)"), "conflict: Some(1)");
+        assert_eq!(without_prefix("conflict: "), "conflict: ");
+        assert_eq!(without_prefix("plain message"), "plain message");
+    }
+
 }

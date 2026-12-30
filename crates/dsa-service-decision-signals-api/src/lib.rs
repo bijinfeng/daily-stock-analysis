@@ -35,11 +35,36 @@ fn service(state: &ApiState) -> Result<DecisionSignals, ApiError> {
         .ok_or_else(|| ApiError::service_unavailable("decision signals service is not attached"))
 }
 
+const STRIPPABLE_PREFIXES: &[&str] = &[
+    "validation",
+    "not_found",
+    "guardrail_blocked",
+    "source_report_not_found",
+    "unsupported_report_type",
+    "unsupported_report_snapshot",
+    "unsupported_report",
+    "signal",
+    "decision_signal",
+];
+
+/// Strip a known short error prefix such as `signal: ...`, but keep full readable
+/// messages like `invalid min_drop: None` or `invalid direction: sideways`.
 fn without_prefix(message: &str) -> String {
-    message
-        .split_once(": ")
-        .map(|(_, rest)| rest.to_owned())
-        .unwrap_or_else(|| message.to_owned())
+    let Some((prefix, rest)) = message.split_once(": ") else {
+        return message.to_owned();
+    };
+    let rest = rest.trim();
+    let known = STRIPPABLE_PREFIXES
+        .iter()
+        .any(|candidate| prefix.trim().eq_ignore_ascii_case(candidate));
+    let looks_like_option = rest.is_empty()
+        || rest.eq_ignore_ascii_case("none")
+        || (rest.starts_with("Some(") && rest.ends_with(')'));
+    if known && !looks_like_option {
+        rest.to_owned()
+    } else {
+        message.to_owned()
+    }
 }
 
 fn map_error(error: DecisionSignalError) -> ApiError {
@@ -400,3 +425,39 @@ pub fn plugin(database: Arc<dsa_service_storage::Database>) -> DecisionSignalsCo
     DecisionSignalsCore::new(database)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_prefix_keeps_readable_validation_messages() {
+        assert_eq!(
+            without_prefix("invalid confidence: None"),
+            "invalid confidence: None"
+        );
+        assert_eq!(
+            without_prefix("invalid action: sideways"),
+            "invalid action: sideways"
+        );
+        assert_eq!(
+            without_prefix("signal: name is required"),
+            "name is required"
+        );
+        assert_eq!(without_prefix("validation: None"), "validation: None");
+        assert_eq!(
+            without_prefix("validation: Some(1)"),
+            "validation: Some(1)"
+        );
+        assert_eq!(without_prefix("validation: "), "validation: ");
+        assert_eq!(without_prefix("plain message"), "plain message");
+    }
+
+    #[test]
+    fn map_error_preserves_readable_message() {
+        let error = DecisionSignalError::Validation("invalid confidence: None".into());
+        let mapped = map_error(error);
+        let rendered = format!("{mapped:?}");
+        assert!(rendered.contains("invalid confidence: None"), "{rendered}");
+    }
+}
