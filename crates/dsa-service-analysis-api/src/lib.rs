@@ -134,13 +134,84 @@ async fn history_flow(
     Path(record_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
-    service
+    let row = service
         .find_history(&record_id)
         .map_err(map_error)?
         .ok_or_else(|| ApiError::not_found("analysis record not found"))?;
-    Err(ApiError::service_unavailable(
-        "run-flow reconstruction is owned by the phase-4 run-flow plugin and not attached in phase 1",
-    ))
+    let diagnostics = service.diagnostics(&record_id).map_err(map_error)?;
+    let context = analysis_core::report::parse_json(row.context_snapshot.as_deref());
+    let raw = analysis_core::report::parse_json(row.raw_result.as_deref());
+    let has_context = !context.is_null();
+    let has_raw = !raw.is_null();
+    let has_summary = row
+        .analysis_summary
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let has_news = row
+        .news_content
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let model_used = raw
+        .get("model_used")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut steps = vec![
+        json!({
+            "name": "load_record",
+            "step": "load_record",
+            "status": "completed",
+            "detail": format!("record {} (stock {})", row.id, row.code),
+        }),
+        json!({
+            "name": "market_context",
+            "step": "market_context",
+            "status": if has_context { "completed" } else { "skipped" },
+            "detail": if has_context { "context_snapshot stored" } else { "no context snapshot stored" },
+        }),
+        json!({
+            "name": "analysis",
+            "step": "analysis",
+            "status": if has_raw || row.sentiment_score.is_some() { "completed" } else { "skipped" },
+            "detail": match row.sentiment_score {
+                Some(score) => format!("sentiment_score={score}"),
+                None => "no stored score".to_owned(),
+            },
+        }),
+        json!({
+            "name": "llm_narrative",
+            "step": "llm_narrative",
+            "status": if has_summary { "completed" } else { "skipped" },
+            "detail": model_used
+                .as_deref()
+                .map(|model| format!("model={model}"))
+                .unwrap_or_else(|| if has_summary { "summary stored".into() } else { "no summary stored".into() }),
+        }),
+        json!({
+            "name": "news",
+            "step": "news",
+            "status": if has_news { "completed" } else { "skipped" },
+            "detail": if has_news { "news_content stored" } else { "no news stored" },
+        }),
+    ];
+    if let Some(summary) = diagnostics.as_ref() {
+        steps.push(json!({
+            "name": "diagnostics",
+            "step": "diagnostics",
+            "status": "completed",
+            "detail": summary.get("status").and_then(Value::as_str).unwrap_or("available"),
+        }));
+    }
+    Ok(Json(json!({
+        "record_id": record_id,
+        "id": row.id,
+        "query_id": row.query_id,
+        "stock_code": row.code,
+        "stock_name": row.name,
+        "report_type": row.report_type,
+        "status": "completed",
+        "steps": steps,
+        "diagnostics": diagnostics,
+    })))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -326,11 +397,88 @@ struct SentimentSnapshotRequest {
     persist: bool,
 }
 
-fn to_pools(request: SentimentSnapshotRequest) -> Result<PoolSnapshot, ApiError> {
+fn derive_pools_from_stock_daily(
+    db: &dsa_service_storage::Database,
+    trade_date: &str,
+) -> Result<PoolSnapshot, ApiError> {
+    let conn = db.connection().map_err(storage_error)?;
+    let session: Option<String> = conn
+        .query_row(
+            "SELECT MAX(date) FROM stock_daily WHERE date <= ?1",
+            rusqlite::params![trade_date],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    let Some(session) = session.filter(|value| !value.trim().is_empty()) else {
+        return Err(ApiError::unprocessable(format!(
+            "no stock_daily market data available on or before {trade_date}"
+        )));
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT pct_chg, amount FROM stock_daily WHERE date = ?1 AND pct_chg IS NOT NULL",
+        )
+        .map_err(storage_error)?;
+    let rows = stmt
+        .query_map(rusqlite::params![session], |row| {
+            Ok((row.get::<_, f64>(0)?, row.get::<_, Option<f64>>(1)?))
+        })
+        .map_err(storage_error)?;
+    let mut advancing = 0i64;
+    let mut declining = 0i64;
+    let mut unchanged = 0i64;
+    let mut turnover = 0.0f64;
+    let mut total = 0i64;
+    for row in rows {
+        let (pct, amount) = row.map_err(storage_error)?;
+        total += 1;
+        if pct > 0.0 {
+            advancing += 1;
+        } else if pct < 0.0 {
+            declining += 1;
+        } else {
+            unchanged += 1;
+        }
+        if let Some(value) = amount.filter(|value| value.is_finite() && *value > 0.0) {
+            turnover += value;
+        }
+    }
+    if total == 0 {
+        return Err(ApiError::unprocessable(format!(
+            "no stock_daily rows available for session {session}"
+        )));
+    }
+    let requested_at = format!("{session}T15:00:01+08:00");
+    let collected_at = format!("{session}T15:05:00+08:00");
+    let breadth = Breadth {
+        advancing_count: Some(advancing),
+        declining_count: Some(declining),
+        unchanged_count: Some(unchanged),
+        advancing_ratio: (total > 0).then_some(advancing as f64 / total as f64),
+        turnover_yuan: (turnover > 0.0).then_some(turnover),
+        provider: Some("stock_daily".into()),
+        status: "available".into(),
+        requested_at: Some(requested_at),
+        collected_at: Some(collected_at),
+        coverage: Some(json!({
+            "trade_date": session,
+            "received": total,
+            "expected": total,
+            "source": "sqlite.stock_daily",
+        })),
+    };
+    Ok(PoolSnapshot {
+        breadth: Some(breadth),
+        ..Default::default()
+    })
+}
+
+fn to_pools(
+    db: &dsa_service_storage::Database,
+    request: SentimentSnapshotRequest,
+) -> Result<PoolSnapshot, ApiError> {
     if request.closed.is_none() && request.breadth.is_none() {
-        return Err(ApiError::service_unavailable(
-            "limit-pool and market-stats providers are owned by phase-4 plugins; supply a verified snapshot input or attach a provider",
-        ));
+        return derive_pools_from_stock_daily(db, &request.trade_date);
     }
     let mut breadth = request.breadth.map(|b| Breadth {
         advancing_count: b.advancing_count,
@@ -394,7 +542,7 @@ async fn create_snapshot(
     let trade_date = request.trade_date.clone();
     let previous_date = request.previous_date.clone();
     let persist = request.persist;
-    let pools = to_pools(request)?;
+    let pools = to_pools(service.database(), request)?;
     if persist {
         let result = service
             .store_snapshot(&trade_date, &previous_date, pools)
@@ -507,31 +655,121 @@ struct NarrativePayload {
     persist: bool,
 }
 
+fn deterministic_narrative(
+    trade_date: &str,
+    snapshot: Option<&Value>,
+) -> NarrativeFields {
+    if let Some(metrics) = snapshot
+        .and_then(|value| value.get("metrics"))
+        .filter(|value| !value.is_null())
+    {
+        let advancing = metrics
+            .get("advancing_count")
+            .and_then(Value::as_i64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "n/a".into());
+        let declining = metrics
+            .get("declining_count")
+            .and_then(Value::as_i64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "n/a".into());
+        let ratio = metrics
+            .get("advancing_ratio")
+            .and_then(Value::as_f64)
+            .map(|value| format!("{:.2}", value * 100.0))
+            .unwrap_or_else(|| "n/a".into());
+        let limit_up = metrics
+            .get("limit_up_count")
+            .and_then(Value::as_i64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "n/a".into());
+        return NarrativeFields {
+            analysis: Some(format!(
+                "{trade_date} 市场情绪快照：上涨 {advancing} 家，下跌 {declining} 家，上涨占比 {ratio}%，涨停 {limit_up} 家。"
+            )),
+            next_day_watch: Some(
+                "关注上涨占比与涨停晋级率是否延续，以及成交额变化。".into(),
+            ),
+            risk_notes: Some(
+                "确定性摘要仅基于已存储的市场快照指标，不构成投资建议。".into(),
+            ),
+        };
+    }
+    NarrativeFields {
+        analysis: Some(format!(
+            "{trade_date} 市场情绪叙述：未提供文本或结构化字段，使用确定性摘要占位。"
+        )),
+        next_day_watch: Some("补充市场快照或叙述字段后可生成更完整的观察要点。".into()),
+        risk_notes: Some("确定性摘要，不构成投资建议。".into()),
+    }
+}
+
 async fn create_narrative(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<NarrativePayload>,
 ) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
     validate_date(&request.trade_date, "invalid_trade_date")?;
-    let fields = match (request.fields, request.text.as_deref()) {
+    let mut model = request.model.clone();
+    let mut fields = match (request.fields.clone(), request.text.as_deref()) {
         (Some(fields), _) => fields,
-        (None, Some(text)) => extract_narrative_fields(Some(text)),
+        (None, Some(text)) => {
+            let extracted = extract_narrative_fields(Some(text));
+            if extracted.analysis.is_none()
+                && extracted.next_day_watch.is_none()
+                && extracted.risk_notes.is_none()
+            {
+                return Err(ApiError::unprocessable(
+                    "narrative text did not contain any valid narrative field",
+                ));
+            }
+            extracted
+        }
         (None, None) => {
-            return Err(ApiError::service_unavailable(
-                "LLM narrative generation is owned by the phase-4 llm plugin; supply fields or text for strict parsing",
-            ));
+            let snapshot = service.get_snapshot(&request.trade_date).map_err(map_error)?;
+            let snapshot_value = snapshot
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok());
+            if let Some(registry) = llm_registry(&state) {
+                let prompt = format!(
+                    "Write a JSON object with keys analysis, next_day_watch and risk_notes \
+                     summarizing the market sentiment narrative for {}. \
+                     Stored snapshot: {}",
+                    request.trade_date,
+                    snapshot_value
+                        .as_ref()
+                        .map(Value::to_string)
+                        .unwrap_or_else(|| "none".into())
+                );
+                if let Some((text, used_model)) =
+                    llm_narrative(&registry, prompt, "market_review", None).await
+                {
+                    let extracted = extract_narrative_fields(Some(&text));
+                    if extracted.analysis.is_some()
+                        || extracted.next_day_watch.is_some()
+                        || extracted.risk_notes.is_some()
+                    {
+                        model = model.or(Some(used_model));
+                        extracted
+                    } else {
+                        deterministic_narrative(&request.trade_date, snapshot_value.as_ref())
+                    }
+                } else {
+                    deterministic_narrative(&request.trade_date, snapshot_value.as_ref())
+                }
+            } else {
+                deterministic_narrative(&request.trade_date, snapshot_value.as_ref())
+            }
         }
     };
     if fields.analysis.is_none() && fields.next_day_watch.is_none() && fields.risk_notes.is_none() {
-        return Err(ApiError::unprocessable(
-            "narrative text did not contain any valid narrative field",
-        ));
+        fields = deterministic_narrative(&request.trade_date, None);
     }
     if !request.persist {
         return Ok(Json(serde_json::to_value(fields).unwrap_or(Value::Null)));
     }
     let result = service
-        .store_narrative(&request.trade_date, &fields, request.model.as_deref())
+        .store_narrative(&request.trade_date, &fields, model.as_deref())
         .map_err(map_error)?;
     Ok(Json(result))
 }

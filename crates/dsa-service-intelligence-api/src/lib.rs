@@ -1283,8 +1283,112 @@ async fn list_items(
     })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct SearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+fn require_search_registry(state: &ApiState) -> Result<SearchRegistry, ApiError> {
+    state
+        .extension::<SearchRegistry>()
+        .map(|registry| (*registry).clone())
+        .ok_or_else(|| ApiError::service_unavailable("search registry is not attached"))
+}
+
+fn run_search(
+    registry: SearchRegistry,
+    preferred: Option<String>,
+    query: String,
+    limit: usize,
+) -> Result<search_core::SearchResponse, ApiError> {
+    let outcome = registry.search_with(preferred.as_deref(), &SearchRequest::new(query, limit));
+    outcome.map_err(|error| map_search_error(&error))
+}
+
+fn search_result_json(result: &search_core::SearchResult) -> Value {
+    json!({
+        "title": result.title,
+        "url": result.url,
+        "snippet": result.snippet,
+        "source": result.source,
+        "published_at": result.published_at,
+        "provider": result.provider,
+    })
+}
+
+async fn search(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let registry = require_search_registry(&state)?;
+    let q = query.q.unwrap_or_default().trim().to_owned();
+    if q.is_empty() {
+        return Err(validation_error("q is required"));
+    }
+    let limit = query.limit.unwrap_or(10);
+    if !(1..=50).contains(&limit) {
+        return Err(validation_error("limit must be between 1 and 50"));
+    }
+    let response = tokio::task::spawn_blocking(move || run_search(registry, None, q, limit))
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))??;
+    let results: Vec<Value> = response.results.iter().map(search_result_json).collect();
+    Ok(Json(json!({
+        "query": response.query,
+        "provider": response.provider,
+        "count": results.len(),
+        "results": results,
+    })))
+}
+
+fn parse_sentiment_score(snippet: &str) -> Option<f64> {
+    let lower = snippet.to_lowercase();
+    let index = lower.find("sentiment:")?;
+    let rest = snippet[index + "sentiment:".len()..].trim_start();
+    let token: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'))
+        .collect();
+    token.parse::<f64>().ok()
+}
+
+async fn sentiment(
+    State(state): State<Arc<ApiState>>,
+    Path(stock_code): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let registry = require_search_registry(&state)?;
+    let code = stock_code.trim().to_owned();
+    if code.is_empty() || code.len() > 32 || !code.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-') {
+        return Err(validation_error("invalid stock_code"));
+    }
+    let query = format!("{code} stock sentiment");
+    let response = tokio::task::spawn_blocking(move || {
+        run_search(registry, Some("sentiment".into()), query, 10)
+    })
+    .await
+    .map_err(|error| ApiError::internal_error(error.to_string()))??;
+    let items: Vec<Value> = response.results.iter().map(search_result_json).collect();
+    let scores: Vec<f64> = response
+        .results
+        .iter()
+        .filter_map(|result| parse_sentiment_score(&result.snippet))
+        .collect();
+    let score = (!scores.is_empty()).then(|| scores.iter().sum::<f64>() / scores.len() as f64);
+    Ok(Json(json!({
+        "stock_code": code,
+        "provider": response.provider,
+        "count": items.len(),
+        "score": score,
+        "items": items,
+    })))
+}
+
 pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
+        .route("/api/v1/intelligence/search", get(search))
+        .route("/api/v1/intelligence/sentiment/{stock_code}", get(sentiment))
         .route(
             "/api/v1/intelligence/sources",
             get(list_sources).post(create_source),
@@ -1632,5 +1736,74 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{tested}");
         assert_eq!(tested["error"], "service_unavailable");
+    }
+
+    #[tokio::test]
+    async fn search_endpoint_uses_registry_and_requires_it() {
+        let (state, _) = state();
+        let (status, body) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/intelligence/search?q=market&limit=5",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        let registry = SearchRegistry::default();
+        registry.register(Arc::new(SearchStub { configured: true }));
+        state.extensions.insert(registry);
+
+        let (status, body) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/intelligence/search?q=market&limit=5",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["query"], "market");
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["results"][0]["title"], "Stub headline");
+        assert_eq!(body["results"][0]["url"], "https://example.com/stub");
+
+        let (status, body) = call(
+            state,
+            "GET",
+            "/api/v1/intelligence/search?q=",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    #[tokio::test]
+    async fn sentiment_endpoint_returns_items_and_requires_registry() {
+        let (state, _) = state();
+        let (status, body) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/intelligence/sentiment/TSLA",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        let registry = SearchRegistry::default();
+        registry.register(Arc::new(SearchStub { configured: true }));
+        state.extensions.insert(registry);
+
+        let (status, body) = call(
+            state,
+            "GET",
+            "/api/v1/intelligence/sentiment/TSLA",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["stock_code"], "TSLA");
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["items"][0]["title"], "Stub headline");
+        assert!(body["score"].is_null());
     }
 }
