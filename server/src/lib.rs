@@ -854,6 +854,7 @@ mod tests {
             runtime.screening,
             None,
             None,
+            None,
         );
 
         let get = |uri: &str| {
