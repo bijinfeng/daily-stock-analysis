@@ -49,7 +49,7 @@ fn local_path_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     re(
         &CELL,
-        r"(?<![\w:/.-])(?:/(?:home|Users|root|var|tmp|opt|etc)/[^\s,;]+|[A-Za-z]:\\[^\s,;]+)",
+        r"(^|[^\w:/.-])((?:/(?:home|Users|root|var|tmp|opt|etc)/[^\s,;]+)|(?:[A-Za-z]:\\[^\s,;]+))",
     )
 }
 
@@ -111,7 +111,7 @@ pub fn sanitize_diagnostic_text(value: Option<&str>, max_length: usize) -> Optio
     }
     text = webhook_url_re().replace_all(&text, "<redacted-url>").into_owned();
     text = local_path_re()
-        .replace_all(&text, "<redacted-path>")
+        .replace_all(&text, "${1}<redacted-path>")
         .into_owned();
     text = sensitive_assignment_re()
         .replace_all(&text, "${1}=<redacted>")
