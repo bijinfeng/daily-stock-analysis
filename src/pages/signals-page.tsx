@@ -37,6 +37,7 @@ import {
   SheetFooter,
   SheetHeader,
   SheetTitle,
+  Textarea,
   toast,
   type BadgeVariant,
   type SelectItem,
@@ -138,52 +139,48 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
   const confidence = signal("");
   const score = signal("");
   const reason = signal("");
-  const error = signal("");
   const busy = signal(false);
-  const fieldError = signal("");
+  const errors = signal<Record<string, string>>({});
+  const errorOf = (field: string) => () => errors()[field] ?? "";
+  const setError = (field: string, message: string) =>
+    errors.update((current) => ({ ...current, [field]: message }));
+  const clearError = (field: string) =>
+    errors.update((current) => {
+      if (!(field in current)) return current;
+      const next = { ...current };
+      delete next[field];
+      return next;
+    });
 
   const submit = async () => {
     if (busy()) return;
     const code = stockCode().trim();
     const trigger = triggerSource().trim();
-    if (!code) {
-      const message = "请输入股票代码";
-      error.set(message);
-      fieldError.set(message);
-      return;
-    }
-    if (!trigger) {
-      const message = "请输入触发来源";
-      error.set(message);
-      fieldError.set(message);
-      return;
-    }
+    const nextErrors: Record<string, string> = {};
+    if (!code) nextErrors.stockCode = "请输入股票代码";
+    if (!trigger) nextErrors.triggerSource = "请输入触发来源";
     const confidenceText = confidence().trim();
     let confidenceValue: number | undefined;
     if (confidenceText) {
       const value = Number(confidenceText);
       if (!Number.isFinite(value) || value < 0 || value > 1) {
-        const message = "置信度必须在 0 到 1 之间";
-        error.set(message);
-        fieldError.set(message);
-        return;
+        nextErrors.confidence = "置信度必须在 0 到 1 之间";
+      } else {
+        confidenceValue = value;
       }
-      confidenceValue = value;
     }
     const scoreText = score().trim();
     let scoreValue: number | undefined;
     if (scoreText) {
       const value = Number(scoreText);
       if (!Number.isFinite(value) || value < 0 || value > 100) {
-        const message = "评分必须在 0 到 100 之间";
-        error.set(message);
-        fieldError.set(message);
-        return;
+        nextErrors.score = "评分必须在 0 到 100 之间";
+      } else {
+        scoreValue = Math.round(value);
       }
-      scoreValue = Math.round(value);
     }
-    error.set("");
-    fieldError.set("");
+    errors.set(nextErrors);
+    if (Object.keys(nextErrors).length > 0) return;
     busy.set(true);
     try {
       const result = await createDecisionSignal({
@@ -206,8 +203,7 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
       props.onClose();
     } catch (err) {
       const message = errorMessage(err);
-      error.set(message);
-      fieldError.set(message);
+      setError("form", message);
       toast("创建决策信号失败", { kind: "error", description: message });
     } finally {
       busy.set(false);
@@ -220,7 +216,7 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
         <DialogHeader>
           <DialogTitle>新建决策信号</DialogTitle>
           <DialogDescription>
-            手动写入一条决策信号；市场、股票代码、操作、来源类型与触发来源为必填项。
+            手动写入一条决策信号，带 * 的为必填项。
           </DialogDescription>
         </DialogHeader>
         <View class="gap-3 py-2">
@@ -234,14 +230,15 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
                 accessibilityLabel="信号市场"
               />
             </Field>
-            <Field class="min-w-[170px] flex-[1.4]">
-              <FieldLabel><Text>股票代码</Text></FieldLabel>
+            <Field class="min-w-[170px] flex-[1.4]" invalid={errorOf("stockCode")().length > 0}>
+              <FieldLabel><Text>股票代码 *</Text></FieldLabel>
               <Input
                 value={stockCode()}
-                onChange={({ value }) => { stockCode.set(value); if (error()) error.set(""); }}
+                onChange={({ value }) => { stockCode.set(value); clearError("stockCode"); }}
                 placeholder="例如 600519"
                 accessibilityLabel="信号股票代码"
               />
+              <FieldError>{errorOf("stockCode")()}</FieldError>
             </Field>
             <Field class="min-w-[170px] flex-[1.4]">
               <FieldLabel><Text>股票名称（可选）</Text></FieldLabel>
@@ -282,46 +279,51 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
               />
             </Field>
           </View>
-          <Field>
-            <FieldLabel><Text>触发来源</Text></FieldLabel>
+          <Field invalid={errorOf("triggerSource")().length > 0}>
+            <FieldLabel><Text>触发来源 *</Text></FieldLabel>
             <Input
               value={triggerSource()}
-              onChange={({ value }) => { triggerSource.set(value); if (error()) error.set(""); }}
+              onChange={({ value }) => { triggerSource.set(value); clearError("triggerSource"); }}
               placeholder="例如：手动 / 盘前扫描"
               accessibilityLabel="信号触发来源"
             />
+            <FieldError>{errorOf("triggerSource")()}</FieldError>
           </Field>
           <View class="flex-row flex-wrap gap-3">
-            <Field class="min-w-[130px] flex-1">
-              <FieldLabel><Text>置信度（0-1，可选）</Text></FieldLabel>
+            <Field class="min-w-[130px] flex-1" invalid={errorOf("confidence")().length > 0}>
+              <FieldLabel><Text>置信度（0-1）</Text></FieldLabel>
               <Input
                 value={confidence()}
-                onChange={({ value }) => { confidence.set(value); if (error()) error.set(""); }}
+                onChange={({ value }) => { confidence.set(value); clearError("confidence"); }}
                 placeholder="例如 0.72"
                 accessibilityLabel="信号置信度"
               />
+              <FieldError>{errorOf("confidence")()}</FieldError>
             </Field>
-            <Field class="min-w-[130px] flex-1">
-              <FieldLabel><Text>评分（0-100，可选）</Text></FieldLabel>
+            <Field class="min-w-[130px] flex-1" invalid={errorOf("score")().length > 0}>
+              <FieldLabel><Text>评分（0-100）</Text></FieldLabel>
               <Input
                 value={score()}
-                onChange={({ value }) => { score.set(value); if (error()) error.set(""); }}
+                onChange={({ value }) => { score.set(value); clearError("score"); }}
                 placeholder="例如 80"
                 accessibilityLabel="信号评分"
               />
+              <FieldError>{errorOf("score")()}</FieldError>
             </Field>
           </View>
           <Field>
-            <FieldLabel><Text>理由（可选）</Text></FieldLabel>
-            <Input
+            <FieldLabel><Text>理由（可选，{reason().length}/500）</Text></FieldLabel>
+            <Textarea
               value={reason()}
               onChange={({ value }) => reason.set(value)}
               placeholder="例如 趋势突破且量能配合"
               accessibilityLabel="信号理由"
+              maxLength={500}
+              class="min-h-20 max-h-40"
             />
           </Field>
-          <If when={fieldError()}>
-            <FieldError>{fieldError()}</FieldError>
+          <If when={errorOf("form")().length > 0}>
+            <FieldError>{errorOf("form")()}</FieldError>
           </If>
         </View>
         <DialogFooter>
@@ -411,7 +413,7 @@ function entryRange(signal: DecisionSignal): string {
 
 function fmtScore(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return "—";
-  return value.toFixed(1);
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
 }
 
 function fmtConfidence(value: number | null): string {
@@ -432,7 +434,7 @@ function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
     signal().stop_loss !== null ||
     signal().target_price !== null;
   return (
-    <View class="h-full gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+    <View class="h-full gap-3 overflow-hidden rounded-(--radius-md) border border-border bg-card p-4">
       <View class="flex-row flex-wrap items-start justify-between gap-3">
         <View class="min-w-0 flex-1 gap-1">
           <View class="flex-row flex-wrap items-center gap-1.5">
@@ -448,16 +450,16 @@ function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
               </Badge>
             </If>
           </View>
-          <View class="flex-row flex-wrap items-baseline gap-2">
-            <Text class="truncate text-base font-semibold text-foreground">
+          <View class="min-w-0 flex-row items-baseline gap-2">
+            <Text class="min-w-0 flex-1 truncate line-clamp-1 text-base font-semibold text-foreground">
               {signal().stock_name || signal().stock_code}
             </Text>
-            <Text class="font-mono text-xs text-muted-foreground">
+            <Text class="shrink-0 font-mono text-xs text-muted-foreground">
               {signal().stock_code} · {MARKET_LABEL[signal().market] ?? signal().market}
             </Text>
           </View>
         </View>
-        <Text class="text-xs text-muted-foreground">{fmtDateTime(signal().created_at)}</Text>
+        <Text class="shrink-0 text-xs text-muted-foreground">{fmtDateTime(signal().created_at)}</Text>
       </View>
 
       <View class="flex-row flex-wrap gap-3">
@@ -483,7 +485,7 @@ function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
       <View class="mt-auto flex-row flex-wrap items-center justify-between gap-2">
         <View class="flex-row flex-wrap items-center gap-1.5">
           <If when={signal().plan_quality}>
-            <Badge variant="secondary">计划{planQualityLabel(signal().plan_quality)}</Badge>
+            <Badge variant="secondary">计划质量 {planQualityLabel(signal().plan_quality)}</Badge>
           </If>
           <If when={signal().market_phase}>
             <Badge variant="secondary">
@@ -508,6 +510,8 @@ const STATUS_ACTIONS: { status: string; label: string }[] = [
   { status: "invalidated", label: "标记已失效" },
   { status: "archived", label: "归档" },
 ];
+
+const TERMINAL_STATUSES = ["expired", "invalidated", "closed", "archived"];
 
 function OutcomeRow(props: { outcome: SignalOutcome }) {
   const outcome = () => props.outcome;
@@ -600,10 +604,14 @@ function SignalDetailSheet(props: {
       <Sheet open={props.signal !== null} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
         <SheetContent side="right" class="sm:max-w-[560px] p-0" accessibilityLabel="决策信号详情">
           <If when={props.signal}>
-            <SheetHeader class="border-b border-border p-4">
+            <SheetHeader class="border-b border-border p-4 pr-12">
+              <SheetTitle class="min-w-0">
+                <Text class="line-clamp-2 text-base font-semibold text-foreground">
+                  {props.signal?.stock_name || props.signal?.stock_code}
+                </Text>
+              </SheetTitle>
               <View class="flex-row flex-wrap items-center gap-2">
-                <SheetTitle>{props.signal?.stock_name || props.signal?.stock_code}</SheetTitle>
-                <Badge variant={actionTone(props.signal?.action ?? "watch")}>
+                <Badge variant={actionTone(props.signal?.action ?? "watch")} class={actionClass(props.signal?.action ?? "")}>
                   {actionLabel(props.signal?.action, props.signal?.action_label)}
                 </Badge>
                 <Badge variant={STATUS_TONE[props.signal?.status ?? "active"] ?? "secondary"}>
@@ -714,19 +722,25 @@ function SignalDetailSheet(props: {
             </Scroll>
 
             <SheetFooter class="flex-row flex-wrap items-center justify-end gap-2 border-t border-border p-4">
-              <Each of={STATUS_ACTIONS} key={(item) => item.status}>
-                {(item) => (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={props.signal?.status === item().status}
-                    onPress={() => pending.set({ status: item().status, label: item().label })}
-                    accessibilityLabel={item().label}
-                  >
-                    <Text class="text-sm text-current">{item().label}</Text>
-                  </Button>
-                )}
-              </Each>
+              <If when={props.signal?.status === "active"}>
+                <Each of={STATUS_ACTIONS} key={(item) => item.status}>
+                  {(item) => (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onPress={() => pending.set({ status: item().status, label: item().label })}
+                      accessibilityLabel={item().label}
+                    >
+                      <Text class="text-sm text-current">{item().label}</Text>
+                    </Button>
+                  )}
+                </Each>
+              </If>
+              <If when={TERMINAL_STATUSES.includes(props.signal?.status ?? "")}>
+                <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
+                  当前为{signalStatusLabel(props.signal?.status ?? "")}状态，属于终态，不可重新激活。
+                </Text>
+              </If>
               <Button size="sm" onPress={props.onClose}>
                 <Text class="text-sm text-current">关闭</Text>
               </Button>
@@ -747,8 +761,8 @@ function SignalDetailSheet(props: {
           <AlertDialogHeader>
             <AlertDialogTitle>确认更新信号状态？</AlertDialogTitle>
             <AlertDialogDescription>
-              将把 {props.signal?.stock_name || props.signal?.stock_code} 的信号状态改为「
-              {pending()?.label}」，可在列表中按状态筛选查看。
+              将把「{props.signal?.stock_name || props.signal?.stock_code}」的信号状态改为「
+              {pending()?.label}」，该操作不可撤销，可在列表中按状态筛选查看。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -792,21 +806,23 @@ export function SignalsPage() {
   const action = signal("");
   const status = signal("");
   const sourceType = signal("");
-  const stockCode = signal("");
+  const stockCodeInput = signal("");
+  const stockCodeQuery = signal("");
   const selected = signal<DecisionSignal | null>(null);
   const createOpen = signal(false);
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
   const query = () => ({
     market: market() || undefined,
     action: action() || undefined,
     status: status() || undefined,
     source_type: sourceType() || undefined,
-    stock_code: stockCode().trim() || undefined,
+    stock_code: stockCodeQuery() || undefined,
   });
 
   const signals = resource(
     () =>
-      `${page()}|${market()}|${action()}|${status()}|${sourceType()}|${stockCode().trim()}|${refreshTick()}`,
+      `${page()}|${market()}|${action()}|${status()}|${sourceType()}|${stockCodeQuery()}|${refreshTick()}`,
     async (_key, { signal: abort }) =>
       fetchDecisionSignals({ ...query(), page: page(), page_size: PAGE_SIZE }, abort),
   );
@@ -826,6 +842,42 @@ export function SignalsPage() {
 
   const applyFilter = (setter: (value: string) => void) => (value: string | null) => {
     setter(value ?? "");
+    page.set(1);
+  };
+
+  const onStockCodeInput = (value: string) => {
+    stockCodeInput.set(value);
+    page.set(1);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      stockCodeQuery.set(stockCodeInput().trim());
+    }, 350);
+  };
+
+  const commitStockCode = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    stockCodeQuery.set(stockCodeInput().trim());
+    refreshTick.set(refreshTick() + 1);
+  };
+
+  const filterCount = () => {
+    let count = 0;
+    if (market()) count += 1;
+    if (action()) count += 1;
+    if (status()) count += 1;
+    if (sourceType()) count += 1;
+    if (stockCodeQuery()) count += 1;
+    return count;
+  };
+
+  const resetFilters = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    market.set("");
+    action.set("");
+    status.set("");
+    sourceType.set("");
+    stockCodeInput.set("");
+    stockCodeQuery.set("");
     page.set(1);
   };
 
@@ -868,28 +920,28 @@ export function SignalsPage() {
           value={statPct("hit_rate_pct")}
           hint="命中 / (命中 + 未命中)"
           icon={Target}
-          tone="success"
+          tone={(stat("hit_rate_pct") ?? 0) > 0 ? "success" : "default"}
           loading={stats.loading() && !stats()}
         />
         <StatTile
           label="命中"
           value={stat("hit") === null ? "—" : String(stat("hit"))}
           icon={TrendingUp}
-          tone="success"
+          tone={(stat("hit") ?? 0) > 0 ? "success" : "default"}
           loading={stats.loading() && !stats()}
         />
         <StatTile
           label="未命中"
           value={stat("miss") === null ? "—" : String(stat("miss"))}
           icon={TrendingDown}
-          tone="destructive"
+          tone={(stat("miss") ?? 0) > 0 ? "destructive" : "default"}
           loading={stats.loading() && !stats()}
         />
         <StatTile
           label="数据不足"
           value={stat("unable") === null ? "—" : String(stat("unable"))}
           hint="窗口未结束或缺少行情"
-          tone="warning"
+          tone={(stat("unable") ?? 0) > 0 ? "warning" : "default"}
           loading={stats.loading() && !stats()}
         />
       </View>
@@ -938,18 +990,23 @@ export function SignalsPage() {
         <Field class="min-w-[156px] flex-1">
           <FieldLabel><Text>股票代码</Text></FieldLabel>
           <Input
-            value={stockCode()}
-            onChange={({ value }) => { stockCode.set(value); page.set(1); }}
-            onSubmit={() => refresh()}
+            value={stockCodeInput()}
+            onChange={({ value }) => onStockCodeInput(value)}
+            onSubmit={commitStockCode}
             placeholder="例如 600519"
             accessibilityLabel="按股票代码筛选"
             cleanable={true}
           />
         </Field>
-        <Button variant="outline" onPress={() => refresh()} accessibilityLabel="应用筛选">
+        <Button variant="outline" onPress={commitStockCode} accessibilityLabel="应用筛选">
           <Icon icon={Search} size={16} class="text-current" />
           <Text class="text-sm text-current">筛选</Text>
         </Button>
+        <If when={filterCount() > 0}>
+          <Button variant="ghost" onPress={resetFilters} accessibilityLabel="重置筛选">
+            <Text class="text-sm text-current">重置筛选</Text>
+          </Button>
+        </If>
       </View>
 
       <If when={signals.error()}>
@@ -967,8 +1024,8 @@ export function SignalsPage() {
         <View class="mt-auto flex-row flex-wrap items-center justify-between gap-2">
           <View class="flex-row flex-wrap items-center gap-2">
             <Text class="text-sm text-muted-foreground">共 {total()} 条信号</Text>
-            <If when={status() !== "" || action() !== "" || market() !== "" || sourceType() !== "" || stockCode().trim() !== ""}>
-              <Badge variant="info">已筛选</Badge>
+            <If when={filterCount() > 0}>
+              <Badge variant="info">已筛选 {filterCount()} 项</Badge>
             </If>
           </View>
           <Text class="text-xs text-muted-foreground">第 {page()} / {pages()} 页</Text>
@@ -979,10 +1036,16 @@ export function SignalsPage() {
             title="没有符合条件的决策信号"
             description="调整筛选条件，或在完成一次分析后由分析流水线生成信号。"
             action={
-              <Button variant="outline" size="sm" onPress={refresh}>
-                <Icon icon={RefreshCw} size={14} class="text-current" />
-                <Text class="text-sm text-current">刷新</Text>
-              </Button>
+              <If when={filterCount() > 0} else={
+                <Button variant="outline" size="sm" onPress={refresh}>
+                  <Icon icon={RefreshCw} size={14} class="text-current" />
+                  <Text class="text-sm text-current">刷新</Text>
+                </Button>
+              }>
+                <Button variant="outline" size="sm" onPress={resetFilters} accessibilityLabel="清除筛选">
+                  <Text class="text-sm text-current">清除筛选</Text>
+                </Button>
+              </If>
             }
           />
         </If>

@@ -23,6 +23,14 @@ import {
   Alert,
   AlertDescription,
   AlertTitle,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
   Badge,
   Field,
   FieldDescription,
@@ -267,6 +275,131 @@ const SAMPLE_SNAPSHOT = {
   change_pct: 0,
 };
 
+const FILTER_LABEL: Record<string, string> = {
+  exclude_st: "排除 ST 股",
+  price_min: "最低价格",
+  price_max: "最高价格",
+  amount_min: "最低成交额",
+  market_cap_min: "最低总市值",
+  market_cap_max: "最高总市值",
+  pe_ttm_min: "市盈率下限",
+  pe_ttm_max: "市盈率上限",
+  pb_min: "市净率下限",
+  pb_max: "市净率上限",
+  volume_ratio_min: "最低量比",
+  turnover_rate_min: "最低换手率",
+  change_pct_min: "最低涨跌幅",
+  change_pct_max: "最高涨跌幅",
+  change_60d_min: "60 日涨幅下限",
+  change_60d_max: "60 日涨幅上限",
+  require_ma_bullish: "均线多头排列",
+  require_price_above_ma20: "站上 20 日均线",
+  signal_score_min: "最低信号分",
+  macd_status_whitelist: "MACD 状态白名单",
+  rsi_status_whitelist: "RSI 状态白名单",
+  breakout_20d_pct_min: "20 日突破幅度下限",
+  breakout_20d_pct_max: "20 日突破幅度上限",
+  range_20d_pct_max: "20 日振幅上限",
+  volume_ratio_20d_min: "20 日量比下限",
+  volume_ratio_20d_max: "20 日量比上限",
+  body_pct_min: "K 线实体下限",
+  body_pct_max: "K 线实体上限",
+  pullback_to_ma20_pct_min: "回踩 20 日线幅度下限",
+  pullback_to_ma20_pct_max: "回踩 20 日线幅度上限",
+  consolidation_days_20d_min: "20 日整理天数下限",
+  consolidation_days_20d_max: "20 日整理天数上限",
+  volatility_20d_pct_min: "20 日波动率下限",
+  volatility_20d_pct_max: "20 日波动率上限",
+  max_drawdown_20d_pct_min: "20 日最大回撤下限",
+  max_drawdown_20d_pct_max: "20 日最大回撤上限",
+  atr_20_pct_min: "20 日 ATR 下限",
+  atr_20_pct_max: "20 日 ATR 上限",
+};
+
+const FIELD_LABEL: Record<string, string> = {
+  name: "名称",
+  code: "代码",
+  price: "价格",
+  amount: "成交额",
+  total_mv: "总市值",
+  market_cap: "总市值",
+  pe_ratio: "市盈率",
+  pe_ttm: "市盈率（TTM）",
+  pb_ratio: "市净率",
+  pb: "市净率",
+  turnover_rate: "换手率",
+  volume_ratio: "量比",
+  change_pct: "涨跌幅",
+  change_60d: "60 日涨幅",
+  ma_bullish: "均线多头",
+  price_above_ma20: "站上 20 日线",
+  signal_score: "信号分",
+  macd_status: "MACD 状态",
+  rsi_status: "RSI 状态",
+  breakout_20d_pct: "20 日突破幅度",
+  range_20d_pct: "20 日振幅",
+  volume_ratio_20d: "20 日量比",
+  body_pct: "实体幅度",
+  pullback_to_ma20_pct: "回踩 20 日线幅度",
+  consolidation_days_20d: "20 日整理天数",
+  volatility_20d_pct: "20 日波动率",
+  max_drawdown_20d_pct: "20 日最大回撤",
+  atr_20_pct: "20 日 ATR",
+  volume: "成交量",
+  close: "收盘价",
+  open: "开盘价",
+  high: "最高价",
+  low: "最低价",
+  industry: "行业",
+  concepts: "概念",
+  board_heat_score: "板块热度",
+};
+
+function filterLabel(name: string): string {
+  return FILTER_LABEL[name] ?? name;
+}
+
+function fieldLabel(name: string | null | undefined): string {
+  if (!name) return "—";
+  return FIELD_LABEL[name] ?? name;
+}
+
+function rankingModeLabel(mode: string | null | undefined): string {
+  if (!mode || mode === "rule") return "按规则权重排序";
+  if (mode === "llm") return "LLM 智能重排";
+  return mode;
+}
+
+function snapshotSourceLabel(source: string | null | undefined): string {
+  const map: Record<string, string> = {
+    request: "调用方快照",
+    supplied_snapshot: "调用方快照",
+    api: "数据接口",
+    cache: "本地缓存",
+    provider: "行情数据源",
+  };
+  if (!source) return "调用方快照";
+  return map[source] ?? source;
+}
+
+function degradationLabel(items: string[]): string {
+  const parts: string[] = [];
+  for (const raw of items) {
+    if (/portfolio concentration/i.test(raw)) {
+      if (!parts.includes("组合集中度约束已调整权重")) parts.push("组合集中度约束已调整权重");
+    } else if (/degrad/i.test(raw)) {
+      if (!parts.includes("已启用降级保护")) parts.push("已启用降级保护");
+    } else if (/[\u4e00-\u9fff]/.test(raw)) {
+      parts.push(raw);
+    } else if (/error|fail/i.test(raw)) {
+      if (!parts.includes("部分数据源不可用，已回退")) parts.push("部分数据源不可用，已回退");
+    } else {
+      if (!parts.includes("部分选股环节已降级")) parts.push("部分选股环节已降级");
+    }
+  }
+  return parts.join("；");
+}
+
 const CHECK_STATUS: Record<string, { label: string; tone: BadgeVariant }> = {
   pass: { label: "通过", tone: "success" },
   fail: { label: "未通过", tone: "destructive" },
@@ -320,7 +453,15 @@ function parseRowsInput(text: string): ParsedRows {
   try {
     parsed = JSON.parse(trimmed);
   } catch (err) {
-    return { rows: [], error: `JSON 解析失败：${err instanceof Error ? err.message : String(err)}` };
+    const message = err instanceof Error ? err.message : String(err);
+    const posMatch = /position (\d+)/.exec(message);
+    let where = "";
+    if (posMatch) {
+      const pos = Number(posMatch[1]);
+      const line = trimmed.slice(0, pos).split("\n").length;
+      where = `（第 ${line} 行附近）`;
+    }
+    return { rows: [], error: `JSON 格式错误：请检查括号、引号与逗号是否配对${where}` };
   }
   if (Array.isArray(parsed)) {
     if (parsed.length === 0) return { rows: [], error: "JSON 数组为空，至少需要一行快照" };
@@ -339,13 +480,15 @@ function parseRowsInput(text: string): ParsedRows {
 // Strategy detail
 // ---------------------------------------------------------------------------
 
-function StrategyDetail(props: { strategy: ScreeningStrategyInfo }) {
+function StrategyDetail(props: { strategy: ScreeningStrategyInfo; hideDescription?: boolean }) {
   const strategy = () => props.strategy;
   const weights = () => strategy().factor_weights;
   const total = () => factorTotal(weights());
   return (
     <View class="gap-3">
-      <Text class="text-sm leading-5 text-muted-foreground">{strategy().description || "暂无描述。"}</Text>
+      <If when={!props.hideDescription}>
+        <Text class="text-sm leading-5 text-muted-foreground">{strategy().description || "暂无描述。"}</Text>
+      </If>
 
       <View class="flex-row flex-wrap gap-3">
         <MetricCell label="分类" value={CATEGORY_LABEL[strategy().category] ?? strategy().category} />
@@ -497,7 +640,7 @@ function StrategyCatalog(props: {
           {(item) => {
             const active = () => item().name === props.selected;
             return (
-              <View class={`min-w-[300px] flex-1 gap-2 rounded-(--radius-md) border bg-card p-3 ${active() ? "border-primary" : "border-border"}`}>
+              <View class={`flex min-w-[300px] flex-1 flex-col gap-2 rounded-(--radius-md) border bg-card p-3 ${active() ? "border-primary" : "border-border"}`}>
                 <View class="flex-row flex-wrap items-start justify-between gap-2">
                   <View class="min-w-0 flex-1 gap-0.5">
                     <View class="flex-row flex-wrap items-center gap-1.5">
@@ -521,7 +664,7 @@ function StrategyCatalog(props: {
                   <Badge variant="secondary">{item().active_filters.length} 项硬过滤</Badge>
                   <Badge variant="secondary">{item().factor_weights.length} 个因子</Badge>
                 </View>
-                <View class="flex-row flex-wrap items-center gap-2">
+                <View class="mt-auto flex-row flex-wrap items-center gap-2">
                   <Button
                     variant={active() ? "secondary" : "outline"}
                     size="sm"
@@ -543,7 +686,7 @@ function StrategyCatalog(props: {
                 </View>
                 <If when={detail() === item().name}>
                   <View class="border-t border-border pt-2">
-                    <StrategyDetail strategy={item()} />
+                    <StrategyDetail strategy={item()} hideDescription={true} />
                   </View>
                 </If>
               </View>
@@ -573,16 +716,28 @@ function CheckRow(props: { check: ScreeningCheckItem }) {
   const status = () => CHECK_STATUS[check().status] ?? { label: check().status, tone: "secondary" as BadgeVariant };
   const formatValue = (value: unknown): string => {
     if (value === null || value === undefined) return "—";
+    if (typeof value === "boolean") return value ? "是" : "否";
+    if (Array.isArray(value)) return value.map((item) => String(item)).join("、");
     if (typeof value === "object") return JSON.stringify(value);
     return String(value);
+  };
+  const note = () => {
+    if (check().missing_reason) {
+      const reason = check().missing_reason!;
+      return /[\u4e00-\u9fff]/.test(reason) ? reason : `缺少字段 ${fieldLabel(reason)}（${reason}）`;
+    }
+    return "—";
   };
   return (
     <TableRow>
       <TableCell class="w-[168px] flex-none px-3">
-        <Text class="truncate text-sm text-foreground">{check().filter}</Text>
+        <Text class="truncate line-clamp-1 text-sm text-foreground">{filterLabel(check().filter)}</Text>
       </TableCell>
-      <TableCell class="w-[120px] flex-none px-2">
-        <Text class="truncate font-mono text-xs text-muted-foreground">{check().field}</Text>
+      <TableCell class="w-[140px] flex-none px-2">
+        <Text class="truncate line-clamp-1 text-xs text-foreground">{fieldLabel(check().field)}</Text>
+        <If when={check().source_field && check().source_field !== check().field}>
+          <Text class="truncate font-mono text-[10px] text-muted-foreground">来自 {check().source_field}</Text>
+        </If>
       </TableCell>
       <TableCell class="w-[112px] flex-none items-end px-2">
         <Text class="truncate font-mono text-xs tabular-nums text-foreground">{formatValue(check().threshold)}</Text>
@@ -594,13 +749,13 @@ function CheckRow(props: { check: ScreeningCheckItem }) {
         <Badge variant={status().tone} presentation="dot">{status().label}</Badge>
       </TableCell>
       <TableCell class="min-w-[120px] flex-1 px-2">
-        <Text class="truncate text-xs text-muted-foreground">{check().missing_reason ?? check().source_field ?? "—"}</Text>
+        <Text class="truncate line-clamp-1 text-xs text-muted-foreground">{note()}</Text>
       </TableCell>
     </TableRow>
   );
 }
 
-function CheckResultPanel(props: { result: ScreeningCheckResult; onUseSample: () => void }) {
+function CheckResultPanel(props: { result: ScreeningCheckResult; onUseSample: () => void; strategyLabel: string }) {
   const result = () => props.result;
   return (
     <View class="gap-2">
@@ -609,18 +764,18 @@ function CheckResultPanel(props: { result: ScreeningCheckResult; onUseSample: ()
           <Badge variant={result().passed ? "success" : "destructive"} presentation="dot">
             {result().passed ? "全部通过" : "存在未通过条件"}
           </Badge>
-          <Text class="font-mono text-sm text-muted-foreground">
-            {result().strategy} · {MARKET_LABEL[result().market] ?? result().market} · v{result().strategy_version}
+          <Text class="text-sm text-muted-foreground">
+            {props.strategyLabel} · {MARKET_LABEL[result().market] ?? result().market} · v{result().strategy_version}
           </Text>
         </View>
-        <Text class="text-xs text-muted-foreground">来源：{result().provenance === "supplied_snapshot" ? "调用方提供快照" : result().provenance}</Text>
+        <Text class="text-xs text-muted-foreground">来源：{snapshotSourceLabel(result().provenance)}</Text>
       </View>
       <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
         <Table size="sm" accessibilityLabel="硬过滤检查明细">
           <TableHeader>
             <TableRow>
               <TableHead class="w-[168px] flex-none px-3">条件</TableHead>
-              <TableHead class="w-[120px] flex-none px-2">字段</TableHead>
+              <TableHead class="w-[140px] flex-none px-2">字段</TableHead>
               <TableHead class="w-[112px] flex-none items-end px-2">阈值</TableHead>
               <TableHead class="w-[112px] flex-none items-end px-2">当前值</TableHead>
               <TableHead class="w-[96px] flex-none px-2">结果</TableHead>
@@ -723,12 +878,12 @@ function HardFilterTab(props: {
           </Field>
           <Button variant="outline" onPress={props.onUseSample} accessibilityLabel="载入示例单只快照">
             <Icon icon={Sparkles} size={16} class="text-current" />
-            <Text class="text-sm text-current">示例快照</Text>
+            <Text class="text-sm text-current">载入示例快照</Text>
           </Button>
         </View>
-        <Field class="min-w-0">
+        <Field class="min-w-0" invalid={error().length > 0}>
           <FieldLabel>
-            <Text>单只股票快照（JSON）</Text>
+            <Text>单只股票快照（JSON，仅支持一个对象）</Text>
           </FieldLabel>
           <Textarea
             value={props.snapshotText}
@@ -759,7 +914,11 @@ function HardFilterTab(props: {
       </View>
 
       <If when={result()}>
-        <CheckResultPanel result={result()!} onUseSample={props.onUseSample} />
+        <CheckResultPanel
+          result={result()!}
+          onUseSample={props.onUseSample}
+          strategyLabel={strategyName(props.strategies, result()!.strategy)}
+        />
       </If>
       <If when={!result() && !error()}>
         <EmptyState
@@ -877,10 +1036,12 @@ function PickRow(props: { pick: ScreeningPick; expanded: boolean; onToggle: () =
   );
 }
 
-function ResultSummary(props: { result: ScreeningResult }) {
+function ResultSummary(props: { result: ScreeningResult; strategyLabel?: string }) {
   const result = () => props.result;
   const weights = () => result().effective_factor_weights;
   const total = () => factorTotal(weights());
+  const issues = () => [...result().degradation, ...result().source_errors];
+  const rawOpen = signal<string[]>([]);
   return (
     <View class="gap-3">
       <View class="flex-row flex-wrap gap-3">
@@ -891,11 +1052,11 @@ function ResultSummary(props: { result: ScreeningResult }) {
           label="排序模式"
           value={result().llm_ranked ? "LLM 重排" : "规则排序"}
           icon={Sparkles}
-          hint={result().ranking_mode || "rule"}
+          hint={rankingModeLabel(result().ranking_mode)}
         />
       </View>
       <View class="flex-row flex-wrap items-center gap-2">
-        <Badge variant="info">{result().strategy}</Badge>
+        <Badge variant="info">{props.strategyLabel || result().strategy}</Badge>
         <Badge variant="secondary">{MARKET_LABEL[result().market] ?? result().market}</Badge>
         <Badge variant="secondary">v{result().strategy_version}</Badge>
         <Badge variant={result().risk_enabled ? "success" : "secondary"} presentation="dot">
@@ -904,9 +1065,9 @@ function ResultSummary(props: { result: ScreeningResult }) {
         <Badge variant={result().portfolio_diversity_enabled ? "success" : "secondary"} presentation="dot">
           组合分散 {result().portfolio_diversity_enabled ? "开" : "关"}
         </Badge>
-        <Badge variant="secondary">来源 {result().snapshot_source || "request"}</Badge>
+        <Badge variant="secondary">来源 {snapshotSourceLabel(result().snapshot_source)}</Badge>
         <If when={result().run_id}>
-          <Badge variant="outline">运行 {result().run_id}</Badge>
+          <Text class="font-mono text-xs text-muted-foreground">运行 {result().run_id}</Text>
         </If>
       </View>
       <View class="flex-row flex-wrap items-center gap-1.5">
@@ -920,13 +1081,21 @@ function ResultSummary(props: { result: ScreeningResult }) {
           )}
         </Each>
       </View>
-      <If when={result().degradation.length > 0 || result().source_errors.length > 0}>
-        <Alert variant="warning" icon="info">
-          <AlertTitle>降级与数据源提示</AlertTitle>
-          <AlertDescription>
-            {[...result().degradation, ...result().source_errors].join(" · ")}
-          </AlertDescription>
-        </Alert>
+      <If when={issues().length > 0}>
+        <View class="gap-2">
+          <Alert variant="warning" icon="info">
+            <AlertTitle>降级与数据源提示</AlertTitle>
+            <AlertDescription>{degradationLabel(issues())}</AlertDescription>
+          </Alert>
+          <Accordion value={rawOpen()} onChange={({ value }) => rawOpen.set(value)}>
+            <AccordionItem value="result-issues">
+              <AccordionTrigger>技术详情</AccordionTrigger>
+              <AccordionPanel>
+                <Text class="select-text font-mono text-xs text-muted-foreground">{issues().join("\n")}</Text>
+              </AccordionPanel>
+            </AccordionItem>
+          </Accordion>
+        </View>
       </If>
     </View>
   );
@@ -1018,7 +1187,7 @@ function RunTab(props: {
               accessibilityLabel="选股策略"
             />
           </Field>
-          <Field class="w-[136px] flex-none">
+          <Field class="w-[152px] flex-none">
             <FieldLabel>
               <Text>输出上限</Text>
             </FieldLabel>
@@ -1028,13 +1197,13 @@ function RunTab(props: {
               min={1}
               max={50}
               step={1}
-              placeholder="策略默认"
+              placeholder="默认"
               accessibilityLabel="输出上限"
             />
           </Field>
         </View>
 
-        <Field class="min-w-0">
+        <Field class="min-w-0" invalid={error().length > 0}>
           <FieldLabel>
             <Text>快照数组（JSON）</Text>
           </FieldLabel>
@@ -1094,7 +1263,7 @@ function RunTab(props: {
       </View>
 
       <If when={result()}>
-        <ResultSummary result={result()!} />
+        <ResultSummary result={result()!} strategyLabel={strategyName(props.strategies, result()!.strategy)} />
         <If when={rows().length === 0}>
           <EmptyState
             icon={CircleAlert}
@@ -1299,6 +1468,7 @@ function HistoryTab(props: {
                     </View>
                     <View class="items-end gap-0.5">
                       <Text class="font-mono text-sm tabular-nums text-foreground">{run().candidate_count}</Text>
+                      <Text class="text-xs text-muted-foreground">候选</Text>
                       <Text class="text-xs text-muted-foreground">
                         {run().after_filter_count ?? "—"}/{run().snapshot_count ?? "—"} 通过
                       </Text>
@@ -1325,7 +1495,7 @@ function HistoryTab(props: {
           meta={props.selectedRunId || "未选择"}
           badge={
             <Badge variant="secondary" presentation="dot">
-              SQLite 持久化
+              本地持久化
             </Badge>
           }
         />
@@ -1346,7 +1516,7 @@ function HistoryTab(props: {
           </If>
           <If when={detail() && !detail.error()}>
             <If when={detail()?.result}>
-              <ResultSummary result={detail()!.result!} />
+              <ResultSummary result={detail()!.result!} strategyLabel={strategyName(props.strategies, detail()!.result!.strategy)} />
               <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
                 <Each of={detail()!.result!.picks} key={(pick) => pick.code}>
                   {(pick) => (
@@ -1446,6 +1616,7 @@ function SavedViewsPanel(props: {
   const error = signal("");
   const saving = signal(false);
   const deleting = signal("");
+  const pendingDelete = signal<ScreeningSavedView | null>(null);
 
   const save = async () => {
     const trimmed = name().trim();
@@ -1471,12 +1642,14 @@ function SavedViewsPanel(props: {
     }
   };
 
-  const remove = async (view: ScreeningSavedView) => {
-    if (deleting()) return;
+  const confirmDelete = async () => {
+    const view = pendingDelete();
+    if (!view || deleting()) return;
     error.set("");
     deleting.set(String(view.id));
     try {
       await props.onDelete(view);
+      pendingDelete.set(null);
     } catch (err) {
       error.set(errorMessage(err));
     } finally {
@@ -1484,28 +1657,14 @@ function SavedViewsPanel(props: {
     }
   };
 
+  const deleteBusy = () => pendingDelete() !== null && deleting() === String(pendingDelete()?.id);
+
   return (
-    <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
-      <SectionHeading
-        title="保存的视图"
-        meta={props.views.length > 0 ? `${props.views.length} 个` : undefined}
-        action={
-          <Button
-            variant="ghost"
-            size="xs"
-            iconOnly
-            onPress={props.onRefresh}
-            loading={props.loading}
-            accessibilityLabel="刷新保存视图"
-          >
-            <Icon icon={RefreshCw} size={14} class="text-current" />
-          </Button>
-        }
-      />
+    <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
       <View class="flex-row flex-wrap items-end gap-2">
-        <Field class="min-w-[220px] flex-1">
+        <Field class="min-w-[200px] flex-1">
           <FieldLabel>
-            <Text>视图名称</Text>
+            <Text>保存的视图</Text>
           </FieldLabel>
           <Input
             value={name()}
@@ -1513,13 +1672,23 @@ function SavedViewsPanel(props: {
               name.set(value);
               if (error()) error.set("");
             }}
-            placeholder="例如：A 股双低稳健"
+            placeholder="输入视图名称（仅保存策略与参数）"
             accessibilityLabel="视图名称"
           />
         </Field>
-        <Button onPress={save} loading={saving()} accessibilityLabel="保存当前视图">
-          <Icon icon={Bookmark} size={16} class="text-current" />
-          <Text class="text-sm text-current">保存当前视图</Text>
+        <Button size="sm" onPress={save} loading={saving()} accessibilityLabel="保存当前视图">
+          <Icon icon={Bookmark} size={14} class="text-current" />
+          <Text class="text-sm text-current">保存视图</Text>
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          iconOnly
+          onPress={props.onRefresh}
+          loading={props.loading}
+          accessibilityLabel="刷新保存视图"
+        >
+          <Icon icon={RefreshCw} size={14} class="text-current" />
         </Button>
       </View>
       <If when={props.error}>
@@ -1529,25 +1698,22 @@ function SavedViewsPanel(props: {
         <FieldError>{error()}</FieldError>
       </If>
       <If when={props.loading && props.views.length === 0}>
-        <LoadingCard rows={2} label="正在加载保存视图" />
+        <LoadingCard rows={1} label="正在加载保存视图" />
       </If>
       <If when={!props.loading && !props.error && props.views.length === 0}>
-        <Text class="text-xs text-muted-foreground">
-          暂无保存视图。设置策略、市场与参数后，在上方输入名称保存。
-        </Text>
+        <Text class="text-xs text-muted-foreground">暂无保存视图。视图仅保存策略与参数，载入后需重新运行选股。</Text>
       </If>
       <If when={props.views.length > 0}>
-        <View class="flex-row flex-wrap gap-2">
+        <View class="flex-row flex-wrap items-center gap-2">
           <Each of={props.views} key={(view) => String(view.id)}>
             {(view) => (
-              <View class="min-w-[240px] flex-1 flex-row items-center gap-2 rounded-(--radius-md) border border-border bg-background px-3 py-2">
-                <View class="min-w-0 flex-1 gap-1">
-                  <Text class="truncate text-sm font-medium text-foreground">{view().name}</Text>
-                  <View class="flex-row flex-wrap items-center gap-1">
-                    <Badge variant="info">{props.strategyLabel(view().strategy)}</Badge>
-                    <Badge variant="secondary">{MARKET_LABEL[view().market] ?? view().market}</Badge>
-                  </View>
-                </View>
+              <View class="min-w-0 flex-row items-center gap-1.5 rounded-(--radius-sm) border border-border bg-background px-2 py-1">
+                <Text class="max-w-[180px] truncate line-clamp-1 text-xs font-medium text-foreground">
+                  {view().name}
+                </Text>
+                <Badge variant="secondary">
+                  {props.strategyLabel(view().strategy)} · {MARKET_LABEL[view().market] ?? view().market}
+                </Badge>
                 <Button
                   variant="outline"
                   size="xs"
@@ -1560,17 +1726,48 @@ function SavedViewsPanel(props: {
                   variant="ghost"
                   size="xs"
                   iconOnly
-                  onPress={() => remove(view())}
-                  loading={deleting() === String(view().id)}
+                  onPress={() => pendingDelete.set(view())}
                   accessibilityLabel={`删除视图 ${view().name}`}
                 >
-                  <Icon icon={Trash2} size={14} class="text-destructive" />
+                  <Icon icon={Trash2} size={12} class="text-destructive" />
                 </Button>
               </View>
             )}
           </Each>
         </View>
+        <Text class="text-xs text-muted-foreground">视图仅保存策略与参数，载入后需重新运行选股。</Text>
       </If>
+
+      <AlertDialog
+        open={pendingDelete() !== null}
+        onOpenChange={({ open, reason }) => {
+          if (!open && reason !== "select") pendingDelete.set(null);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除这个保存视图？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将删除「{pendingDelete()?.name ?? ""}」，删除后不可恢复。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消删除视图">
+              <Text class="text-sm text-current">取消</Text>
+            </AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              accessibilityLabel="确认删除视图"
+              onPress={confirmDelete}
+              loading={deleteBusy()}
+              disabled={deleteBusy()}
+            >
+              <Icon icon={Trash2} size={14} class="text-current" />
+              <Text class="text-sm text-current">删除</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </View>
   );
 }
@@ -1591,9 +1788,19 @@ export function ScreenerPage() {
   const riskEnabled = signal(true);
   const portfolioEnabled = signal(true);
   const lastResult = signal<ScreeningResult | null>(null);
+  const hotspotProviderInput = signal("");
   const hotspotProvider = signal("");
   const hotspotTop = signal<number | null>(10);
   const hotspotTick = signal(0);
+  const statusOpen = signal<string[]>([]);
+  let hotspotTimer: ReturnType<typeof setTimeout> | undefined;
+  const onHotspotProviderInput = (value: string) => {
+    hotspotProviderInput.set(value);
+    if (hotspotTimer) clearTimeout(hotspotTimer);
+    hotspotTimer = setTimeout(() => {
+      hotspotProvider.set(hotspotProviderInput().trim());
+    }, 350);
+  };
 
   const catalog = resource(async ({ signal: abort }) => fetchScreeningStrategies(abort));
   const screeningStatus = resource(async ({ signal: abort }) => fetchScreeningStatus(abort));
@@ -1667,7 +1874,8 @@ export function ScreenerPage() {
     }
     selectedRunId.set("");
     lastResult.set(null);
-    toast(`已载入视图：${view.name}`, { kind: "success" });
+    tab.set("run");
+    toast(`已载入视图：${view.name}`, { kind: "success", description: "已恢复策略与参数，请重新运行选股" });
   };
 
   const removeSavedView = async (view: ScreeningSavedView) => {
@@ -1721,34 +1929,12 @@ export function ScreenerPage() {
       </If>
 
       <If when={catalog() && !catalog.error()}>
-        <View class="flex-row flex-wrap gap-3">
-          <StatTile
-            label="内置策略"
-            value={String(strategies().length)}
-            hint="内置编译期数据包"
-            icon={ListFilter}
-          />
-          <StatTile
-            label="A 股策略"
-            value={String(strategiesForMarket(strategies(), "cn").length)}
-            hint="包含 A 股市场"
-            icon={ChartColumn}
-          />
-          <StatTile
-            label="美股策略"
-            value={String(strategiesForMarket(strategies(), "us").length)}
-            hint="包含美股市场"
-            icon={Sparkles}
-          />
-          <StatTile
-            label="历史运行"
-            value={history() ? String(runs().length) : "—"}
-            hint="最近 20 次"
-            icon={History}
-            loading={history.loading() && !history()}
-          />
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Badge variant="secondary">内置策略 {strategies().length}</Badge>
+          <Badge variant="secondary">A 股策略 {strategiesForMarket(strategies(), "cn").length}</Badge>
+          <Badge variant="secondary">美股策略 {strategiesForMarket(strategies(), "us").length}</Badge>
+          <Badge variant="secondary">历史运行 {history() ? runs().length : "—"}</Badge>
         </View>
-
         <SavedViewsPanel
           views={views()}
           loading={savedViews.loading() && !savedViews()}
@@ -1759,121 +1945,6 @@ export function ScreenerPage() {
           onDelete={removeSavedView}
           strategyLabel={(name) => strategyName(strategies(), name)}
         />
-
-        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <Text class="text-sm font-semibold text-foreground">选股引擎状态与市场热点</Text>
-            <Button
-              variant="outline"
-              size="xs"
-              onPress={() => {
-                screeningStatus.refetch();
-                hotspotTick.set(hotspotTick() + 1);
-              }}
-              accessibilityLabel="刷新选股状态与热点"
-            >
-              <Text class="text-xs text-current">刷新状态/热点</Text>
-            </Button>
-          </View>
-          <If when={screeningStatus.error()}>
-            <If when={isServiceUnavailable(screeningStatus.error())}>
-              <DisabledAlert title="选股状态不可用" onRetry={() => screeningStatus.refetch()} />
-            </If>
-            <If when={!isServiceUnavailable(screeningStatus.error())}>
-              <ErrorAlert title="无法加载选股状态" error={screeningStatus.error()} onRetry={() => screeningStatus.refetch()} />
-            </If>
-          </If>
-          <If when={screeningStatus.loading() && !screeningStatus()}>
-            <LoadingCard rows={1} label="正在加载选股状态" />
-          </If>
-          <If when={screeningStatus()}>
-            <View class="flex-row flex-wrap items-center gap-2">
-              <Badge variant={screeningStatus()!.enabled ? "success" : "secondary"} presentation="dot">
-                {screeningStatus()!.enabled ? "已启用" : "未启用"}
-              </Badge>
-              <Badge variant={screeningStatus()!.available ? "success" : "warning"} presentation="dot">
-                {screeningStatus()!.available ? "可用" : "不可用"}
-              </Badge>
-              <Badge variant="secondary">引擎 {screeningStatus()!.engine === "builtin" ? "内置" : screeningStatus()!.engine || "—"}</Badge>
-              <Badge variant="secondary">v{screeningStatus()!.version || screeningStatus()!.contract_version || "—"}</Badge>
-              <Badge variant="secondary">策略 {screeningStatus()!.strategy_count ?? "—"}</Badge>
-              <Badge variant="secondary">持久化运行 {screeningStatus()!.runs_persisted ?? "—"}</Badge>
-              <If when={(screeningStatus()!.supported_markets?.length ?? 0) > 0}>
-                <Badge variant="outline">市场 {screeningStatus()!.supported_markets!.map((m) => (m === "cn" ? "A股" : m === "us" ? "美股" : m.toUpperCase())).join(" / ")}</Badge>
-              </If>
-            </View>
-          </If>
-          <View class="flex-row flex-wrap items-end gap-2">
-            <Field class="min-w-[140px] flex-1">
-              <FieldLabel><Text>热点来源（可选）</Text></FieldLabel>
-              <Input
-                value={hotspotProvider()}
-                onChange={({ value }) => hotspotProvider.set(value)}
-                placeholder="例如 eastmoney"
-                accessibilityLabel="热点来源"
-              />
-            </Field>
-            <Field class="w-[120px]">
-              <FieldLabel><Text>热点数量</Text></FieldLabel>
-              <NumberInput
-                value={hotspotTop()}
-                onChange={({ value }) => hotspotTop.set(value)}
-                min={1}
-                max={50}
-                accessibilityLabel="热点数量"
-              />
-            </Field>
-            <Button
-              variant="outline"
-              size="sm"
-              loading={hotspots.loading()}
-              onPress={() => hotspotTick.set(hotspotTick() + 1)}
-              accessibilityLabel="加载市场热点"
-            >
-              <Text class="text-sm text-current">加载热点</Text>
-            </Button>
-          </View>
-          <If when={hotspots.error()}>
-            <If when={isServiceUnavailable(hotspots.error())}>
-              <DisabledAlert title="市场热点不可用" onRetry={() => hotspots.refetch()} />
-            </If>
-            <If when={!isServiceUnavailable(hotspots.error())}>
-              <ErrorAlert title="无法加载市场热点" error={hotspots.error()} onRetry={() => hotspots.refetch()} />
-            </If>
-          </If>
-          <If when={hotspots.loading() && !hotspots()}>
-            <LoadingCard rows={2} label="正在加载市场热点" />
-          </If>
-          <If when={hotspots()}>
-            <View class="flex-row flex-wrap items-center gap-2">
-              <Badge variant={hotspots()!.enabled === false ? "secondary" : "info"}>
-                {hotspots()!.provider_used ? `来源 ${hotspots()!.provider_used}` : hotspots()!.provider || "热点"}
-              </Badge>
-              <Badge variant="secondary">共 {hotspots()!.hotspot_count ?? hotspots()!.hotspots?.length ?? 0} 条</Badge>
-            </View>
-            <If when={(hotspots()!.hotspots?.length ?? 0) === 0}>
-              <Text class="text-xs text-muted-foreground">暂无热点数据。</Text>
-            </If>
-            <If when={(hotspots()!.hotspots?.length ?? 0) > 0}>
-              <View class="gap-1.5">
-                <Each of={hotspots()!.hotspots ?? []} key={(item, index) => `${index}-${hotspotSummary(item)}`}>
-                  {(item, index) => (
-                    <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-sm) border border-border bg-card px-2.5 py-1.5">
-                      <Badge variant="secondary">#{index() + 1}</Badge>
-                      <Text class="text-sm font-medium text-foreground">{hotspotName(item())}</Text>
-                      <If when={hotspotScore(item()) !== null}>
-                        <Badge variant="info">热度 {hotspotScore(item())!.toFixed(1)}</Badge>
-                      </If>
-                      <If when={hotspotNote(item())}>
-                        <Text class="min-w-[120px] flex-1 truncate text-xs text-muted-foreground">{hotspotNote(item())}</Text>
-                      </If>
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-          </If>
-        </View>
 
         <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
           <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
@@ -1941,7 +2012,133 @@ export function ScreenerPage() {
             />
           </TabsContent>
 
-          <TabsContent value="history" class="min-w-0 pt-3">
+          <TabsContent value="history" class="min-w-0 gap-4 pt-3">
+            <Accordion value={statusOpen()} onChange={({ value }) => statusOpen.set(value)}>
+              <AccordionItem value="engine">
+                <AccordionTrigger>选股引擎状态与市场热点</AccordionTrigger>
+                <AccordionPanel>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
+          <View class="flex-row justify-end">
+            <Button
+              variant="outline"
+              size="xs"
+              onPress={() => {
+                screeningStatus.refetch();
+                hotspotTick.set(hotspotTick() + 1);
+              }}
+              accessibilityLabel="刷新选股状态与热点"
+            >
+              <Text class="text-xs text-current">刷新状态/热点</Text>
+            </Button>
+          </View>
+          <If when={screeningStatus.error()}>
+            <If when={isServiceUnavailable(screeningStatus.error())}>
+              <DisabledAlert title="选股状态不可用" onRetry={() => screeningStatus.refetch()} />
+            </If>
+            <If when={!isServiceUnavailable(screeningStatus.error())}>
+              <ErrorAlert title="无法加载选股状态" error={screeningStatus.error()} onRetry={() => screeningStatus.refetch()} />
+            </If>
+          </If>
+          <If when={screeningStatus.loading() && !screeningStatus()}>
+            <LoadingCard rows={1} label="正在加载选股状态" />
+          </If>
+          <If when={screeningStatus()}>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Badge variant={screeningStatus()!.enabled ? "success" : "secondary"} presentation="dot">
+                {screeningStatus()!.enabled ? "已启用" : "未启用"}
+              </Badge>
+              <Badge variant={screeningStatus()!.available ? "success" : "warning"} presentation="dot">
+                {screeningStatus()!.available ? "可用" : "不可用"}
+              </Badge>
+              <Badge variant="secondary">引擎 {screeningStatus()!.engine === "builtin" ? "内置" : screeningStatus()!.engine || "—"}</Badge>
+              <Badge variant="secondary">v{screeningStatus()!.version || screeningStatus()!.contract_version || "—"}</Badge>
+              <Badge variant="secondary">策略 {screeningStatus()!.strategy_count ?? "—"}</Badge>
+              <Badge variant="secondary">持久化运行 {screeningStatus()!.runs_persisted ?? "—"}</Badge>
+              <If when={(screeningStatus()!.supported_markets?.length ?? 0) > 0}>
+                <Badge variant="outline">市场 {screeningStatus()!.supported_markets!.map((m) => (m === "cn" ? "A股" : m === "us" ? "美股" : m.toUpperCase())).join(" / ")}</Badge>
+              </If>
+            </View>
+          </If>
+          <View class="flex-row flex-wrap items-end gap-2">
+            <Field class="min-w-[140px] flex-1">
+              <FieldLabel><Text>热点来源（可选）</Text></FieldLabel>
+              <Input
+                value={hotspotProviderInput()}
+                onChange={({ value }) => onHotspotProviderInput(value)}
+                onSubmit={() => {
+                  if (hotspotTimer) clearTimeout(hotspotTimer);
+                  hotspotProvider.set(hotspotProviderInput().trim());
+                  hotspotTick.set(hotspotTick() + 1);
+                }}
+                placeholder="例如 eastmoney"
+                accessibilityLabel="热点来源"
+              />
+            </Field>
+            <Field class="w-[120px]">
+              <FieldLabel><Text>热点数量</Text></FieldLabel>
+              <NumberInput
+                value={hotspotTop()}
+                onChange={({ value }) => hotspotTop.set(value)}
+                min={1}
+                max={50}
+                accessibilityLabel="热点数量"
+              />
+            </Field>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={hotspots.loading()}
+              onPress={() => hotspotTick.set(hotspotTick() + 1)}
+              accessibilityLabel="加载市场热点"
+            >
+              <Text class="text-sm text-current">加载热点</Text>
+            </Button>
+          </View>
+          <If when={hotspots.error()}>
+            <If when={isServiceUnavailable(hotspots.error())}>
+              <DisabledAlert title="市场热点不可用" onRetry={() => hotspots.refetch()} />
+            </If>
+            <If when={!isServiceUnavailable(hotspots.error())}>
+              <ErrorAlert title="无法加载市场热点" error={hotspots.error()} onRetry={() => hotspots.refetch()} />
+            </If>
+          </If>
+          <If when={hotspots.loading() && !hotspots()}>
+            <LoadingCard rows={2} label="正在加载市场热点" />
+          </If>
+          <If when={hotspots()}>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Badge variant={hotspots()!.enabled === false ? "secondary" : "info"}>
+                {hotspots()!.provider_used ? `来源 ${hotspots()!.provider_used}` : hotspots()!.provider || "热点"}
+              </Badge>
+              <Badge variant="secondary">共 {hotspots()!.hotspot_count ?? hotspots()!.hotspots?.length ?? 0} 条</Badge>
+            </View>
+            <If when={(hotspots()!.hotspots?.length ?? 0) === 0}>
+              <Text class="text-xs text-muted-foreground">暂无热点数据。</Text>
+            </If>
+            <If when={(hotspots()!.hotspots?.length ?? 0) > 0}>
+              <View class="gap-1.5">
+                <Each of={hotspots()!.hotspots ?? []} key={(item, index) => `${index}-${hotspotSummary(item)}`}>
+                  {(item, index) => (
+                    <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-sm) border border-border bg-card px-2.5 py-1.5">
+                      <Badge variant="secondary">#{index() + 1}</Badge>
+                      <Text class="text-sm font-medium text-foreground">{hotspotName(item())}</Text>
+                      <If when={hotspotScore(item()) !== null}>
+                        <Badge variant="info">热度 {hotspotScore(item())!.toFixed(1)}</Badge>
+                      </If>
+                      <If when={hotspotNote(item())}>
+                        <Text class="min-w-[120px] flex-1 truncate text-xs text-muted-foreground">{hotspotNote(item())}</Text>
+                      </If>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
+          </If>
+        </View>
+
+                </AccordionPanel>
+              </AccordionItem>
+            </Accordion>
             <HistoryTab
               runs={runs()}
               loading={history.loading()}

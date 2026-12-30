@@ -875,8 +875,8 @@ test("checks hard filters and shows per-condition result", async () => {
   await app.press("label:检查硬过滤条件");
   await app.waitFor("存在未通过条件");
   const text = app.texts().join(" ");
-  expect(text).toContain("pe_ttm_max");
-  expect(text).toContain("pb_max");
+  expect(text).toContain("市盈率上限");
+  expect(text).toContain("市净率上限");
   expect(text).toContain("未通过");
 });
 
@@ -966,6 +966,8 @@ test("loads and deletes a saved screening view", async () => {
   await app.press("label:载入视图 A 股双低稳健");
   await app.waitFor("已载入视图：A 股双低稳健");
   await app.press("label:删除视图 A 股双低稳健");
+  await app.waitFor("删除这个保存视图？");
+  await app.press("label:确认删除视图");
   await app.waitFor("视图已删除");
   expect(deletedId).toBe("view-1");
 });
@@ -3071,7 +3073,7 @@ test("Round B: data overview, intelligence sources fetch search and sentiment", 
   });
   await app.press("label:数据中心");
   await app.press("role:tab[数据概览]");
-  await app.waitFor("tencent");
+  await app.waitFor("腾讯财经");
   const overviewText = app.texts().join(" ").replace(/\s+/g, " ");
   expect(overviewText).toContain("daily_bars");
   expect(overviewText).toContain("实时行情");
@@ -3371,13 +3373,15 @@ test("Round B: screening status, hotspots, analyze top and promote watchlist", a
   });
   await app.press("label:智能选股");
   await app.waitFor("双低选股");
+  await app.press("text:历史记录");
   await app.waitFor("选股引擎状态与市场热点");
+  await app.press("text:选股引擎状态与市场热点");
+  await app.waitFor("screening-core");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("screening-core");
   expect(text).toContain("持久化运行 3");
   expect(text).toContain("宁德时代");
   expect(text).toContain("来源 eastmoney");
-  await app.press("text:历史记录");
   await app.waitFor("查看选股运行 run-1");
   await app.press("label:查看选股运行 run-1");
   await app.waitFor("后续动作");
