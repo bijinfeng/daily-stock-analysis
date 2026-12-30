@@ -51,6 +51,7 @@ import {
   fetchHealth,
   fetchNotifyChannels,
   fetchPlugins,
+  changePassword,
   isServiceUnavailable,
   scanLegacyImport,
   testNotifyChannel,
@@ -69,12 +70,9 @@ import {
 import { fmtDateTime, pluginFailureMessage, pluginStateLabel } from "../format";
 import { DisabledAlert, ErrorAlert, LoadingCard, PageHeader, SectionHeading, StatTile } from "../components";
 import {
-  appLanguage,
   appearance,
-  setAppLanguage,
   setAppearance,
   type Appearance,
-  type AppLanguage,
 } from "../store";
 
 type SettingsSection =
@@ -95,22 +93,10 @@ const APPEARANCE_OPTIONS: SelectItem[] = [
   { value: "dark", title: "深色" },
 ];
 
-const LANGUAGE_OPTIONS: SelectItem[] = [
-  { value: "system", title: "跟随系统" },
-  { value: "zh-CN", title: "简体中文" },
-  { value: "en", title: "English" },
-];
-
 const APPEARANCE_LABEL: Record<Appearance, string> = {
   system: "跟随系统",
   light: "浅色",
   dark: "深色",
-};
-
-const LANGUAGE_LABEL: Record<AppLanguage, string> = {
-  system: "跟随系统",
-  "zh-CN": "简体中文",
-  en: "English",
 };
 
 const SETUP_STATE_LABEL: Record<string, string> = {
@@ -150,6 +136,47 @@ function OverviewPanel() {
   const authRefresh = signal(0);
   const health = resource(healthRefresh, async (_tick, { signal: abort }) => fetchHealth(abort));
   const auth = resource(authRefresh, async (_tick, { signal: abort }) => fetchAuthStatus(abort));
+  const currentPassword = signal("");
+  const newPassword = signal("");
+  const confirmPassword = signal("");
+  const changingPassword = signal(false);
+  const passwordError = signal("");
+
+  const submitPasswordChange = async () => {
+    if (changingPassword()) return;
+    if (!currentPassword().trim()) {
+      passwordError.set("请输入当前密码");
+      return;
+    }
+    if (!newPassword().trim()) {
+      passwordError.set("请输入新密码");
+      return;
+    }
+    if (newPassword() !== confirmPassword()) {
+      passwordError.set("两次输入的新密码不一致");
+      return;
+    }
+    passwordError.set("");
+    changingPassword.set(true);
+    try {
+      await changePassword({
+        currentPassword: currentPassword(),
+        newPassword: newPassword(),
+        newPasswordConfirm: confirmPassword(),
+      });
+      currentPassword.set("");
+      newPassword.set("");
+      confirmPassword.set("");
+      toast("管理员密码已修改", { kind: "success" });
+      auth.refetch();
+    } catch (err) {
+      const message = errorMessage(err);
+      passwordError.set(message);
+      toast("修改密码失败", { kind: "error", description: message });
+    } finally {
+      changingPassword.set(false);
+    }
+  };
 
   return (
     <View class="gap-4">
@@ -197,7 +224,7 @@ function OverviewPanel() {
                 <Text class="text-xs text-muted-foreground">运行时长</Text>
               </View>
               <Text class="font-mono text-sm tabular-nums text-foreground">
-                {formatUptime(health()!.uptime_seconds)}
+                {formatUptime(health()!.uptimeSeconds ?? health()!.uptime_seconds)}
               </Text>
             </View>
             <View class="min-w-[188px] flex-1 gap-1">
@@ -212,7 +239,7 @@ function OverviewPanel() {
 
       <SectionHeading
         title="登录保护"
-        description="查看认证开关与密码配置状态；当前阶段仅支持登录与退出。"
+        description="查看认证开关与密码配置状态，并可在启用认证后修改管理员密码。"
         badge={<Badge variant="secondary">认证</Badge>}
       />
       <If when={auth.error()}>
@@ -235,7 +262,7 @@ function OverviewPanel() {
               </View>
               <View class="gap-0.5">
                 <Text class="text-sm font-medium text-foreground">认证状态</Text>
-                <Text class="text-xs text-muted-foreground">/api/auth/status</Text>
+                <Text class="text-xs text-muted-foreground">服务端认证状态</Text>
               </View>
             </View>
             <Badge variant={auth()!.authEnabled ? "success" : "secondary"} presentation="dot">
@@ -256,6 +283,56 @@ function OverviewPanel() {
               {auth()!.passwordChangeable ? "支持改密" : "暂不支持改密"}
             </Badge>
           </View>
+          <If when={auth()!.passwordSet && auth()!.authEnabled}>
+            <View class="h-px bg-border" />
+            <View class="gap-3">
+              <Text class="text-sm font-medium text-foreground">修改密码</Text>
+              <View class="flex-row flex-wrap gap-3">
+                <Field class="min-w-[180px] flex-1">
+                  <FieldLabel><Text>当前密码</Text></FieldLabel>
+                  <Input
+                    value={currentPassword()}
+                    onChange={({ value }) => { currentPassword.set(value); if (passwordError()) passwordError.set(""); }}
+                    accessibilityLabel="当前密码"
+                    masked={true}
+                    autoComplete="current-password"
+                  />
+                </Field>
+                <Field class="min-w-[180px] flex-1">
+                  <FieldLabel><Text>新密码</Text></FieldLabel>
+                  <Input
+                    value={newPassword()}
+                    onChange={({ value }) => { newPassword.set(value); if (passwordError()) passwordError.set(""); }}
+                    accessibilityLabel="新密码"
+                    masked={true}
+                    autoComplete="new-password"
+                  />
+                </Field>
+                <Field class="min-w-[180px] flex-1">
+                  <FieldLabel><Text>确认新密码</Text></FieldLabel>
+                  <Input
+                    value={confirmPassword()}
+                    onChange={({ value }) => { confirmPassword.set(value); if (passwordError()) passwordError.set(""); }}
+                    accessibilityLabel="确认新密码"
+                    masked={true}
+                    autoComplete="new-password"
+                  />
+                </Field>
+              </View>
+              <If when={passwordError()}>
+                <Text class="text-xs text-destructive">{passwordError()}</Text>
+              </If>
+              <Button
+                size="sm"
+                onPress={submitPasswordChange}
+                loading={changingPassword()}
+                accessibilityLabel="修改密码"
+                class="self-start"
+              >
+                <Text class="text-sm text-current">修改密码</Text>
+              </Button>
+            </View>
+          </If>
         </View>
       </If>
     </View>
@@ -500,7 +577,7 @@ function AppearancePanel() {
     <View class="gap-4">
       <SectionHeading
         title="外观与语言"
-        description="外观与语言偏好保存在本机，并立即应用到整个工作台。"
+        description="外观偏好保存在本机，并立即应用到整个工作台。"
         badge={<Badge variant="secondary">本机偏好</Badge>}
       />
       <View class="gap-4 rounded-(--radius-md) border border-border bg-card p-4">
@@ -529,19 +606,9 @@ function AppearancePanel() {
           <FieldLabel>
             <Text>语言</Text>
           </FieldLabel>
-          <Select
-            items={LANGUAGE_OPTIONS}
-            value={appLanguage()}
-            onChange={({ value }) => {
-              if (value === "system" || value === "zh-CN" || value === "en") {
-                setAppLanguage(value);
-                toast("语言偏好已更新", { kind: "success" });
-              }
-            }}
-            accessibilityLabel="语言"
-          />
+          <Text class="text-sm text-foreground">简体中文</Text>
           <FieldDescription>
-            当前：{LANGUAGE_LABEL[appLanguage()]}。界面文案会随语言偏好切换。
+            当前版本界面仅提供简体中文，语言切换尚未实现。
           </FieldDescription>
         </Field>
       </View>
@@ -549,7 +616,7 @@ function AppearancePanel() {
       <Alert variant="default" icon="info" role="none">
         <AlertTitle>跟随系统</AlertTitle>
         <AlertDescription>
-          选择跟随系统时使用操作系统的外观与语言设置；其余选项仅影响本应用。
+          外观选择跟随系统时会响应操作系统的浅色/深色切换；其余选项仅影响本应用。
         </AlertDescription>
       </Alert>
     </View>
@@ -976,6 +1043,31 @@ function IntegrationsPanel() {
   );
 }
 
+const LEGACY_KIND_LABEL: Record<string, string> = {
+  env: "环境变量",
+  database: "数据库",
+  watchlist: "自选股票",
+  strategies: "策略",
+  oauth: "登录凭据",
+  settings: "系统设置",
+};
+
+const IMPORT_KEY_LABEL: Record<string, string> = {
+  watchlist: "自选股票",
+  settings: "系统设置",
+  llm_provider: "LLM Provider",
+  llm_model: "LLM 模型",
+  stock_list: "股票列表",
+  env_keys: "环境变量键",
+  database_tables: "数据库表",
+  oauth_tokens: "登录凭据",
+  strategies: "策略",
+};
+
+function importEntryLabel(key: string): string {
+  return IMPORT_KEY_LABEL[key] ?? key;
+}
+
 function LegacyItemRow(props: { item: LegacyImportItem }) {
   const item = () => props.item;
   const details = () => item().details ?? [];
@@ -983,7 +1075,7 @@ function LegacyItemRow(props: { item: LegacyImportItem }) {
     <View class="gap-1.5 border-b border-border px-4 py-3 last:border-b-0">
       <View class="flex-row flex-wrap items-center justify-between gap-2">
         <View class="min-w-[160px] flex-row flex-wrap items-center gap-2">
-          <Badge variant="secondary">{item().kind}</Badge>
+          <Badge variant="secondary">{LEGACY_KIND_LABEL[item().kind] ?? item().kind}</Badge>
           <Text class="truncate text-sm font-medium text-foreground">{item().summary}</Text>
         </View>
         <Badge variant={item().found ? "success" : "secondary"} presentation="dot">
@@ -994,7 +1086,7 @@ function LegacyItemRow(props: { item: LegacyImportItem }) {
       <If when={details().length > 0}>
         <View class="gap-0.5">
           <Each of={details()} key={(line, index) => `${index}-${line}`}>
-            {(line) => <Text class="text-xs text-muted-foreground">· {line()}</Text>}
+            {(line) => <Text class="text-xs text-muted-foreground">· {legacyImportMessage(line())}</Text>}
           </Each>
         </View>
       </If>
@@ -1003,19 +1095,49 @@ function LegacyItemRow(props: { item: LegacyImportItem }) {
 }
 
 function formatImportValue(value: unknown): string {
-  if (value === null || value === undefined) return "—";
+  if (value === null || value === undefined || value === "") return "—";
   if (typeof value === "string") return value;
   if (typeof value === "number" || typeof value === "boolean") return String(value);
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
+  if (Array.isArray(value)) {
+    return value.length > 0 ? value.map((item) => formatImportValue(item)).join("、") : "（空）";
   }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length === 0) return "（空）";
+    return entries
+      .map(([key, entry]) => `${importEntryLabel(key)}：${formatImportValue(entry)}`)
+      .join("；");
+  }
+  return String(value);
+}
+
+function legacyImportMessage(value: string): string {
+  const text = value.trim();
+  if ((text.startsWith("{") && text.endsWith("}")) || (text.startsWith("[") && text.endsWith("]"))) {
+    try {
+      return formatImportValue(JSON.parse(text));
+    } catch {
+      // Fall through to the plain text handling below.
+    }
+  }
+  if (/^strategies:.*no custom strategy store/i.test(text)) {
+    const match = text.match(/(\d+)\s*file\(s\)/i);
+    return `策略：当前版本未接入自定义策略仓库，导入时将跳过${match ? ` ${match[1]} 个` : ""}策略文件`;
+  }
+  if (/^strategies:.*skipped/i.test(text)) {
+    return "策略：当前版本暂不支持导入自定义策略，已跳过";
+  }
+  if (text === "oauth") return "登录凭据";
+  if (text === "strategies") return "策略";
+  if (/^oauth:.*no token files found/i.test(text)) return "登录凭据：未找到可导入的 token 文件";
+  if (/^oauth:/i.test(text)) return text.replace(/^oauth:\s*/i, "登录凭据：");
+  if (/^strategies:/i.test(text)) return text.replace(/^strategies:\s*/i, "策略：");
+  return text;
 }
 
 function importEntries(value: Record<string, unknown> | null | undefined): { key: string; value: string }[] {
   return Object.entries(value ?? {}).map(([key, entry]) => ({
-    key,
+    key: importEntryLabel(key),
     value: formatImportValue(entry),
   }));
 }
@@ -1096,7 +1218,7 @@ function LegacyImportPanel() {
     <View class="gap-4">
       <SectionHeading
         title="旧数据导入"
-        description="从旧版 Python 工作区扫描、校验并导入自选、设置、策略与登录配置。"
+        description="从旧版 Python 工作区扫描、校验并导入自选与设置；策略与登录凭据当前仅扫描提示。"
         badge={<Badge variant="secondary">legacy-import</Badge>}
       />
 
@@ -1218,7 +1340,7 @@ function LegacyImportPanel() {
                 {(issue) => (
                   <View class="flex-row items-start gap-1.5">
                     <Icon icon={CircleAlert} size={14} class="shrink-0 text-destructive" />
-                    <Text class="min-w-0 flex-1 text-xs text-destructive">{issue()}</Text>
+                    <Text class="min-w-0 flex-1 text-xs text-destructive">{legacyImportMessage(issue())}</Text>
                   </View>
                 )}
               </Each>
@@ -1294,7 +1416,7 @@ function LegacyImportPanel() {
               <Text class="text-xs font-medium text-muted-foreground">已跳过</Text>
               <View class="flex-row flex-wrap gap-1">
                 <Each of={applyResult()!.skipped} key={(item, index) => `${index}-${item}`}>
-                  {(item) => <Badge variant="secondary">{item()}</Badge>}
+                  {(item) => <Badge variant="secondary">{legacyImportMessage(item())}</Badge>}
                 </Each>
               </View>
             </View>
@@ -1431,8 +1553,17 @@ function SectionPanel(props: { section: SettingsSection }) {
   );
 }
 
+const requestedSection = signal<SettingsSection>("overview");
+
+/** Lets the shell open a specific settings tab (e.g. 插件中心 → 插件中心). */
+export function openSettingsSection(next: SettingsSection) {
+  requestedSection.set(next);
+}
+
 export function SettingsPage() {
-  const section = signal<SettingsSection>("overview");
+  const initialSection = requestedSection();
+  requestedSection.set("overview");
+  const section = signal<SettingsSection>(initialSection);
   const narrow = () => windowSize().width < NARROW_WIDTH;
 
   return (

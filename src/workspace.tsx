@@ -1,9 +1,8 @@
-import { Scroll, Text, View, signal, type JSX } from "nsh";
+import { Scroll, Text, View, resource, signal, type JSX } from "nsh";
 import { Icon } from "nsh-icon";
 import {
   Activity,
   Calendar,
-  ChartCandlestick,
   ChartLine,
   ChevronRight,
   CircleAlert,
@@ -41,63 +40,34 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
-  Tooltip,
   toast,
 } from "nsh-ui";
+import {
+  analyzeStock,
+  errorMessage,
+  fetchAlertRules,
+  fetchAnalysisHistory,
+  fetchQuote,
+  fetchWatchlist,
+  isServiceUnavailable,
+  type AnalyzeResponse,
+  type StockQuote,
+} from "./api";
+import { EmptyState, ErrorAlert, LoadingCard } from "./components";
+import { fmtDateTime, fmtPct, fmtPrice } from "./format";
 import { RightContextPanel } from "./chrome";
 
-interface MarketIndex {
-  name: string;
-  code: string;
-  value: string;
-  change: string;
-  direction: "up" | "down";
-  icon: string;
-  note: string;
-}
-
-interface WatchItem {
-  name: string;
-  code: string;
-  market: string;
-  price: string;
-  change: string;
-  direction: "up" | "down";
-  signal: string;
-  signalShort: string;
-  signalTone: "success" | "warning" | "info" | "secondary";
-}
-
-const MARKET_ITEMS: MarketIndex[] = [
-  { name: "上证指数", code: "000001", value: "3,482.26", change: "+0.68%", direction: "up", icon: ChartLine, note: "5,240 亿" },
-  { name: "恒生指数", code: "HSI", value: "23,612.48", change: "-0.34%", direction: "down", icon: ChartCandlestick, note: "1,860 亿" },
-  { name: "纳斯达克", code: "IXIC", value: "20,412.03", change: "+1.12%", direction: "up", icon: Activity, note: "科技领涨" },
-];
-
-const WATCH_ITEMS: WatchItem[] = [
-  { name: "贵州茅台", code: "600519", market: "沪市", price: "1,482.60", change: "+1.26%", direction: "up", signal: "关注机会", signalShort: "关注", signalTone: "success" },
-  { name: "腾讯控股", code: "00700", market: "港股", price: "418.20", change: "-0.58%", direction: "down", signal: "观察", signalShort: "观察", signalTone: "secondary" },
-  { name: "英伟达", code: "NVDA", market: "美股", price: "138.42", change: "+2.14%", direction: "up", signal: "关注机会", signalShort: "关注", signalTone: "success" },
-  { name: "宁德时代", code: "300750", market: "深市", price: "268.35", change: "-1.02%", direction: "down", signal: "注意风险", signalShort: "风险", signalTone: "warning" },
-];
-
-const RECENT_ANALYSES = [
-  { name: "贵州茅台", code: "600519", status: "已完成", tone: "success" as const, time: "今天 15:12", result: "82 分 · 建议观察" },
-  { name: "英伟达", code: "NVDA", status: "已完成", tone: "success" as const, time: "今天 14:48", result: "76 分 · 关注机会" },
-  { name: "宁德时代", code: "300750", status: "排队中", tone: "warning" as const, time: "今天 14:40", result: "等待工作流资源" },
-  { name: "腾讯控股", code: "00700", status: "已完成", tone: "success" as const, time: "昨天 16:05", result: "68 分 · 持续观察" },
-];
-
-function DirectionText(props: { direction: "up" | "down"; change: string; size?: "sm" | "lg" }) {
-  const numeric = () => Number.parseFloat(props.change.replace(/[^0-9.+-]/g, ""));
-  const direction = () => (Number.isFinite(numeric()) && numeric() !== 0 ? (numeric() > 0 ? "up" : "down") : props.direction);
-  const color = () => (direction() === "up" ? "text-up" : "text-down");
+function DirectionText(props: { change: number | null | undefined; size?: "sm" | "lg" }) {
+  const value = () => props.change;
+  const direction = () => ((value() ?? 0) > 0 ? "up" : (value() ?? 0) < 0 ? "down" : "flat");
+  const color = () =>
+    direction() === "up" ? "text-up" : direction() === "down" ? "text-down" : "text-muted-foreground";
   const icon = () => (direction() === "up" ? TrendingUp : TrendingDown);
   const cls = () => `${color()} ${props.size === "lg" ? "text-base" : "text-sm"} font-medium tabular-nums`;
   return (
     <View class="flex-row items-center justify-end gap-1">
       <Icon icon={icon()} size={props.size === "lg" ? 16 : 14} class={color()} />
-      <Text class={cls()}>{props.change.includes("%") ? props.change : `${direction() === "up" ? "+" : "-"}${props.change}`}</Text>
+      <Text class={cls()}>{fmtPct(value())}</Text>
     </View>
   );
 }
@@ -106,7 +76,9 @@ function SectionHeader(props: { title: string; meta?: string; action?: JSX.Eleme
   return (
     <View class="flex-row items-center justify-between gap-3">
       <View class="min-w-0 flex-row items-baseline gap-2">
-        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>{props.title}</Text>
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+          {props.title}
+        </Text>
         <If when={props.meta}>
           <Text class="truncate text-xs text-muted-foreground">{props.meta}</Text>
         </If>
@@ -116,92 +88,59 @@ function SectionHeader(props: { title: string; meta?: string; action?: JSX.Eleme
   );
 }
 
-function AttentionList(props: { onOpen: () => void; onRunScan: () => void }) {
-  return (
-    <ItemGroup class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-      <Item size="sm" variant="default">
-        <ItemMedia variant="icon">
-          <Icon icon={CircleAlert} size={16} class="text-warning" />
-        </ItemMedia>
-        <ItemContent>
-          <ItemTitle>宁德时代分析任务仍在排队</ItemTitle>
-          <ItemDescription>工作流尚未分配执行资源，可重新触发或稍后自动重试。</ItemDescription>
-        </ItemContent>
-        <ItemActions>
-          <Button variant="outline" size="xs" onPress={props.onRunScan}>重试</Button>
-        </ItemActions>
-      </Item>
-      <View class="h-px bg-border" />
-      <Item size="sm" variant="default">
-        <ItemMedia variant="icon">
-          <Icon icon={Star} size={16} class="text-info" />
-        </ItemMedia>
-        <ItemContent>
-          <ItemTitle>3 只自选刷新了价格提醒</ItemTitle>
-          <ItemDescription>贵州茅台突破 1,470；英伟达单日涨幅超过 2%。</ItemDescription>
-        </ItemContent>
-        <ItemActions>
-          <Button variant="ghost" size="xs" iconOnly accessibilityLabel="查看提醒" tooltip={<Tooltip>查看提醒</Tooltip>}>
-            <Icon icon={ChevronRight} size={14} />
-          </Button>
-        </ItemActions>
-      </Item>
-      <View class="h-px bg-border" />
-      <Item size="sm" variant="default">
-        <ItemMedia variant="icon">
-          <Icon icon={Calendar} size={16} class="text-muted-foreground" />
-        </ItemMedia>
-        <ItemContent>
-          <ItemTitle>今日收盘复盘已就绪</ItemTitle>
-          <ItemDescription>覆盖 A 股、港股与美股，共更新 12 条核心信号。</ItemDescription>
-        </ItemContent>
-        <ItemActions>
-          <Button variant="ghost" size="xs" onPress={props.onOpen}>查看</Button>
-        </ItemActions>
-      </Item>
-    </ItemGroup>
-  );
-}
-
-function QuickAnalysis(props: { query: string; submitMessage: string; onQuery: (value: string) => void; onSubmit: () => void; onPick: (value: string) => void }) {
+function QuickAnalysis(props: {
+  query: string;
+  analyzing: boolean;
+  error: string;
+  result: AnalyzeResponse | null;
+  onQuery: (value: string) => void;
+  onSubmit: () => void;
+  onPick: (value: string) => void;
+}) {
   return (
     <Card class="border-border bg-card shadow-none">
       <CardHeader class="gap-1">
         <CardTitle class="text-sm">快速分析</CardTitle>
-        <CardDescription class="text-xs">输入代码或名称，创建一条新的研究任务。</CardDescription>
+        <CardDescription class="text-xs">输入股票代码，调用后端创建一条新的分析任务。</CardDescription>
       </CardHeader>
       <CardContent class="gap-3">
         <View class="flex-row items-end gap-2">
           <View class="min-w-0 flex-1 gap-1">
-            <Text class="text-xs font-medium text-muted-foreground">股票代码 / 名称</Text>
+            <Text class="text-xs font-medium text-muted-foreground">股票代码</Text>
             <Input
               value={props.query}
               onChange={({ value }) => props.onQuery(value)}
               onSubmit={() => props.onSubmit()}
-              placeholder="例如 600519、AAPL 或 腾讯控股"
+              placeholder="例如 600519、AAPL"
               accessibilityLabel="股票代码或名称"
               cleanable={true}
             />
           </View>
-          <Button onPress={props.onSubmit}>
+          <Button onPress={props.onSubmit} loading={props.analyzing} disabled={props.analyzing} accessibilityLabel="创建分析">
             <Icon icon={Plus} size={16} />
             <Text class="text-sm text-current">创建分析</Text>
           </Button>
         </View>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Text class="text-xs text-muted-foreground">最近</Text>
-          <Each of={["贵州茅台", "腾讯控股", "NVDA"] as const} key={(name) => name}>
-            {(name) => (
-              <Button variant="ghost" size="xs" onPress={() => props.onPick(name())}>
-                <Text class="text-xs text-current">{name()}</Text>
-              </Button>
-            )}
-          </Each>
-        </View>
-        <If when={props.submitMessage}>
-          <View class="flex-row items-center gap-1.5 rounded-(--radius-sm) bg-success-soft px-2 py-1.5">
-            <Icon icon={CircleCheck} size={14} class="text-success" />
-            <Text class="text-xs text-success">{props.submitMessage}</Text>
+        <If when={props.error}>
+          <View class="flex-row items-start gap-1.5 rounded-(--radius-sm) bg-destructive-soft px-2 py-1.5">
+            <Icon icon={CircleAlert} size={14} class="shrink-0 text-destructive" />
+            <Text class="min-w-0 flex-1 text-xs text-destructive">{props.error}</Text>
+          </View>
+        </If>
+        <If when={props.result}>
+          <View class="flex-row items-start gap-1.5 rounded-(--radius-sm) bg-success-soft px-2 py-1.5">
+            <Icon icon={CircleCheck} size={14} class="shrink-0 text-success" />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-xs font-medium text-success">
+                分析完成：{props.result?.meta?.stock_name || props.result?.meta?.stock_code || "已完成"}
+              </Text>
+              <Text class="text-xs text-success">
+                {props.result?.summary?.sentiment_score != null
+                  ? `${props.result.summary.sentiment_score} 分 · `
+                  : ""}
+                {props.result?.summary?.operation_advice || props.result?.message || "已写入分析历史"}
+              </Text>
+            </View>
           </View>
         </If>
       </CardContent>
@@ -209,141 +148,347 @@ function QuickAnalysis(props: { query: string; submitMessage: string; onQuery: (
   );
 }
 
-function MarketOverview() {
+function SummaryOverview(props: {
+  alertCount: number;
+  watchCount: number;
+  historyCount: number;
+  loading: boolean;
+  error: unknown;
+  onOpenAlerts: () => void;
+  onOpenData: () => void;
+  onOpenHistory: () => void;
+}) {
   return (
     <View class="gap-2">
-      <SectionHeader title="市场概览" meta="示例数据 · 已收盘" />
-      <View class="gap-0 overflow-hidden rounded-(--radius-md) border border-border bg-card">
-        <Each of={MARKET_ITEMS} key={(item) => item.code}>
-          {(item) => (
-            <View class="min-h-16 flex-row items-center gap-3 border-b border-border px-3 py-2 last:border-b-0">
-              <View class="size-8 shrink-0 items-center justify-center rounded-(--radius-sm) bg-muted">
-                <Icon icon={item().icon} size={16} class="text-muted-foreground" />
-              </View>
-              <View class="min-w-0 flex-1 gap-0.5">
-                <Text class="truncate text-sm font-medium text-foreground">{item().name}</Text>
-                <Text class="font-mono text-xs text-muted-foreground">{item().code} · {item().note}</Text>
-              </View>
-              <View class="items-end gap-0.5">
-                <Text class="font-mono text-base font-semibold tabular-nums text-foreground">{item().value}</Text>
-                <DirectionText direction={item().direction} change={item().change} />
-              </View>
+      <SectionHeader
+        title="需要处理"
+        meta={props.loading ? "正在汇总" : `${props.alertCount} 条启用提醒 · ${props.watchCount} 只自选`}
+      />
+      <If when={props.error}>
+        <ErrorAlert title="无法加载首页概览" error={props.error} onRetry={() => {}} />
+      </If>
+      <ItemGroup class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+        <Item size="sm" variant="default">
+          <ItemMedia variant="icon">
+            <Icon icon={CircleAlert} size={16} class="text-warning" />
+          </ItemMedia>
+          <ItemContent>
+            <ItemTitle>启用中的提醒规则：{props.alertCount} 条</ItemTitle>
+            <ItemDescription>来自 /api/v1/alerts/rules 的实时启用数量。</ItemDescription>
+          </ItemContent>
+          <ItemActions>
+            <Button variant="outline" size="xs" onPress={props.onOpenAlerts}>查看提醒</Button>
+          </ItemActions>
+        </Item>
+        <View class="h-px bg-border" />
+        <Item size="sm" variant="default">
+          <ItemMedia variant="icon">
+            <Icon icon={Star} size={16} class="text-info" />
+          </ItemMedia>
+          <ItemContent>
+            <ItemTitle>自选股票：{props.watchCount} 只</ItemTitle>
+            <ItemDescription>来自 /api/v1/stocks/watchlist 的当前列表。</ItemDescription>
+          </ItemContent>
+          <ItemActions>
+            <Button variant="outline" size="xs" onPress={props.onOpenData}>查看行情</Button>
+          </ItemActions>
+        </Item>
+        <View class="h-px bg-border" />
+        <Item size="sm" variant="default">
+          <ItemMedia variant="icon">
+            <Icon icon={Calendar} size={16} class="text-muted-foreground" />
+          </ItemMedia>
+          <ItemContent>
+            <ItemTitle>分析历史：{props.historyCount} 条</ItemTitle>
+            <ItemDescription>最近分析记录保存在后端分析历史中。</ItemDescription>
+          </ItemContent>
+          <ItemActions>
+            <Button variant="ghost" size="xs" onPress={props.onOpenHistory}>查看</Button>
+          </ItemActions>
+        </Item>
+      </ItemGroup>
+    </View>
+  );
+}
+
+function MarketOverview(props: {
+  quote: StockQuote | null;
+  loading: boolean;
+  error: unknown;
+  hasWatchlist: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <View class="gap-2">
+      <SectionHeader title="市场概览" meta={props.quote ? `自选首只 · ${props.quote.stock_code}` : "自选首只行情"} />
+      <If when={props.loading}>
+        <LoadingCard rows={2} label="正在加载自选行情" />
+      </If>
+      <If when={props.error}>
+        <ErrorAlert title="无法加载自选行情" error={props.error} onRetry={props.onRetry} />
+      </If>
+      <If when={!props.loading && !props.error && !props.hasWatchlist}>
+        <EmptyState
+          icon={ChartLine}
+          title="暂无自选股票"
+          description="添加自选股票后，首页会显示首只自选股的实时行情。"
+        />
+      </If>
+      <If when={!props.loading && !props.error && props.hasWatchlist && !props.quote}>
+        <EmptyState icon={ChartLine} title="暂无行情数据" description="自选首只股票暂时无法获取行情。" />
+      </If>
+      <If when={props.quote}>
+        <View class="gap-2 overflow-hidden rounded-(--radius-md) border border-border bg-card p-3">
+          <View class="flex-row items-center justify-between gap-3">
+            <View class="min-w-0 gap-0.5">
+              <Text class="truncate text-sm font-medium text-foreground">
+                {props.quote?.stock_name || props.quote?.stock_code}
+              </Text>
+              <Text class="font-mono text-xs text-muted-foreground">{props.quote?.stock_code}</Text>
             </View>
-          )}
-        </Each>
-      </View>
+            <View class="items-end gap-0.5">
+              <Text class="font-mono text-lg font-semibold tabular-nums text-foreground">
+                {fmtPrice(props.quote?.current_price)}
+              </Text>
+              <DirectionText change={props.quote?.change_percent} />
+            </View>
+          </View>
+          <Text class="text-xs text-muted-foreground">
+            更新于 {props.quote?.update_time || "—"} · 今开 {fmtPrice(props.quote?.open)} · 最高 {fmtPrice(props.quote?.high)} · 最低 {fmtPrice(props.quote?.low)}
+          </Text>
+        </View>
+      </If>
     </View>
   );
 }
 
 const WATCH_COL = {
-  name: "w-[112px] flex-none px-3",
-  price: "w-[84px] flex-none items-end px-2",
-  change: "w-[86px] flex-none items-end px-2",
-  signal: "w-[64px] flex-none px-2",
-  action: "w-[32px] flex-none items-end px-1",
+  name: "w-[132px] flex-none px-3",
+  price: "w-[96px] flex-none items-end px-2",
+  change: "w-[96px] flex-none items-end px-2",
+  action: "w-[40px] flex-none items-end px-1",
 };
 
-function WatchlistTable(props: { onPick: (name: string) => void }) {
+function WatchlistTable(props: {
+  codes: string[];
+  quote: StockQuote | null;
+  loading: boolean;
+  error: unknown;
+  onRetry: () => void;
+  onPick: (code: string) => void;
+}) {
   return (
     <View class="gap-2">
-      <SectionHeader
-        title="重点自选"
-        meta="红涨绿跌 · 共 12 只"
-        action={
-          <Button variant="ghost" size="xs" onPress={() => toast("已打开自选列表（静态预览）", { kind: "info" })}>
-            <Icon icon={Plus} size={14} class="text-current" />
-            <Text class="text-xs text-current">添加自选</Text>
-          </Button>
-        }
-      />
-      <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-        <Table size="sm" accessibilityLabel="重点自选股票">
-          <TableHeader>
-            <TableRow>
-              <TableHead class={WATCH_COL.name}>股票</TableHead>
-              <TableHead class={WATCH_COL.price}>最新价</TableHead>
-              <TableHead class={WATCH_COL.change}>涨跌幅</TableHead>
-              <TableHead class={WATCH_COL.signal}>信号</TableHead>
-              <TableHead class={WATCH_COL.action} />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            <Each of={WATCH_ITEMS} key={(item) => item.code}>
-              {(item) => (
-                <TableRow>
-                  <TableCell class={WATCH_COL.name}>
-                    <View class="min-w-0 flex-row items-center gap-2">
-                      <View class="min-w-0 flex-1 gap-0">
-                        <Text class="truncate text-sm font-medium text-foreground">{item().name}</Text>
-                        <Text class="truncate font-mono text-xs text-muted-foreground">{item().code} · {item().market}</Text>
-                      </View>
-                    </View>
-                  </TableCell>
-                  <TableCell class={WATCH_COL.price}>
-                    <Text class="font-mono text-sm tabular-nums text-foreground">{item().price}</Text>
-                  </TableCell>
-                  <TableCell class={WATCH_COL.change}>
-                    <DirectionText direction={item().direction} change={item().change} />
-                  </TableCell>
-                  <TableCell class={WATCH_COL.signal}>
-                    <Badge variant={item().signalTone} presentation="dot">{item().signalShort}</Badge>
-                  </TableCell>
-                  <TableCell class={WATCH_COL.action}>
-                    <Button variant="ghost" iconOnly size="xs" accessibilityLabel={`分析${item().name}`} onPress={() => props.onPick(item().name)}>
-                      <Icon icon={ChevronRight} size={14} />
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              )}
-            </Each>
-          </TableBody>
-        </Table>
-      </View>
+      <SectionHeader title="重点自选" meta={`共 ${props.codes.length} 只`} />
+      <If when={props.loading}>
+        <LoadingCard rows={2} label="正在加载自选列表" />
+      </If>
+      <If when={props.error}>
+        <ErrorAlert title="无法加载自选列表" error={props.error} onRetry={props.onRetry} />
+      </If>
+      <If when={!props.loading && !props.error && props.codes.length === 0}>
+        <EmptyState icon={Star} title="还没有自选股票" description="通过后端自选接口添加股票后会显示在这里。" />
+      </If>
+      <If when={!props.loading && !props.error && props.codes.length > 0}>
+        <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+          <Table size="sm" accessibilityLabel="重点自选股票">
+            <TableHeader>
+              <TableRow>
+                <TableHead class={WATCH_COL.name}>股票代码</TableHead>
+                <TableHead class={WATCH_COL.price}>最新价</TableHead>
+                <TableHead class={WATCH_COL.change}>涨跌幅</TableHead>
+                <TableHead class={WATCH_COL.action} />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <Each of={props.codes} key={(code) => code}>
+                {(code) => (
+                  <TableRow>
+                    <TableCell class={WATCH_COL.name}>
+                      <Text class="truncate font-mono text-sm text-foreground">{code()}</Text>
+                    </TableCell>
+                    <TableCell class={WATCH_COL.price}>
+                      <Text class="font-mono text-sm tabular-nums text-foreground">
+                        {props.quote && props.quote.stock_code === code()
+                          ? fmtPrice(props.quote.current_price)
+                          : "—"}
+                      </Text>
+                    </TableCell>
+                    <TableCell class={WATCH_COL.change}>
+                      {props.quote && props.quote.stock_code === code() ? (
+                        <DirectionText change={props.quote.change_percent} />
+                      ) : (
+                        <Text class="text-sm text-muted-foreground">—</Text>
+                      )}
+                    </TableCell>
+                    <TableCell class={WATCH_COL.action}>
+                      <Button
+                        variant="ghost"
+                        iconOnly
+                        size="xs"
+                        accessibilityLabel={`分析 ${code()}`}
+                        onPress={() => props.onPick(code())}
+                      >
+                        <Icon icon={ChevronRight} size={14} />
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                )}
+              </Each>
+            </TableBody>
+          </Table>
+        </View>
+      </If>
     </View>
   );
 }
 
-function RecentAnalyses(props: { onAnalyze: (name: string) => void }) {
+function RecentAnalyses(props: {
+  items: {
+    id: number | null;
+    query_id: string;
+    stock_code: string;
+    stock_name?: string | null;
+    sentiment_score?: number | null;
+    operation_advice?: string | null;
+    analysis_summary?: string | null;
+    created_at?: string | null;
+  }[];
+  total: number;
+  loading: boolean;
+  error: unknown;
+  onRetry: () => void;
+  onAnalyze: (code: string) => void;
+}) {
   return (
     <View class="gap-2">
-      <SectionHeader title="最近分析" meta="本地记录" />
-      <View class="rounded-(--radius-md) border border-border bg-card">
-        <Each of={RECENT_ANALYSES} key={(item) => `${item.code}-${item.time}`}>
-          {(item) => (
-            <View class="min-h-12 flex-row items-center gap-3 border-b border-border px-3 py-2 last:border-b-0">
-              <View class="size-7 shrink-0 items-center justify-center rounded-(--radius-sm) bg-muted">
-                <Icon icon={FlaskConical} size={14} class="text-muted-foreground" />
+      <SectionHeader title="最近分析" meta={`共 ${props.total} 条`} />
+      <If when={props.loading}>
+        <LoadingCard rows={3} label="正在加载最近分析" />
+      </If>
+      <If when={props.error}>
+        <ErrorAlert title="无法加载最近分析" error={props.error} onRetry={props.onRetry} />
+      </If>
+      <If when={!props.loading && !props.error && props.items.length === 0}>
+        <EmptyState
+          icon={FlaskConical}
+          title="暂无分析记录"
+          description="在快速分析中输入股票代码创建第一条分析。"
+        />
+      </If>
+      <If when={!props.loading && !props.error && props.items.length > 0}>
+        <View class="rounded-(--radius-md) border border-border bg-card">
+          <Each of={props.items} key={(item) => `${item.id ?? item.query_id}-${item.created_at ?? ""}`}>
+            {(item) => (
+              <View class="min-h-12 flex-row items-center gap-3 border-b border-border px-3 py-2 last:border-b-0">
+                <View class="size-7 shrink-0 items-center justify-center rounded-(--radius-sm) bg-muted">
+                  <Icon icon={FlaskConical} size={14} class="text-muted-foreground" />
+                </View>
+                <View class="min-w-0 flex-1 gap-0">
+                  <Text class="truncate text-sm font-medium text-foreground">
+                    {item().stock_name || item().stock_code}{" "}
+                    <Text class="font-mono text-xs font-normal text-muted-foreground">{item().stock_code}</Text>
+                  </Text>
+                  <Text class="truncate text-xs text-muted-foreground">
+                    {item().analysis_summary || item().operation_advice || "已完成"}
+                  </Text>
+                </View>
+                <View class="items-end gap-0.5">
+                  <Badge variant="success" presentation="dot">
+                    {item().sentiment_score != null ? `${item().sentiment_score} 分` : "已完成"}
+                  </Badge>
+                  <Text class="text-xs text-muted-foreground">{fmtDateTime(item().created_at)}</Text>
+                </View>
+                <Button
+                  variant="ghost"
+                  iconOnly
+                  size="xs"
+                  accessibilityLabel={`查看 ${item().stock_code} 分析`}
+                  onPress={() => props.onAnalyze(item().stock_code)}
+                >
+                  <Icon icon={ChevronRight} size={14} />
+                </Button>
               </View>
-              <View class="min-w-0 flex-1 gap-0">
-                <Text class="truncate text-sm font-medium text-foreground">{item().name} <Text class="font-mono text-xs font-normal text-muted-foreground">{item().code}</Text></Text>
-                <Text class="truncate text-xs text-muted-foreground">{item().result}</Text>
-              </View>
-              <View class="items-end gap-0.5">
-                <Badge variant={item().tone} presentation="dot">{item().status}</Badge>
-                <Text class="text-xs text-muted-foreground">{item().time}</Text>
-              </View>
-              <Button variant="ghost" iconOnly size="xs" accessibilityLabel={`查看${item().name}分析`} onPress={() => props.onAnalyze(item().name)}>
-                <Icon icon={ChevronRight} size={14} />
-              </Button>
-            </View>
-          )}
-        </Each>
-      </View>
+            )}
+          </Each>
+        </View>
+      </If>
     </View>
   );
 }
 
 export function HomePage(props: {
   query: string;
-  submitMessage: string;
+  refreshTick?: number;
   onQuery: (value: string) => void;
-  onSubmit: () => void;
   onPick: (value: string) => void;
   onOpenAgent: () => void;
   onRunScan: () => void;
+  onOpenAlerts: () => void;
+  onOpenData: () => void;
 }) {
   const tab = signal("overview");
+  const refreshTick = signal(0);
+  const analyzing = signal(false);
+  const analyzeError = signal("");
+  const analyzeResult = signal<AnalyzeResponse | null>(null);
+
+  const sourceKey = () => `${refreshTick()}|${props.refreshTick ?? 0}`;
+  const history = resource(sourceKey, async (_tick, { signal: abort }) =>
+    fetchAnalysisHistory({ limit: 5 }, abort),
+  );
+  const watchlist = resource(sourceKey, async (_tick, { signal: abort }) => fetchWatchlist(abort));
+  const alerts = resource(sourceKey, async (_tick, { signal: abort }) =>
+    fetchAlertRules({ page_size: 100 }, abort),
+  );
+  const firstCode = () => watchlist()?.stock_codes?.[0] ?? "";
+  const quote = resource(
+    () => (firstCode() ? firstCode() : null),
+    async (code, { signal: abort }) => (code ? fetchQuote(code, abort) : null),
+  );
+
+  const codes = () => watchlist()?.stock_codes ?? [];
+  const historyItems = () => history()?.items ?? [];
+  const historyTotal = () => history()?.total ?? 0;
+  const enabledAlerts = () => (alerts()?.items ?? []).filter((rule) => rule.enabled).length;
+  const overviewLoading = () =>
+    (history.loading() && !history()) ||
+    (watchlist.loading() && !watchlist()) ||
+    (alerts.loading() && !alerts());
+  const overviewError = () => history.error() ?? watchlist.error() ?? alerts.error();
+  const refresh = () => refreshTick.set(refreshTick() + 1);
+
+  const submit = async () => {
+    if (analyzing()) return;
+    const value = props.query.trim();
+    if (!value) {
+      analyzeError.set("请输入股票代码");
+      return;
+    }
+    analyzeError.set("");
+    analyzeResult.set(null);
+    analyzing.set(true);
+    try {
+      const response = await analyzeStock(value);
+      analyzeResult.set(response);
+      const label = response.meta?.stock_name || response.meta?.stock_code || value;
+      toast(`分析完成：${label}`, {
+        kind: "success",
+        description:
+          response.summary?.operation_advice || response.message || "已写入分析历史",
+      });
+      refresh();
+    } catch (err) {
+      const message = isServiceUnavailable(err)
+        ? "分析服务暂时不可用，请确认 analysis-core 插件已启用。"
+        : errorMessage(err);
+      analyzeError.set(message);
+      toast("创建分析失败", { kind: "error", description: message });
+    } finally {
+      analyzing.set(false);
+    }
+  };
+
   return (
     <View class="min-w-0 flex-1">
       <Tabs value={tab()} class="flex-1 min-h-0" onChange={({ value }) => tab.set(value)}>
@@ -354,7 +499,6 @@ export function HomePage(props: {
             <TabsTrigger value="tasks">分析任务</TabsTrigger>
           </TabsList>
           <View class="flex-row items-center gap-2">
-            <Badge variant="secondary" presentation="dot">示例数据</Badge>
             <Button variant="ghost" size="xs" onPress={props.onOpenAgent}>
               <Icon icon={Sparkles} size={14} class="text-current" />
               <Text class="text-xs text-current">策略助手</Text>
@@ -366,28 +510,56 @@ export function HomePage(props: {
           <View class="min-h-0 flex-1 flex-row">
             <View class="min-w-0 flex-1">
               <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
-                <View class="gap-2">
-                  <SectionHeader title="需要处理" meta="3 项等待关注" />
-                  <AttentionList onOpen={props.onOpenAgent} onRunScan={props.onRunScan} />
-                </View>
+                <SummaryOverview
+                  alertCount={enabledAlerts()}
+                  watchCount={codes().length}
+                  historyCount={historyTotal()}
+                  loading={overviewLoading()}
+                  error={overviewError()}
+                  onOpenAlerts={props.onOpenAlerts}
+                  onOpenData={props.onOpenData}
+                  onOpenHistory={() => tab.set("tasks")}
+                />
 
                 <View class="flex-row flex-wrap gap-4">
                   <View class="min-w-80 flex-[1.3] gap-4">
-                    <MarketOverview />
+                    <MarketOverview
+                      quote={quote() ?? null}
+                      loading={(quote.loading() && !quote()) || (watchlist.loading() && !watchlist())}
+                      error={quote.error()}
+                      hasWatchlist={codes().length > 0}
+                      onRetry={() => { refresh(); quote.refetch(); }}
+                    />
                     <QuickAnalysis
                       query={props.query}
-                      submitMessage={props.submitMessage}
+                      analyzing={analyzing()}
+                      error={analyzeError()}
+                      result={analyzeResult()}
                       onQuery={props.onQuery}
-                      onSubmit={props.onSubmit}
+                      onSubmit={submit}
                       onPick={props.onPick}
                     />
                   </View>
                   <View class="min-w-[392px] flex-1">
-                    <WatchlistTable onPick={props.onPick} />
+                    <WatchlistTable
+                      codes={codes()}
+                      quote={quote() ?? null}
+                      loading={watchlist.loading() && !watchlist()}
+                      error={watchlist.error()}
+                      onRetry={() => watchlist.refetch()}
+                      onPick={props.onPick}
+                    />
                   </View>
                 </View>
 
-                <RecentAnalyses onAnalyze={props.onPick} />
+                <RecentAnalyses
+                  items={historyItems()}
+                  total={historyTotal()}
+                  loading={history.loading() && !history()}
+                  error={history.error()}
+                  onRetry={() => history.refetch()}
+                  onAnalyze={props.onPick}
+                />
               </Scroll>
             </View>
             <RightContextPanel />
@@ -398,21 +570,34 @@ export function HomePage(props: {
           <View class="min-h-0 flex-1 flex-row">
             <View class="min-w-0 flex-1">
               <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
-                <Text class="text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>今日决策信号</Text>
-                <Text class="text-sm text-muted-foreground">按评分、置信度和价格方向汇总的示例信号。</Text>
-                <View class="gap-0 overflow-hidden rounded-(--radius-md) border border-border bg-card">
-                  <Each of={WATCH_ITEMS} key={(item) => item.code}>
-                    {(item) => (
-                      <View class="min-h-14 flex-row items-center gap-3 border-b border-border px-3 last:border-b-0">
-                        <Text class="w-20 shrink-0 font-mono text-xs text-muted-foreground">{item().code}</Text>
-                        <Text class="min-w-24 flex-1 text-sm font-medium text-foreground">{item().name}</Text>
-                        <Badge variant={item().signalTone}>{item().signal}</Badge>
-                        <DirectionText direction={item().direction} change={item().change} />
-                        <Button variant="ghost" size="xs" onPress={() => props.onPick(item().name)}>分析</Button>
-                      </View>
-                    )}
-                  </Each>
-                </View>
+                <Text class="text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>
+                  今日决策信号
+                </Text>
+                <Text class="text-sm text-muted-foreground">
+                  当前自选列表来自后端接口；完整决策信号请在「决策信号」页面查看。
+                </Text>
+                <If when={watchlist.loading() && !watchlist()}>
+                  <LoadingCard rows={2} label="正在加载自选列表" />
+                </If>
+                <If when={watchlist.error()}>
+                  <ErrorAlert title="无法加载自选列表" error={watchlist.error()} onRetry={() => watchlist.refetch()} />
+                </If>
+                <If when={!watchlist.loading() && !watchlist.error() && codes().length === 0}>
+                  <EmptyState icon={Activity} title="暂无自选股票" description="添加自选后可在这里快速发起分析。" />
+                </If>
+                <If when={codes().length > 0}>
+                  <View class="gap-0 overflow-hidden rounded-(--radius-md) border border-border bg-card">
+                    <Each of={codes()} key={(code) => code}>
+                      {(code) => (
+                        <View class="min-h-14 flex-row items-center gap-3 border-b border-border px-3 last:border-b-0">
+                          <Text class="font-mono text-sm text-foreground">{code()}</Text>
+                          <View class="flex-1" />
+                          <Button variant="ghost" size="xs" onPress={() => props.onPick(code())}>分析</Button>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                </If>
               </Scroll>
             </View>
             <RightContextPanel />
@@ -423,9 +608,20 @@ export function HomePage(props: {
           <View class="min-h-0 flex-1 flex-row">
             <View class="min-w-0 flex-1">
               <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
-                <Text class="text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>分析任务</Text>
-                <Text class="text-sm text-muted-foreground">当前仅展示静态任务状态，接入插件执行器后将实时更新。</Text>
-                <RecentAnalyses onAnalyze={props.onPick} />
+                <Text class="text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>
+                  分析任务
+                </Text>
+                <Text class="text-sm text-muted-foreground">
+                  最近分析记录来自后端分析历史；运行选股和回测可前往对应模块。
+                </Text>
+                <RecentAnalyses
+                  items={historyItems()}
+                  total={historyTotal()}
+                  loading={history.loading() && !history()}
+                  error={history.error()}
+                  onRetry={() => history.refetch()}
+                  onAnalyze={props.onPick}
+                />
               </Scroll>
             </View>
             <RightContextPanel />

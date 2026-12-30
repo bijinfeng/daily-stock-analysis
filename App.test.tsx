@@ -56,22 +56,126 @@ function dataRoutes(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function homeRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/history?limit=5`]: {
+      body: {
+        total: 1,
+        page: 1,
+        limit: 5,
+        items: [
+          {
+            id: 1,
+            query_id: "q-home",
+            stock_code: "600519",
+            stock_name: "贵州茅台",
+            report_type: "detailed",
+            sentiment_score: 75,
+            operation_advice: "买入",
+            analysis_summary: "趋势向好",
+            created_at: "2026-12-30T10:00:00",
+          },
+        ],
+      },
+    },
+    [`GET ${API}/api/v1/stocks/watchlist`]: {
+      body: { stock_codes: ["600519"], message: "当前自选 1 只股票" },
+    },
+    [`GET ${API}/api/v1/stocks/600519/quote`]: { body: quote },
+    [`GET ${API}/api/v1/alerts/rules?page_size=100`]: {
+      body: { items: [alertRule], total: 1, page: 1, page_size: 100 },
+    },
+    [`GET ${API}/api/health`]: {
+      body: { status: "ok", timestamp: "2026-12-30T10:00:00Z", version: "0.1.0", uptimeSeconds: 3600 },
+    },
+    [`GET ${API}/api/v1/plugins`]: {
+      body: {
+        statuses: [
+          {
+            id: "market.tencent",
+            name: "腾讯行情",
+            version: "0.1.0",
+            state: "running",
+            enabled: true,
+            capabilities: [],
+            requires: [],
+            provides: ["market.provider"],
+            providers: ["quote", "history"],
+          },
+        ],
+        startup_order: [],
+      },
+    },
+    ...overrides,
+  };
+}
+
 test("renders the decision workspace shell on desktop", async () => {
-  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes(),
+  });
+  await app.waitFor("贵州茅台");
   expect(app.texts()).toContain("今日概览");
   expect(app.texts()).toContain("需要处理");
   expect(app.texts()).toContain("市场概览");
   expect(app.texts()).toContain("重点自选");
   expect(app.texts()).toContain("快速分析");
-  expect(app.texts()).toContain("贵州茅台");
   expect(app.texts()).toContain("数据源健康度");
+  await app.waitFor("75 分");
 });
 
-test("records a quick analysis draft", async () => {
-  const app = await open("./App.tsx", { width: 1440, height: 900 });
+test("quick analysis calls the real analyze API and refreshes recent analyses", async () => {
+  let posted: Record<string, unknown> | null = null;
+  let historyCalls = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/v1/history?limit=5`]: () => {
+        historyCalls += 1;
+        return {
+          body: {
+            total: 1,
+            page: 1,
+            limit: 5,
+            items: [
+              {
+                id: 1,
+                query_id: "q-home",
+                stock_code: "600519",
+                stock_name: "贵州茅台",
+                report_type: "detailed",
+                sentiment_score: 75,
+                operation_advice: "买入",
+                analysis_summary: "趋势向好",
+                created_at: "2026-12-30T10:00:00",
+              },
+            ],
+          },
+        };
+      },
+      [`POST ${API}/api/v1/analysis/analyze`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          body: {
+            status: "completed",
+            record_id: 9,
+            message: "分析完成，共 1 条",
+            meta: { stock_code: "600519", stock_name: "贵州茅台" },
+            summary: { sentiment_score: 78, operation_advice: "买入" },
+          },
+        };
+      },
+    }),
+  });
+  await app.waitFor("贵州茅台");
   await app.type("label:股票代码或名称", "600519");
   await app.press("创建分析");
-  await app.waitFor("已记录本地草稿：600519");
+  await app.waitFor("分析完成：贵州茅台");
+  expect((posted as Record<string, unknown> | null)?.stock_code).toBe("600519");
+  expect(historyCalls).toBeGreaterThanOrEqual(2);
 });
 
 test("switches pages from the sidebar", async () => {
@@ -87,7 +191,7 @@ test("switches appearance from the top bar", async () => {
   const app = await open("./App.tsx", { width: 1440, height: 900 });
   await app.press("label:深色");
   await app.waitFor("深色");
-  expect(app.texts()).toContain("示例数据");
+  expect(app.texts()).not.toContain("示例数据");
 });
 
 test("switches workspace tabs", async () => {
@@ -95,7 +199,7 @@ test("switches workspace tabs", async () => {
   await app.press("role:tab[决策信号]");
   await app.waitFor("今日决策信号");
   await app.press("role:tab[分析任务]");
-  await app.waitFor("当前仅展示静态任务状态，接入插件执行器后将实时更新。");
+  await app.waitFor("最近分析记录来自后端分析历史；运行选股和回测可前往对应模块。");
   await app.press("role:tab[概览]");
   await app.waitFor("重点自选");
 });
@@ -1826,7 +1930,7 @@ test("creates and deletes custom agent strategies", async () => {
   let posted: Record<string, unknown> | null = null;
   let deleted = "";
   const customStrategy = {
-    id: "custom_demo",
+    id: "my_ma_strategy",
     name: "我的均线策略",
     description: "用户自定义策略说明",
     category: "自定义",
@@ -1843,8 +1947,8 @@ test("creates and deletes custom agent strategies", async () => {
         posted = JSON.parse(request.body);
         return { status: 201, body: customStrategy };
       },
-      [`DELETE ${API}/api/v1/agent/strategies/${encodeURIComponent("我的均线策略")}`]: () => {
-        deleted = "我的均线策略";
+      [`DELETE ${API}/api/v1/agent/strategies/${encodeURIComponent("my_ma_strategy")}`]: () => {
+        deleted = "my_ma_strategy";
         return { body: { deleted: 1 } };
       },
     }),
@@ -1864,7 +1968,7 @@ test("creates and deletes custom agent strategies", async () => {
   expect((posted as Record<string, unknown> | null)?.yaml).toContain("new_custom_strategy");
   await app.press("label:删除策略 我的均线策略");
   await app.waitFor("策略已删除");
-  expect(deleted).toBe("我的均线策略");
+  expect(deleted).toBe("my_ma_strategy");
 });
 
 test("exports the active agent session as markdown", async () => {
@@ -2154,6 +2258,15 @@ function settingsBaseRoutes(overrides: Record<string, unknown> = {}) {
     [`GET ${API}/api/health`]: {
       body: { status: "ok", timestamp: "2026-12-30T10:00:00Z", version: "0.1.0", uptime_seconds: 120 },
     },
+    [`GET ${API}/api/v1/auth/status`]: {
+      body: {
+        authEnabled: false,
+        loggedIn: false,
+        passwordSet: false,
+        passwordChangeable: false,
+        setupState: "no_password",
+      },
+    },
     [`GET ${API}/api/auth/status`]: {
       body: {
         authEnabled: false,
@@ -2365,7 +2478,7 @@ test("runs the legacy import wizard: scan, validate, apply", async () => {
   await app.press("label:校验旧数据导入");
   await app.waitFor("可以导入");
   text = app.texts().join(" ").replace(/\s+/g, " ");
-  expect(text).toContain("watchlist");
+  expect(text).toContain("自选股票");
   expect(text).toContain("openai");
   const validate = validateBody as Record<string, unknown> | null;
   expect(validate?.path).toBe("legacy");
@@ -2374,7 +2487,7 @@ test("runs the legacy import wizard: scan, validate, apply", async () => {
   await app.waitFor("旧数据导入完成");
   text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("/tmp/backup-20261230");
-  expect(text).toContain("oauth");
+  expect(text).toContain("登录凭据");
   const apply = applyBody as Record<string, unknown> | null;
   expect(apply?.path).toBe("legacy");
   expect(apply?.confirm).toBe(true);
@@ -2397,4 +2510,300 @@ test("shows legacy import scan errors inline", async () => {
   await app.press("label:扫描旧数据");
   await app.waitFor("扫描失败");
   expect(app.texts().join(" ")).toContain("legacy import endpoint is not available");
+});
+
+// ---------------------------------------------------------------------------
+// Round A: real-client QA fixes
+// ---------------------------------------------------------------------------
+
+test("edits an alert rule with prefilled values and PATCHes the existing rule", async () => {
+  let patched: Record<string, unknown> | null = null;
+  let created = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: alertRoutes({
+      [`PATCH ${API}/api/v1/alerts/rules/7`]: (request: { body: string }) => {
+        patched = JSON.parse(request.body);
+        return { body: { ...alertRule, name: "茅台跌破 1600" } };
+      },
+      [`POST ${API}/api/v1/alerts/rules`]: () => {
+        created += 1;
+        return { status: 201, body: alertRule };
+      },
+    }),
+  });
+  await app.press("label:提醒");
+  await app.waitFor("茅台跌破 1600");
+  await app.press("label:编辑 茅台跌破 1600");
+  await app.waitFor("编辑提醒规则");
+  await app.waitFor("保存修改");
+  await app.press("保存修改");
+  await app.waitFor("提醒规则已更新");
+  expect(created).toBe(0);
+  const body = patched as Record<string, unknown> | null;
+  expect(body?.name).toBe("茅台跌破 1600");
+  expect(body?.target).toBe("600519");
+  expect(body?.alert_type).toBe("price_cross");
+  expect((body?.parameters as Record<string, unknown> | undefined)?.price).toBe(1600);
+});
+
+test("creates a MACD alert with distinct fast, slow and signal periods", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: alertRoutes({
+      [`POST ${API}/api/v1/alerts/rules`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          status: 201,
+          body: {
+            ...alertRule,
+            id: 9,
+            name: "MACD 金叉",
+            alert_type: "macd_cross",
+            parameters: { direction: "bullish_cross", fast_period: 12, slow_period: 26, signal_period: 9 },
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:提醒");
+  await app.waitFor("茅台跌破 1600");
+  await app.press("新建提醒规则");
+  await app.type("label:规则名称", "MACD 金叉");
+  await app.type("label:提醒目标", "600519");
+  await app.press("label:提醒类型");
+  await app.press("MACD 交叉");
+  await app.waitFor("慢线周期");
+  await app.press("创建规则");
+  await app.waitFor("提醒规则已创建");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.alert_type).toBe("macd_cross");
+  const parameters = body?.parameters as Record<string, unknown> | undefined;
+  expect(parameters?.fast_period).toBe(12);
+  expect(parameters?.slow_period).toBe(26);
+  expect(parameters?.signal_period).toBe(9);
+});
+
+test("validates MACD fast period smaller than slow period in Chinese", async () => {
+  let created = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: alertRoutes({
+      [`POST ${API}/api/v1/alerts/rules`]: () => {
+        created += 1;
+        return { status: 201, body: alertRule };
+      },
+    }),
+  });
+  await app.press("label:提醒");
+  await app.waitFor("茅台跌破 1600");
+  await app.press("新建提醒规则");
+  await app.type("label:规则名称", "MACD 无效");
+  await app.type("label:提醒目标", "600519");
+  await app.press("label:提醒类型");
+  await app.press("MACD 交叉");
+  await app.waitFor("慢线周期");
+  await app.clear("label:周期");
+  await app.type("label:周期", "30");
+  await app.press("创建规则");
+  await app.waitFor("快线周期必须小于慢线周期");
+  expect(created).toBe(0);
+});
+
+test("shows real camelCase uptime and changes the admin password", async () => {
+  let changed: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/health`]: {
+        body: { status: "ok", timestamp: "2026-12-30T10:00:00Z", version: "0.1.0", uptimeSeconds: 3660 },
+      },
+      [`POST ${API}/api/v1/auth/change-password`]: (request: { body: string }) => {
+        changed = JSON.parse(request.body);
+        return { status: 204 };
+      },
+      [`GET ${API}/api/v1/auth/status`]: {
+        body: {
+          authEnabled: true,
+          loggedIn: true,
+          passwordSet: true,
+          passwordChangeable: true,
+          setupState: "enabled",
+        },
+      },
+      [`GET ${API}/api/auth/status`]: {
+        body: {
+          authEnabled: true,
+          loggedIn: true,
+          passwordSet: true,
+          passwordChangeable: true,
+          setupState: "enabled",
+        },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.waitFor("1 时 1 分 0 秒");
+  await app.type("label:当前密码", "old-secret");
+  await app.type("label:新密码", "new-secret");
+  await app.type("label:确认新密码", "new-secret");
+  await app.press("label:修改密码");
+  await app.waitFor("管理员密码已修改");
+  const body = changed as Record<string, unknown> | null;
+  expect(body?.currentPassword).toBe("old-secret");
+  expect(body?.newPassword).toBe("new-secret");
+  expect(body?.newPasswordConfirm).toBe("new-secret");
+});
+
+test("sets the initial admin password when auth is enabled without a password", async () => {
+  let settingsBody: Record<string, unknown> | null = null;
+  let loginBody: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/auth/status`]: {
+        body: {
+          authEnabled: true,
+          loggedIn: false,
+          passwordSet: false,
+          passwordChangeable: true,
+          setupState: "enabled",
+        },
+      },
+      [`POST ${API}/api/v1/auth/settings`]: (request: { body: string }) => {
+        settingsBody = JSON.parse(request.body);
+        return {
+          body: {
+            authEnabled: true,
+            loggedIn: false,
+            passwordSet: true,
+            passwordChangeable: true,
+            setupState: "enabled",
+          },
+        };
+      },
+      [`POST ${API}/api/auth/login`]: (request: { body: string }) => {
+        loginBody = JSON.parse(request.body);
+        return { body: { ok: true, authEnabled: true } };
+      },
+    }),
+  });
+  await app.type("label:全局搜索", "登录");
+  await app.submit("label:全局搜索");
+  await app.waitFor("设置管理员密码");
+  await app.type("label:管理员密码", "setup-secret");
+  await app.type("label:确认密码", "setup-secret");
+  await app.press("label:设置管理员密码");
+  await app.waitFor("管理员密码已设置，登录成功");
+  const settings = settingsBody as Record<string, unknown> | null;
+  expect(settings?.authEnabled).toBe(true);
+  expect(settings?.password).toBe("setup-secret");
+  expect(settings?.passwordConfirm).toBe("setup-secret");
+  const loginPayload = loginBody as Record<string, unknown> | null;
+  expect(loginPayload?.password).toBe("setup-secret");
+});
+
+test("explains missing LLM provider instead of claiming the agent plugin is disabled", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`POST ${API}/api/v1/agent/chat/stream`]: {
+        status: 503,
+        body: {
+          error: "service_unavailable",
+          message: "no configured LLM provider for agent-core (set OPENAI_API_KEY, …)",
+        },
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("分析策略");
+  await app.type("label:策略问股输入", "分析 600519");
+  await app.press("label:发送问题");
+  await app.waitFor("尚未配置 LLM Provider");
+  expect(app.texts().join(" ")).not.toContain("策略问股不可用 · 该功能插件已禁用");
+});
+
+test("shows a clear Chinese message when a saved screening view name conflicts", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes({
+      [`POST ${API}/api/v1/screening/views`]: {
+        status: 409,
+        body: { error: "conflict", message: "saved view with this name already exists" },
+      },
+    }),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("保存的视图");
+  await app.type("label:视图名称", "重复视图");
+  await app.press("label:保存当前视图");
+  await app.waitFor("已存在同名视图，请更换名称后重试");
+});
+
+test("localizes legacy import details, issues and skipped items", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/system/config/legacy-import/scan?path=legacy`]: {
+        body: {
+          source_path: "/home/user/.daily_stock_analysis",
+          exists: true,
+          items: [
+            {
+              kind: "env",
+              path: "/home/user/.daily_stock_analysis/.env",
+              found: true,
+              summary: "检测到 2 项配置",
+              details: ["LLM_PROVIDER=openai"],
+            },
+          ],
+        },
+      },
+      [`POST ${API}/api/v1/system/config/legacy-import/validate`]: {
+        body: {
+          valid: true,
+          issues: ["strategies: no custom strategy store is attached; 1 file(s) will be skipped on apply"],
+          will_import: { watchlist: 3, llm_provider: "openai", settings: true },
+        },
+      },
+      [`POST ${API}/api/v1/system/config/legacy-import/apply`]: {
+        body: {
+          imported: { watchlist: 3, settings: 4, strategies: [], oauth_tokens: [] },
+          skipped: ["oauth"],
+          backup_path: "/tmp/backup-20261230",
+        },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[旧数据导入]");
+  await app.waitFor("旧版工作区路径");
+  await app.type("label:旧版工作区路径", "legacy");
+  await app.press("label:扫描旧数据");
+  await app.waitFor("检测到 2 项配置");
+  await app.press("label:校验旧数据导入");
+  await app.waitFor("可以导入");
+  let text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("策略：当前版本未接入自定义策略仓库");
+  expect(text).toContain("自选股票");
+  expect(text).toContain("LLM Provider");
+  expect(text).toContain("openai");
+  expect(text).not.toContain("no custom strategy store");
+  expect(text).not.toContain("watchlist");
+  await app.press("label:确认导入旧数据");
+  await app.waitFor("旧数据导入完成");
+  text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("登录凭据");
+  expect(text).toContain("已跳过");
+  expect(text).not.toContain("oauth");
 });

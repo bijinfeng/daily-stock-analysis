@@ -151,6 +151,7 @@ function buildParameters(
   direction: string,
   value: string,
   windowText: string,
+  slowText: string,
   periodText: string,
 ): Record<string, unknown> {
   const number = (raw: string) => Number(raw);
@@ -170,7 +171,7 @@ function buildParameters(
       return {
         direction: direction === "above" ? "bullish_cross" : "bearish_cross",
         fast_period: digits(windowText),
-        slow_period: digits(windowText),
+        slow_period: digits(slowText),
         signal_period: digits(periodText),
       };
     case "kdj_cross":
@@ -206,6 +207,10 @@ function needsPeriod(alertType: string): boolean {
   return ["rsi_threshold", "cci_threshold", "macd_cross"].includes(alertType);
 }
 
+function needsSlow(alertType: string): boolean {
+  return alertType === "macd_cross";
+}
+
 function valueLabel(alertType: string): string {
   switch (alertType) {
     case "price_cross":
@@ -238,32 +243,42 @@ interface RuleFormState {
 }
 
 function RuleDialog(props: {
-  state: RuleFormState;
+  state: () => RuleFormState;
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const editing = props.state.editing;
-  const name = signal(editing?.name ?? "");
-  const target = signal(editing?.target ?? "");
-  const alertType = signal(editing?.alert_type ?? "price_cross");
-  const severity = signal(editing?.severity ?? "warning");
+  // Read the form state through the getter so the dialog always reflects the
+  // currently edited rule (the parent conditionally mounts it per open).
+  const editing = () => props.state().editing;
+  const initial = editing();
+  const name = signal(initial?.name ?? "");
+  const target = signal(initial?.target ?? "");
+  const alertType = signal(initial?.alert_type ?? "price_cross");
+  const severity = signal(initial?.severity ?? "warning");
   const direction = signal(
-    (editing?.parameters?.direction as string | undefined) ?? defaultDirection(editing?.alert_type ?? "price_cross"),
+    (initial?.parameters?.direction as string | undefined) ?? defaultDirection(initial?.alert_type ?? "price_cross"),
   );
   const value = signal(
     String(
-      editing?.parameters?.price ??
-        editing?.parameters?.change_pct ??
-        editing?.parameters?.multiplier ??
-        editing?.parameters?.threshold ??
+      initial?.parameters?.price ??
+        initial?.parameters?.change_pct ??
+        initial?.parameters?.multiplier ??
+        initial?.parameters?.threshold ??
         "",
     ),
   );
   const windowText = signal(
-    String(editing?.parameters?.window ?? editing?.parameters?.fast_period ?? editing?.parameters?.period ?? 20),
+    String(initial?.parameters?.window ?? initial?.parameters?.fast_period ?? initial?.parameters?.period ?? 20),
+  );
+  const slowText = signal(
+    String(initial?.parameters?.slow_period ?? (initial?.alert_type === "macd_cross" ? 26 : "")),
   );
   const periodText = signal(
-    String(editing?.parameters?.period ?? editing?.parameters?.signal_period ?? 12),
+    String(
+      initial?.alert_type === "macd_cross"
+        ? initial?.parameters?.signal_period ?? 9
+        : initial?.parameters?.period ?? 12,
+    ),
   );
   const errors = signal<Record<string, string>>({});
   const saving = signal(false);
@@ -283,6 +298,7 @@ function RuleDialog(props: {
     alertType.set(next);
     direction.set(defaultDirection(next));
     windowText.set(next === "macd_cross" ? "12" : "20");
+    slowText.set(next === "macd_cross" ? "26" : "");
     periodText.set(next === "macd_cross" ? "9" : sincePeriodDefault(next));
     value.set("");
     errors.set({});
@@ -295,10 +311,11 @@ function RuleDialog(props: {
     if (!target().trim()) nextErrors.target = "请输入目标（股票代码、账户 ID 或市场标识）";
     if (needsValueField(alertType()) && !(Number(value()) > 0)) nextErrors.value = "请输入大于 0 的数值";
     if (needsWindow(alertType()) && !(Number(windowText()) >= 2)) nextErrors.window = "周期至少为 2";
-    if (needsPeriod(alertType()) && !(Number(periodText()) >= 2)) nextErrors.period = "周期至少为 2";
-    if (alertType() === "macd_cross" && Number(windowText()) >= 26) {
-      nextErrors.slow = "慢线周期使用 26；请保持快线小于慢线";
+    if (needsSlow(alertType())) {
+      if (!(Number(slowText()) >= 2)) nextErrors.slow = "慢线周期至少为 2";
+      else if (Number(windowText()) >= Number(slowText())) nextErrors.slow = "快线周期必须小于慢线周期";
     }
+    if (needsPeriod(alertType()) && !(Number(periodText()) >= 2)) nextErrors.period = "周期至少为 2";
     errors.set(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
@@ -309,12 +326,13 @@ function RuleDialog(props: {
       target: target().trim(),
       alert_type: alertType(),
       severity: severity(),
-      parameters: buildParameters(alertType(), direction(), value(), windowText(), periodText()),
+      parameters: buildParameters(alertType(), direction(), value(), windowText(), slowText(), periodText()),
     };
     saving.set(true);
     try {
-      if (editing) {
-        await updateAlertRule(editing.id, input);
+      const targetRule = editing();
+      if (targetRule) {
+        await updateAlertRule(targetRule.id, input);
         toast("提醒规则已更新", { kind: "success" });
       } else {
         await createAlertRule({ ...input, enabled: true });
@@ -333,10 +351,10 @@ function RuleDialog(props: {
   };
 
   return (
-    <Dialog open={props.state.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
-      <DialogContent accessibilityLabel={editing ? "编辑提醒规则" : "新建提醒规则"}>
+    <Dialog open={props.state().open} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
+      <DialogContent accessibilityLabel={editing() ? "编辑提醒规则" : "新建提醒规则"}>
         <DialogHeader>
-          <DialogTitle>{editing ? "编辑提醒规则" : "新建提醒规则"}</DialogTitle>
+          <DialogTitle>{editing() ? "编辑提醒规则" : "新建提醒规则"}</DialogTitle>
           <DialogDescription>
             规则由 alert-core 插件求值；保存后在列表中启用或试算。
           </DialogDescription>
@@ -415,17 +433,31 @@ function RuleDialog(props: {
               </Field>
             </If>
             <If when={needsWindow(alertType())}>
-              <Field class="min-w-[140px] flex-1" invalid={error("window")().length > 0 || error("slow")().length > 0}>
+              <Field class="min-w-[140px] flex-1" invalid={error("window")().length > 0}>
                 <FieldLabel>
                   <Text>{alertType() === "macd_cross" ? "快线周期" : "均线周期"}</Text>
                 </FieldLabel>
                 <Input
                   value={windowText()}
                   onChange={({ value: next }) => { windowText.set(next); clearError("window"); clearError("slow"); }}
-                  placeholder="20"
+                  placeholder={alertType() === "macd_cross" ? "12" : "20"}
                   accessibilityLabel="周期"
                 />
-                <FieldError>{error("window")() || error("slow")()}</FieldError>
+                <FieldError>{error("window")()}</FieldError>
+              </Field>
+            </If>
+            <If when={needsSlow(alertType())}>
+              <Field class="min-w-[140px] flex-1" invalid={error("slow")().length > 0}>
+                <FieldLabel>
+                  <Text>慢线周期</Text>
+                </FieldLabel>
+                <Input
+                  value={slowText()}
+                  onChange={({ value: next }) => { slowText.set(next); clearError("slow"); }}
+                  placeholder="26"
+                  accessibilityLabel="慢线周期"
+                />
+                <FieldError>{error("slow")()}</FieldError>
               </Field>
             </If>
             <If when={needsPeriod(alertType())}>
@@ -436,7 +468,7 @@ function RuleDialog(props: {
                 <Input
                   value={periodText()}
                   onChange={({ value: next }) => { periodText.set(next); clearError("period"); }}
-                  placeholder="12"
+                  placeholder={alertType() === "macd_cross" ? "9" : "12"}
                   accessibilityLabel="指标周期"
                 />
                 <FieldError>{error("period")()}</FieldError>
@@ -460,7 +492,7 @@ function RuleDialog(props: {
           </Button>
           <Button onPress={submit} loading={saving()}>
             <Icon icon={CircleCheck} size={16} class="text-current" />
-            <Text class="text-sm text-current">{editing ? "保存修改" : "创建规则"}</Text>
+            <Text class="text-sm text-current">{editing() ? "保存修改" : "创建规则"}</Text>
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -868,11 +900,13 @@ export function AlertsPage() {
         </TabsContent>
       </Tabs>
 
-      <RuleDialog
-        state={form()}
-        onClose={() => form.set({ open: false, editing: null })}
-        onSaved={refresh}
-      />
+      <If when={form().open}>
+        <RuleDialog
+          state={form}
+          onClose={() => form.set({ open: false, editing: null })}
+          onSaved={refresh}
+        />
+      </If>
 
       <AlertDialog
         open={pendingDelete() !== null}

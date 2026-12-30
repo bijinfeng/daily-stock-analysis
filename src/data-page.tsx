@@ -47,11 +47,12 @@ const ADJUSTMENT_LABELS: Record<string, string> = {
   qfq: "前复权",
   hfq: "后复权",
   none: "不复权",
-  unknown: "未知口径",
+  unknown: "未指定",
 };
 
 function adjustmentLabel(value: string): string {
-  return ADJUSTMENT_LABELS[value] ?? value;
+  const key = (value || "").trim().toLowerCase();
+  return ADJUSTMENT_LABELS[key] ?? (key ? "未指定" : "未指定");
 }
 
 function quoteName(quote: StockQuote, code: string): string {
@@ -71,7 +72,7 @@ function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: n
               {name()}
             </Text>
             <Text class="font-mono text-xs text-muted-foreground">{quote().stock_code}</Text>
-            <Badge variant="info">日线 · 前复权</Badge>
+            <Badge variant="info">日线 · {adjustmentLabel(props.history.price_adjustment)}</Badge>
             <Badge variant="secondary">近 {props.days} 个交易日</Badge>
           </View>
           <View class="flex-row flex-wrap items-end gap-2">

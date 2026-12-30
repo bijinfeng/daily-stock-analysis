@@ -355,8 +355,7 @@ export function UsagePage() {
 
       <View class="flex-row flex-wrap items-center gap-2">
         <Badge variant="secondary">usage-core</Badge>
-        <Badge variant="secondary">/api/v1/usage/summary</Badge>
-        <Badge variant="secondary">/api/v1/usage/dashboard</Badge>
+        <Badge variant="secondary">按日聚合</Badge>
         <View class="flex-row items-center gap-1">
           <Icon icon={Info} size={12} class="text-muted-foreground" />
           <Text class="text-xs text-muted-foreground">用量统计按日聚合，数据来自 usage-core 插件。</Text>
