@@ -40,7 +40,7 @@
 2. `dsa-server` 的 `register_builtin_plugins` 目前只注册 `market-core` 和
    `market-tencent`，实时网络 transport 尚未接入，provider 失败时按设计返回错误。
 3. 当前界面仍是静态工作台基线，业务数据与插件状态尚未接真实 API。
-4. `nsh.json` 的正式 app id 仍为 `com.example.dailystockanalysis`，阶段 6 再替换。
+4. `nsh.json` 的正式 app id 仍为 `com.example.dailystockanalysis`，阶段 6 再替换。（历史记录：阶段 6 已替换为 `com.dailystockanalysis.app`。）
 5. 原版 12 个页面包含 NotFound/Login；当前静态预览有 11 个工作区入口，插件中心
    以抽屉入口预留，尚未成为独立页面。
 
