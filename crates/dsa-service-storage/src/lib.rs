@@ -403,6 +403,180 @@ pub const MIGRATIONS: &[Migration] = &[
               );\n\
               CREATE INDEX IF NOT EXISTS ix_agent_runs_session ON agent_runs(session_id);",
     },
+    Migration {
+        version: 10,
+        name: "remaining_upstream_tables_init",
+        sql: "CREATE TABLE IF NOT EXISTS database_instance_meta (\n\
+              meta_key TEXT PRIMARY KEY,\n\
+              instance_id TEXT NOT NULL,\n\
+              bound_target_hash TEXT NOT NULL,\n\
+              ledger_digest TEXT,\n\
+              previous_scopes_json TEXT,\n\
+              updated_at TEXT NOT NULL\n\
+              );\n\
+              CREATE TABLE IF NOT EXISTS stock_daily_close_gap (\n\
+              code TEXT NOT NULL,\n\
+              date TEXT NOT NULL,\n\
+              PRIMARY KEY(code, date)\n\
+              );\n\
+              CREATE TABLE IF NOT EXISTS news_intel (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              query_id TEXT,\n\
+              code TEXT NOT NULL,\n\
+              name TEXT,\n\
+              dimension TEXT,\n\
+              query TEXT,\n\
+              provider TEXT,\n\
+              title TEXT NOT NULL,\n\
+              snippet TEXT,\n\
+              url TEXT NOT NULL UNIQUE,\n\
+              source TEXT,\n\
+              published_date TEXT,\n\
+              fetched_at TEXT,\n\
+              query_source TEXT,\n\
+              requester_platform TEXT,\n\
+              requester_user_id TEXT,\n\
+              requester_user_name TEXT,\n\
+              requester_chat_id TEXT,\n\
+              requester_message_id TEXT,\n\
+              requester_query TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_news_code_pub ON news_intel(code, published_date);\n\
+              CREATE INDEX IF NOT EXISTS ix_news_query_id ON news_intel(query_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_news_dimension ON news_intel(dimension);\n\
+              CREATE INDEX IF NOT EXISTS ix_news_provider ON news_intel(provider);\n\
+              CREATE INDEX IF NOT EXISTS ix_news_published_date ON news_intel(published_date);\n\
+              CREATE INDEX IF NOT EXISTS ix_news_fetched_at ON news_intel(fetched_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_news_query_source ON news_intel(query_source);\n\
+              CREATE TABLE IF NOT EXISTS fundamental_snapshot (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              query_id TEXT NOT NULL,\n\
+              code TEXT NOT NULL,\n\
+              payload TEXT NOT NULL,\n\
+              source_chain TEXT,\n\
+              coverage TEXT,\n\
+              created_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_fundamental_snapshot_query_code ON fundamental_snapshot(query_id, code);\n\
+              CREATE INDEX IF NOT EXISTS ix_fundamental_snapshot_created ON fundamental_snapshot(created_at);\n\
+              CREATE TABLE IF NOT EXISTS conversation_session_states (\n\
+              session_id TEXT PRIMARY KEY,\n\
+              selected_skill_ids_json TEXT NOT NULL,\n\
+              created_at TEXT NOT NULL,\n\
+              updated_at TEXT NOT NULL,\n\
+              active_stock_code TEXT,\n\
+              active_stock_canonical_id TEXT,\n\
+              active_stock_asset_type TEXT,\n\
+              active_stock_name TEXT,\n\
+              active_stock_source_message_id INTEGER,\n\
+              active_stock_updated_at TEXT,\n\
+              state_version INTEGER NOT NULL DEFAULT 0,\n\
+              session_generation TEXT,\n\
+              last_accepted_user_message_id INTEGER\n\
+              );\n\
+              CREATE TABLE IF NOT EXISTS conversation_summaries (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              session_id TEXT NOT NULL UNIQUE,\n\
+              summary TEXT NOT NULL,\n\
+              covered_message_id INTEGER NOT NULL DEFAULT 0,\n\
+              source_message_count INTEGER NOT NULL DEFAULT 0,\n\
+              estimated_tokens INTEGER NOT NULL DEFAULT 0,\n\
+              created_at TEXT,\n\
+              updated_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_conversation_summaries_session ON conversation_summaries(session_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_conversation_summaries_created ON conversation_summaries(created_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_conversation_summaries_updated ON conversation_summaries(updated_at);\n\
+              CREATE TABLE IF NOT EXISTS agent_provider_turns (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              session_id TEXT NOT NULL,\n\
+              run_id TEXT NOT NULL,\n\
+              provider TEXT NOT NULL,\n\
+              model TEXT NOT NULL,\n\
+              anchor_user_message_id INTEGER NOT NULL,\n\
+              anchor_assistant_message_id INTEGER NOT NULL,\n\
+              messages_json TEXT NOT NULL,\n\
+              contains_reasoning INTEGER NOT NULL DEFAULT 0,\n\
+              contains_tool_calls INTEGER NOT NULL DEFAULT 0,\n\
+              contains_thinking_blocks INTEGER NOT NULL DEFAULT 0,\n\
+              must_roundtrip INTEGER NOT NULL DEFAULT 0,\n\
+              estimated_tokens INTEGER NOT NULL DEFAULT 0,\n\
+              created_at TEXT\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turns_session ON agent_provider_turns(session_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turns_run ON agent_provider_turns(run_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turns_provider ON agent_provider_turns(provider);\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turns_model ON agent_provider_turns(model);\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turns_anchor_user ON agent_provider_turns(anchor_user_message_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turns_anchor_assistant ON agent_provider_turns(anchor_assistant_message_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turns_must_roundtrip ON agent_provider_turns(must_roundtrip);\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turns_created ON agent_provider_turns(created_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_agent_provider_turn_bucket ON agent_provider_turns(session_id, provider, model, must_roundtrip);\n\
+              CREATE TABLE IF NOT EXISTS skill_opinion_samples (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              analysis_history_id INTEGER NOT NULL REFERENCES analysis_history(id),\n\
+              stock_code TEXT NOT NULL,\n\
+              skill_id TEXT NOT NULL,\n\
+              skill_version TEXT,\n\
+              signal TEXT NOT NULL,\n\
+              confidence REAL NOT NULL,\n\
+              horizon TEXT,\n\
+              data_quality_level TEXT,\n\
+              opinion_created_at TEXT,\n\
+              sample_schema_version TEXT NOT NULL,\n\
+              created_at TEXT,\n\
+              UNIQUE(analysis_history_id, skill_id, sample_schema_version)\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_history ON skill_opinion_samples(analysis_history_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_stock ON skill_opinion_samples(stock_code);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_skill ON skill_opinion_samples(skill_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_skill_version ON skill_opinion_samples(skill_version);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_signal ON skill_opinion_samples(signal);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_horizon ON skill_opinion_samples(horizon);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_quality ON skill_opinion_samples(data_quality_level);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_opinion_created ON skill_opinion_samples(opinion_created_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_schema_version ON skill_opinion_samples(sample_schema_version);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_created ON skill_opinion_samples(created_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_skill_horizon_created ON skill_opinion_samples(skill_id, horizon, created_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_sample_stock_created ON skill_opinion_samples(stock_code, created_at);\n\
+              CREATE TABLE IF NOT EXISTS skill_opinion_outcomes (\n\
+              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+              skill_opinion_sample_id INTEGER NOT NULL REFERENCES skill_opinion_samples(id) ON DELETE CASCADE,\n\
+              horizon TEXT NOT NULL,\n\
+              engine_version TEXT NOT NULL,\n\
+              eval_status TEXT NOT NULL DEFAULT 'pending',\n\
+              outcome TEXT,\n\
+              direction_correct INTEGER,\n\
+              unable_reason TEXT,\n\
+              analysis_date TEXT,\n\
+              start_trade_date TEXT,\n\
+              end_trade_date TEXT,\n\
+              start_price REAL,\n\
+              end_close REAL,\n\
+              stock_return_pct REAL,\n\
+              directional_return_pct REAL,\n\
+              created_at TEXT,\n\
+              updated_at TEXT,\n\
+              UNIQUE(skill_opinion_sample_id, horizon, engine_version),\n\
+              CHECK (horizon IN ('1d', '3d', '5d', '10d')),\n\
+              CHECK (eval_status IN ('pending', 'evaluated', 'observational', 'unable')),\n\
+              CHECK (outcome IS NULL OR outcome IN ('hit', 'miss', 'observational')),\n\
+              CHECK ((eval_status IN ('pending', 'unable') AND outcome IS NULL AND direction_correct IS NULL AND directional_return_pct IS NULL) OR (eval_status = 'observational' AND outcome = 'observational' AND direction_correct IS NULL AND directional_return_pct IS NULL) OR (eval_status = 'evaluated' AND outcome IN ('hit', 'miss') AND direction_correct IS NOT NULL AND directional_return_pct IS NOT NULL))\n\
+              );\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_sample ON skill_opinion_outcomes(skill_opinion_sample_id);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_horizon ON skill_opinion_outcomes(horizon);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_engine ON skill_opinion_outcomes(engine_version);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_status ON skill_opinion_outcomes(eval_status);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_value ON skill_opinion_outcomes(outcome);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_unable_reason ON skill_opinion_outcomes(unable_reason);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_analysis_date ON skill_opinion_outcomes(analysis_date);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_start_date ON skill_opinion_outcomes(start_trade_date);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_end_date ON skill_opinion_outcomes(end_trade_date);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_created ON skill_opinion_outcomes(created_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_updated ON skill_opinion_outcomes(updated_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_candidate ON skill_opinion_outcomes(engine_version, eval_status, updated_at);\n\
+              CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_horizon_status ON skill_opinion_outcomes(engine_version, horizon, eval_status);",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

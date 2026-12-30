@@ -7,10 +7,14 @@ rust-version.workspace = true
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
 dsa-plugin-api = { path = "../dsa-plugin-api" }
 dsa-plugin-host = { path = "../dsa-plugin-host" }
 dsa-service-api = { path = "../dsa-service-api" }
+dsa-service-config = { path = "../dsa-service-config" }
+dsa-service-storage = { path = "../dsa-service-storage" }
 market-core = { path = "../../plugins/market-core" }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

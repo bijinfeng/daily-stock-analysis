@@ -6,6 +6,12 @@ license.workspace = true
 # truefix-futu-client 0.1.10 requires Rust 1.96.
 rust-version = "1.96"
 
+[features]
+default = []
+# The upstream Futu client generates protobuf bindings with prost-build,
+# which requires protoc. `dsa-server` enables this only for the `full` feature.
+futu-client = ["dep:truefix-futu-client"]
+
 [dependencies]
 async-trait.workspace = true
 dsa-plugin-api = { path = "../../crates/dsa-plugin-api" }
@@ -13,7 +19,7 @@ market-core = { path = "../market-core" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-truefix-futu-client = "=0.1.10"
+truefix-futu-client = { version = "=0.1.10", optional = true }
 
 
 [dev-dependencies]

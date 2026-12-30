@@ -8,8 +8,11 @@
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginError, PluginManifest, Result};
 use market_core::{DailyBar, MarketDataProvider, ProviderHealth, Quote};
+#[cfg(feature = "futu-client")]
 use tokio::sync::Mutex;
+#[cfg(feature = "futu-client")]
 use truefix_futu_client::pb::qot_common::{KlType, RehabType};
+#[cfg(feature = "futu-client")]
 use truefix_futu_client::{FutuClient, FutuClientConfig};
 
 /// Futu `QotMarket` values used by this plugin.
@@ -24,6 +27,7 @@ pub struct FutuProvider {
     host: String,
     port: u16,
     client_id: String,
+    #[cfg(feature = "futu-client")]
     client: std::sync::Arc<Mutex<Option<FutuClient>>>,
 }
 
@@ -56,6 +60,7 @@ impl FutuProvider {
             host: host.into(),
             port,
             client_id: client_id.into(),
+            #[cfg(feature = "futu-client")]
             client: std::sync::Arc::new(Mutex::new(None)),
         }
     }
@@ -111,6 +116,7 @@ impl FutuProvider {
         None
     }
 
+    #[cfg(feature = "futu-client")]
     async fn client(&self) -> Result<FutuClient> {
         let mut guard = self.client.lock().await;
         if let Some(client) = guard.as_ref() {
@@ -170,6 +176,7 @@ impl FutuProvider {
 
     /// Maps an OpenD `KLine` onto a domain bar. Returns `None` for blank
     /// points, which OpenD inserts for halts/suspended sessions.
+    #[cfg(feature = "futu-client")]
     pub fn from_kline(raw: &str, bar: &truefix_futu_client::pb::qot_common::KLine) -> Option<DailyBar> {
         if bar.is_blank {
             return None;
@@ -202,6 +209,15 @@ impl MarketDataProvider for FutuProvider {
     async fn quote(&self, symbol: &str) -> Result<Quote> {
         let (market, code) = Self::security(symbol)
             .ok_or_else(|| error("Futu does not support this symbol"))?;
+        #[cfg(not(feature = "futu-client"))]
+        {
+            let _ = (market, code);
+            return Err(error(
+                "market.futu requires the futu-client feature (enabled by dsa-server/full)",
+            ));
+        }
+        #[cfg(feature = "futu-client")]
+        {
         let client = self.client().await?;
         let response = client
             .quote()
@@ -228,11 +244,21 @@ impl MarketDataProvider for FutuProvider {
             Some(basic.turnover),
             basic.update_time.clone(),
         ))
+        }
     }
 
     async fn history(&self, symbol: &str, days: usize) -> Result<Vec<DailyBar>> {
         let (market, code) = Self::security(symbol)
             .ok_or_else(|| error("Futu does not support this symbol"))?;
+        #[cfg(not(feature = "futu-client"))]
+        {
+            let _ = (market, code, days);
+            return Err(error(
+                "market.futu requires the futu-client feature (enabled by dsa-server/full)",
+            ));
+        }
+        #[cfg(feature = "futu-client")]
+        {
         let client = self.client().await?;
         let response = client
             .quote()
@@ -252,14 +278,22 @@ impl MarketDataProvider for FutuProvider {
             .collect();
         bars.sort_by(|a, b| a.trade_date.cmp(&b.trade_date));
         Ok(bars)
+        }
     }
 
     fn health(&self) -> ProviderHealth {
+        #[cfg(feature = "futu-client")]
+        let (healthy, last_error) = (self.host == "127.0.0.1" && self.port == 11111, None);
+        #[cfg(not(feature = "futu-client"))]
+        let (healthy, last_error) = (
+            false,
+            Some("futu-client feature disabled; enable dsa-server/full".into()),
+        );
         ProviderHealth {
             id: self.id().into(),
-            healthy: self.host == "127.0.0.1" && self.port == 11111,
+            healthy,
             latency_ms: None,
-            last_error: None,
+            last_error,
         }
     }
 }
@@ -277,6 +311,7 @@ impl Plugin for FutuProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "futu-client")]
     use truefix_futu_client::pb::qot_common::KLine;
 
     #[test]
@@ -312,6 +347,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "futu-client")]
     fn kline_projection_skips_blank_points() {
         let bar = KLine {
             time: "2026-12-25 15:00:00".into(),

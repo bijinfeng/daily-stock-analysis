@@ -94,7 +94,7 @@ market-tickflow = ["dep:market-tickflow"]
 market-longbridge = ["dep:market-longbridge"]
 market-baostock = ["dep:market-baostock"]
 market-pytdx = ["dep:market-pytdx"]
-market-futu = ["dep:market-futu"]
+market-futu = ["dep:market-futu", "market-futu/futu-client"]
 # Notification channel plugins (the `notify-core` kernel is always compiled in).
 notify-wecom = ["dep:notify-wecom"]
 notify-wecom-aibot = ["dep:notify-wecom-aibot"]

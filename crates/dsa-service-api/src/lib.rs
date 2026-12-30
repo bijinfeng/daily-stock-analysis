@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use dsa_plugin_host::PluginHost;
 use dsa_service_security::{LoginRateLimit, SessionCodec, COOKIE_NAME};
+use dsa_service_storage::Database;
 use dsa_ui_api::UiRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -188,6 +189,9 @@ impl ApiError {
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self { status: StatusCode::UNAUTHORIZED, code: "unauthorized", message: message.into() }
     }
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self { status: StatusCode::CONFLICT, code: "conflict", message: message.into() }
+    }
     pub fn not_found(message: impl Into<String>) -> Self {
         Self { status: StatusCode::NOT_FOUND, code: "not_found", message: message.into() }
     }
@@ -237,8 +241,36 @@ impl IntoResponse for ApiError {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RuntimeAuthEnabled(bool);
+
+#[derive(Clone)]
+struct RuntimeCredential(Option<String>);
+
+fn effective_auth_enabled(state: &ApiState) -> bool {
+    state
+        .extension::<RuntimeAuthEnabled>()
+        .map(|value| value.0)
+        .unwrap_or(state.auth.enabled)
+}
+
+fn effective_credential(state: &ApiState) -> Option<String> {
+    if let Some(value) = state.extension::<RuntimeCredential>() {
+        return value.0.clone();
+    }
+    state.auth.credential.clone()
+}
+
+fn set_runtime_auth_enabled(state: &ApiState, enabled: bool) {
+    state.extensions.insert(RuntimeAuthEnabled(enabled));
+}
+
+fn set_runtime_credential(state: &ApiState, credential: Option<String>) {
+    state.extensions.insert(RuntimeCredential(credential));
+}
+
 pub fn auth_enabled(state: &ApiState) -> bool {
-    state.auth.enabled
+    effective_auth_enabled(state)
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<&str> {
@@ -254,13 +286,15 @@ pub async fn require_auth(
     request: Request,
     next: Next,
 ) -> Response {
-    if !state.auth.enabled {
+    if !effective_auth_enabled(&state) {
         return next.run(request).await;
     }
     let path = request.uri().path();
     let public = matches!(
         path,
-        "/api/health"
+        "/health"
+            | "/stocks.index.json"
+            | "/api/health"
             | "/api/v1/health"
             | "/api/auth/status"
             | "/api/v1/auth/status"
@@ -292,16 +326,18 @@ pub struct AuthStatus {
 }
 
 async fn auth_status(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json<AuthStatus> {
-    let logged_in = !state.auth.enabled
+    let auth_enabled = effective_auth_enabled(&state);
+    let credential = effective_credential(&state);
+    let logged_in = !auth_enabled
         || session_cookie(&headers).is_some_and(|value| state.auth.sessions.verify(value));
     Json(AuthStatus {
-        auth_enabled: state.auth.enabled,
+        auth_enabled,
         logged_in,
-        password_set: state.auth.credential.is_some(),
-        password_changeable: state.auth.enabled,
-        setup_state: if state.auth.enabled {
+        password_set: credential.is_some(),
+        password_changeable: auth_enabled && credential.is_some(),
+        setup_state: if auth_enabled {
             "enabled".into()
-        } else if state.auth.credential.is_some() {
+        } else if credential.is_some() {
             "password_retained".into()
         } else {
             "no_password".into()
@@ -318,13 +354,13 @@ async fn login(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
-    if !state.auth.enabled {
+    if !effective_auth_enabled(&state) {
         return Ok(Json(serde_json::json!({"ok": true, "authEnabled": false})).into_response());
     }
-    let Some(credential) = &state.auth.credential else {
+    let Some(credential) = effective_credential(&state) else {
         return Err(ApiError::bad_request("admin password is not configured"));
     };
-    if !dsa_service_security::verify_password(credential, &body.password) {
+    if !dsa_service_security::verify_password(&credential, &body.password) {
         return Err(ApiError::unauthorized("invalid password"));
     }
     let token = state.auth.sessions.create();
@@ -344,6 +380,186 @@ async fn logout() -> Response {
         HeaderValue::from_static("dsa_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
     );
     response
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct AuthSettingsRequest {
+    #[serde(alias = "authEnabled")]
+    auth_enabled: Option<bool>,
+    password: String,
+    #[serde(alias = "passwordConfirm")]
+    password_confirm: Option<String>,
+    #[serde(alias = "currentPassword")]
+    current_password: String,
+}
+
+fn auth_status_payload(state: &ApiState, logged_in_override: Option<bool>) -> AuthStatus {
+    let auth_enabled = effective_auth_enabled(state);
+    let credential = effective_credential(state);
+    AuthStatus {
+        auth_enabled,
+        logged_in: logged_in_override.unwrap_or(!auth_enabled),
+        password_set: credential.is_some(),
+        password_changeable: auth_enabled && credential.is_some(),
+        setup_state: if auth_enabled {
+            "enabled".into()
+        } else if credential.is_some() {
+            "password_retained".into()
+        } else {
+            "no_password".into()
+        },
+    }
+}
+
+async fn auth_settings(
+    State(state): State<Arc<ApiState>>,
+    Json(body): Json<AuthSettingsRequest>,
+) -> Result<Response, ApiError> {
+    let current_enabled = effective_auth_enabled(&state);
+    let current_credential = effective_credential(&state);
+    let target_enabled = body.auth_enabled.unwrap_or(current_enabled);
+    let password = body.password.trim().to_owned();
+    let confirm = body
+        .password_confirm
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let current = body.current_password.trim().to_owned();
+
+    if target_enabled {
+        if !password.is_empty() || !confirm.is_empty() {
+            if current_credential.is_some() {
+                return Err(ApiError::bad_request_code(
+                    "password_already_set",
+                    "已存在管理员密码，请启用认证后通过修改密码功能更新",
+                ));
+            }
+            if password.is_empty() {
+                return Err(ApiError::bad_request_code(
+                    "password_required",
+                    "请输入要设置的管理员密码",
+                ));
+            }
+            if password != confirm {
+                return Err(ApiError::bad_request_code(
+                    "password_mismatch",
+                    "两次输入的密码不一致",
+                ));
+            }
+            let credential = dsa_service_security::create_credential(&password).map_err(|error| {
+                ApiError::bad_request_code("invalid_password", error.to_string())
+            })?;
+            set_runtime_credential(&state, Some(credential));
+        } else if current_credential.is_none() {
+            return Err(ApiError::bad_request_code(
+                "password_required",
+                "开启密码登录前请先设置密码",
+            ));
+        } else if !current_enabled {
+            if current.is_empty() {
+                return Err(ApiError::bad_request_code(
+                    "current_required",
+                    "重新开启认证前请输入当前密码",
+                ));
+            }
+            if !dsa_service_security::verify_password(
+                current_credential.as_deref().unwrap_or(""),
+                &current,
+            ) {
+                return Err(ApiError::bad_request_code(
+                    "invalid_password",
+                    "当前密码错误",
+                ));
+            }
+        }
+    } else if current_enabled {
+        if current.is_empty() {
+            return Err(ApiError::bad_request_code(
+                "current_required",
+                "关闭认证前请输入当前密码",
+            ));
+        }
+        if !dsa_service_security::verify_password(
+            current_credential.as_deref().unwrap_or(""),
+            &current,
+        ) {
+            return Err(ApiError::bad_request_code(
+                "invalid_password",
+                "当前密码错误",
+            ));
+        }
+    }
+
+    if target_enabled != current_enabled {
+        set_runtime_auth_enabled(&state, target_enabled);
+    }
+    if target_enabled {
+        let token = state.auth.sessions.create();
+        let mut response = Json(auth_status_payload(&state, Some(true))).into_response();
+        let cookie = format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400");
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).map_err(|error| ApiError::bad_request(error.to_string()))?,
+        );
+        Ok(response)
+    } else {
+        let mut response = Json(auth_status_payload(&state, Some(false))).into_response();
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            HeaderValue::from_static("dsa_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+        );
+        Ok(response)
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ChangePasswordRequest {
+    #[serde(alias = "currentPassword")]
+    current_password: String,
+    #[serde(alias = "newPassword")]
+    new_password: String,
+    #[serde(alias = "newPasswordConfirm")]
+    new_password_confirm: String,
+}
+
+async fn auth_change_password(
+    State(state): State<Arc<ApiState>>,
+    Json(body): Json<ChangePasswordRequest>,
+) -> Result<Response, ApiError> {
+    let Some(credential) = effective_credential(&state) else {
+        return Err(ApiError::bad_request_code(
+            "not_changeable",
+            "Password cannot be changed via web",
+        ));
+    };
+    let current = body.current_password.trim();
+    let new_password = body.new_password.trim();
+    let confirm = body.new_password_confirm.trim();
+    if current.is_empty() {
+        return Err(ApiError::bad_request_code(
+            "current_required",
+            "请输入当前密码",
+        ));
+    }
+    if !dsa_service_security::verify_password(&credential, current) {
+        return Err(ApiError::bad_request_code(
+            "invalid_password",
+            "当前密码错误",
+        ));
+    }
+    if new_password != confirm {
+        return Err(ApiError::bad_request_code(
+            "password_mismatch",
+            "两次输入的新密码不一致",
+        ));
+    }
+    let credential = dsa_service_security::create_credential(new_password).map_err(|error| {
+        ApiError::bad_request_code("invalid_password", error.to_string())
+    })?;
+    set_runtime_credential(&state, Some(credential));
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn health(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
@@ -366,6 +582,53 @@ async fn health(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Respo
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         }
     }
+    response
+}
+
+async fn stock_index(State(state): State<Arc<ApiState>>) -> Response {
+    let mut codes = Vec::new();
+    if let Some(db) = state.extension::<Database>() {
+        if let Ok(connection) = db.connection() {
+            if let Ok(mut statement) = connection.prepare("SELECT DISTINCT code FROM stock_daily ORDER BY code") {
+                if let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) {
+                    codes = rows.filter_map(Result::ok).collect();
+                }
+            }
+        }
+    }
+    let rows: Vec<Value> = codes
+        .into_iter()
+        .map(|code| {
+            let upper = code.to_ascii_uppercase();
+            let (suffix, market) = if upper.len() == 6 && upper.chars().all(|ch| ch.is_ascii_digit()) {
+                if upper.starts_with('6') || upper.starts_with('5') {
+                    ("SH", "CN")
+                } else {
+                    ("SZ", "CN")
+                }
+            } else if upper.len() == 5 && upper.chars().all(|ch| ch.is_ascii_digit()) {
+                ("HK", "HK")
+            } else {
+                ("US", "US")
+            };
+            serde_json::json!([
+                format!("{upper}.{suffix}"),
+                upper,
+                "",
+                "",
+                "",
+                [],
+                market,
+                "stock",
+                true,
+                100
+            ])
+        })
+        .collect();
+    let mut response = Json(Value::Array(rows)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
 
@@ -393,8 +656,10 @@ pub fn router(state: Arc<ApiState>) -> Router {
 /// authenticated surface before the auth middleware is applied.
 pub fn router_with(state: Arc<ApiState>, extra: Router<Arc<ApiState>>) -> Router {
     let public = Router::new()
+        .route("/health", get(health))
         .route("/api/health", get(health))
         .route("/api/v1/health", get(health))
+        .route("/stocks.index.json", get(stock_index))
         .route("/api/auth/status", get(auth_status))
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/auth/login", post(login))
@@ -406,6 +671,22 @@ pub fn router_with(state: Arc<ApiState>, extra: Router<Arc<ApiState>>) -> Router
         .route("/api/v1/plugins", get(plugins))
         .route("/api/ui/manifest", get(ui_manifest))
         .route("/api/v1/ui/manifest", get(ui_manifest))
+        .route(
+            "/api/auth/settings",
+            post(auth_settings),
+        )
+        .route(
+            "/api/v1/auth/settings",
+            post(auth_settings),
+        )
+        .route(
+            "/api/auth/change-password",
+            post(auth_change_password),
+        )
+        .route(
+            "/api/v1/auth/change-password",
+            post(auth_change_password),
+        )
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
