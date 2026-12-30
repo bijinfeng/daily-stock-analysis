@@ -9,6 +9,9 @@
 pub mod a2ui;
 pub mod agui;
 
+#[cfg(feature = "test-utils")]
+pub use rig_core::test_utils;
+
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -171,6 +174,7 @@ pub struct StreamRequest {
     pub skills: Vec<String>,
     pub max_turns: Option<usize>,
     pub token_budget: Option<u64>,
+    pub preamble_override: Option<String>,
 }
 
 impl StreamRequest {
@@ -183,6 +187,7 @@ impl StreamRequest {
             skills: Vec::new(),
             max_turns: None,
             token_budget: None,
+            preamble_override: None,
         }
     }
 }
@@ -503,12 +508,11 @@ impl Tool for CachedQuoteTool {
 fn extract_stock_code(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut run = 0usize;
-    let mut end = 0usize;
     for (index, byte) in bytes.iter().enumerate() {
         if byte.is_ascii_digit() {
             run += 1;
-            end = index + 1;
             if run == 6 {
+                let end = index + 1;
                 let start = end - 6;
                 let before_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
                 let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
@@ -533,6 +537,8 @@ pub struct AgentService {
     db: Arc<Database>,
     config: AgentConfig,
     packs: Arc<Vec<StrategyPack>>,
+    #[cfg(feature = "test-utils")]
+    test_model: Option<(DynModel<Completion>, &'static str, String)>,
 }
 
 impl AgentService {
@@ -551,7 +557,21 @@ impl AgentService {
             db,
             config,
             packs: Arc::new(strategy_packs()),
+            #[cfg(feature = "test-utils")]
+            test_model: None,
         }
+    }
+
+    /// Install a scripted model for tests (requires the `test-utils` feature).
+    #[cfg(feature = "test-utils")]
+    pub fn with_test_model(
+        mut self,
+        model: impl Into<DynModel<Completion>>,
+        provider: &'static str,
+        model_name: impl Into<String>,
+    ) -> Self {
+        self.test_model = Some((model.into(), provider, model_name.into()));
+        self
     }
 
     pub fn strategies(&self) -> &[StrategyPack] {
@@ -598,6 +618,14 @@ impl AgentService {
 
     /// Resolve the configured Rig provider client and model.
     pub fn resolve_model(&self) -> Result<ResolvedModel, AgentError> {
+        #[cfg(feature = "test-utils")]
+        if let Some((inner, provider, model)) = &self.test_model {
+            return Ok(ResolvedModel {
+                provider,
+                model: model.clone(),
+                inner: inner.clone(),
+            });
+        }
         let provider = match self.config.provider.as_deref() {
             Some(requested) => {
                 if !PROVIDERS.iter().any(|(name, _, _)| *name == requested) {
@@ -666,7 +694,7 @@ impl AgentService {
     fn build_agent<M>(
         &self,
         model: M,
-        skills: &[String],
+        preamble: String,
         max_turns: usize,
         token_budget: u64,
     ) -> (Agent, RunBudget)
@@ -676,7 +704,7 @@ impl AgentService {
         let budget = RunBudget::new(token_budget, 16);
         let agent = AgentBuilder::new(model)
             .name("dsa-agent")
-            .preamble(self.preamble(skills))
+            .preamble(preamble)
             .tool(ListStrategiesTool {
                 packs: self.packs.clone(),
             })
@@ -715,7 +743,11 @@ impl AgentService {
         M: Into<DynModel<Completion>>,
     {
         let (max_turns, token_budget) = self.run_params(&request);
-        let (agent, budget) = self.build_agent(model, &request.skills, max_turns, token_budget);
+        let preamble = request
+            .preamble_override
+            .clone()
+            .unwrap_or_else(|| self.preamble(&request.skills));
+        let (agent, budget) = self.build_agent(model, preamble, max_turns, token_budget);
         let runner = agent
             .prompt(request.message)
             .history(request.history)
@@ -764,8 +796,11 @@ impl AgentService {
     {
         let (max_turns, token_budget) = self.run_params(&request);
         let service = self.clone();
-        let skills = request.skills.clone();
-        let (agent, budget) = self.build_agent(model, &skills, max_turns, token_budget);
+        let preamble = request
+            .preamble_override
+            .clone()
+            .unwrap_or_else(|| service.preamble(&request.skills));
+        let (agent, budget) = self.build_agent(model, preamble, max_turns, token_budget);
         let (tx, rx) = mpsc::channel(32);
         tokio::spawn(async move {
             let mut encoder = AgUiEncoder::new(request.thread_id.clone(), request.run_id.clone());
@@ -780,11 +815,7 @@ impl AgentService {
                     pack.display_name.clone()
                 }
             });
-            let stock_code = request
-                .history
-                .last()
-                .and_then(|_| None)
-                .or_else(|| extract_stock_code(&request.message));
+            let stock_code = extract_stock_code(&request.message);
             let runner = agent
                 .prompt(request.message.clone())
                 .history(request.history)

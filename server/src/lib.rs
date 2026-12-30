@@ -28,6 +28,8 @@ pub struct BuiltinRuntime {
     pub screening: Option<screening_core::ScreeningService>,
     pub llm: llm_core::LlmRegistry,
     pub usage: Option<usage_core::UsageService>,
+    #[cfg(feature = "agent-core")]
+    pub agent: Option<agent_core::AgentService>,
 }
 
 impl BuiltinRuntime {
@@ -361,6 +363,14 @@ pub fn register_builtin_plugins_with(
     let usage_sink: Arc<dyn llm_core::UsageSink> = Arc::new(usage_service.clone());
     let llm_registry = llm::register_llm_plugins(host, transport.clone(), Some(usage_sink));
     let llm_registry_for_runtime = llm_registry.clone();
+    #[cfg(feature = "agent-core")]
+    let agent_service = {
+        let agent = agent_core::AgentService::new(database.clone());
+        if let Err(error) = host.register(Box::new(agent.clone())) {
+            tracing::warn!(%error, "failed to register agent-core");
+        }
+        Some(agent)
+    };
     tracing::info!(
         feature_set = %features,
         providers = registry.ids().len(),
@@ -378,6 +388,8 @@ pub fn register_builtin_plugins_with(
         screening: Some(screening_service),
         llm: llm_registry_for_runtime,
         usage: Some(usage_service),
+        #[cfg(feature = "agent-core")]
+        agent: agent_service,
     }
 }
 
@@ -447,7 +459,11 @@ fn api_state(
         .map(|service| service.db.clone())
         .or_else(|| screening.as_ref().map(|service| service.database.clone()));
     if let Some(database) = database {
-        state.extensions.insert_arc(database);
+        state.extensions.insert_arc(database.clone());
+        #[cfg(feature = "agent-core")]
+        state
+            .extensions
+            .insert(agent_core::AgentService::new(database));
     }
     if let Some(registry) = market {
         state.extensions.insert_arc(registry);

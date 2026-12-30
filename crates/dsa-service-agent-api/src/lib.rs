@@ -1,8 +1,10 @@
-//! Agent chat API adapter over `llm-core`, the conversation tables and the
-//! strategy packs compiled into the workspace.
+//! Agent chat API over `agent-core` (Rig runtime, AG-UI 1.0 SSE stream, A2UI
+//! surfaces), the conversation tables and the embedded strategy packs.
 
 use std::sync::Arc;
 
+use agent_core::agui::sse_frame;
+use agent_core::{AgentService, StreamRequest};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -12,62 +14,22 @@ use axum::{Json, Router};
 use chrono::Utc;
 use dsa_service_api::{ApiError, ApiState};
 use dsa_service_storage::Database;
-use llm_core::{ChatMessage, ChatRequest as LlmChatRequest, LlmRegistry};
 use notify_core::service::{NotifyService, SendOptions};
 use notify_core::NotificationMessage;
+use rig_core::message::Message;
 use rusqlite::{params, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-const STRATEGY_YAMLS: &[&str] = &[
-    include_str!("../../../plugins/agent-strategies/strategies/bollinger_squeeze.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/bottom_volume.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/box_oscillation.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/bull_trend.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/chan_theory.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/dragon_head.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/emotion_cycle.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/event_driven.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/expectation_repricing.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/growth_quality.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/hot_theme.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/ma_golden_cross.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/momentum_quality.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/one_yang_three_yin.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/rsi_mean_reversion.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/shrink_pullback.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/turtle_donchian.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/vcp_breakout.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/volume_breakout.yaml"),
-    include_str!("../../../plugins/agent-strategies/strategies/wave_theory.yaml"),
-];
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct StrategyPack {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    display_name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    category: Option<String>,
-    #[serde(default)]
-    version: Option<String>,
+fn strategy_packs(state: &ApiState) -> Vec<agent_core::StrategyPack> {
+    state
+        .extension::<AgentService>()
+        .map(|service| service.strategies().to_vec())
+        .unwrap_or_else(agent_core::strategy_packs)
 }
 
-fn strategy_packs() -> Vec<StrategyPack> {
-    let mut packs: Vec<StrategyPack> = STRATEGY_YAMLS
-        .iter()
-        .filter_map(|source| serde_yaml::from_str::<StrategyPack>(source).ok())
-        .filter(|pack| !pack.name.trim().is_empty())
-        .collect();
-    packs.sort_by(|a, b| a.name.cmp(&b.name));
-    packs
-}
-
-fn default_skill_id(packs: &[StrategyPack]) -> String {
+fn default_skill_id(packs: &[agent_core::StrategyPack]) -> String {
     packs
         .iter()
         .find(|pack| pack.name == "bull_trend")
@@ -86,8 +48,20 @@ fn storage_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal_error(format!("storage: {error}"))
 }
 
-async fn skills(State(_state): State<Arc<ApiState>>) -> Json<Value> {
-    let packs = strategy_packs();
+fn agent_service(state: &ApiState) -> Result<AgentService, ApiError> {
+    let service = state
+        .extension::<AgentService>()
+        .map(|service| (*service).clone())
+        .ok_or_else(|| ApiError::service_unavailable("agent-core is not attached"))?;
+    let status = service.status();
+    if !status.available {
+        return Err(ApiError::service_unavailable(status.message));
+    }
+    Ok(service)
+}
+
+async fn skills(State(state): State<Arc<ApiState>>) -> Json<Value> {
+    let packs = strategy_packs(&state);
     let default = default_skill_id(&packs);
     let items: Vec<Value> = packs
         .iter()
@@ -104,8 +78,8 @@ async fn skills(State(_state): State<Arc<ApiState>>) -> Json<Value> {
     Json(json!({ "skills": items, "default_skill_id": default }))
 }
 
-async fn strategies(State(_state): State<Arc<ApiState>>) -> Json<Value> {
-    let packs = strategy_packs();
+async fn strategies(State(state): State<Arc<ApiState>>) -> Json<Value> {
+    let packs = strategy_packs(&state);
     let default = default_skill_id(&packs);
     let items: Vec<Value> = packs
         .iter()
@@ -280,14 +254,94 @@ async fn delete_session(
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
+struct AgUiMessage {
+    id: Option<String>,
+    role: String,
+    content: Value,
+}
+
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                part.as_str().map(str::to_owned).or_else(|| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
 struct ChatBody {
-    message: String,
+    message: Option<String>,
     session_id: Option<String>,
     session_generation: Option<String>,
     request_id: Option<String>,
     #[serde(alias = "strategies")]
     skills: Option<Vec<String>>,
     context: Option<Value>,
+    #[serde(rename = "threadId")]
+    thread_id: Option<String>,
+    #[serde(rename = "runId")]
+    run_id: Option<String>,
+    messages: Option<Vec<AgUiMessage>>,
+    #[serde(rename = "forwardedProps", alias = "forwarded_props")]
+    forwarded_props: Option<Value>,
+    state: Option<Value>,
+}
+
+impl ChatBody {
+    fn resolved_message(&self) -> String {
+        if let Some(messages) = &self.messages {
+            if let Some(last_user) = messages
+                .iter()
+                .rev()
+                .find(|message| message.role.eq_ignore_ascii_case("user"))
+            {
+                return content_text(&last_user.content).trim().to_owned();
+            }
+        }
+        self.message
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn resolved_session_id(&self) -> String {
+        self.session_id
+            .as_deref()
+            .or(self.thread_id.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string())
+    }
+
+    fn resolved_skills(&self) -> Option<Vec<String>> {
+        if let Some(skills) = &self.skills {
+            return Some(skills.clone());
+        }
+        self.forwarded_props
+            .as_ref()
+            .and_then(|props| props.get("skills"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+    }
 }
 
 fn session_state(
@@ -343,36 +397,27 @@ fn session_state(
     Ok((selected, 1, generation))
 }
 
-fn system_prompt(skills: &[String]) -> String {
-    let mut prompt = String::from(
-        "You are the DSA strategy research assistant. Answer in the user's language, \
-         stay grounded in supplied data, and never invent prices or filings.",
-    );
-    if !skills.is_empty() {
-        prompt.push_str(" Active skills: ");
-        prompt.push_str(&skills.join(", "));
-        prompt.push('.');
-    }
-    prompt
+struct PreparedChat {
+    session_id: String,
+    message: String,
+    skills: Vec<String>,
+    state_version: i64,
+    generation: String,
+    history: Vec<Message>,
 }
 
-async fn run_chat(state: Arc<ApiState>, request: ChatBody) -> Result<Value, ApiError> {
-    let message = request.message.trim().to_owned();
+fn prepare_chat(db: &Database, request: &ChatBody) -> Result<PreparedChat, ApiError> {
+    let message = request.resolved_message();
     if message.is_empty() {
         return Err(ApiError::bad_request_code(
             "validation_error",
             "message is required",
         ));
     }
-    let db = database(&state)?;
     let now = Utc::now().to_rfc3339();
-    let session_id = request
-        .session_id
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let session_id = request.resolved_session_id();
     let title: String = message.chars().take(60).collect();
-
+    let skills_input = request.resolved_skills();
     let (selected_skills, state_version, generation) = {
         let conn = db.connection().map_err(storage_error)?;
         conn.execute(
@@ -391,88 +436,87 @@ async fn run_chat(state: Arc<ApiState>, request: ChatBody) -> Result<Value, ApiE
             &conn,
             &session_id,
             request.session_generation.as_deref(),
-            request.skills.as_deref(),
+            skills_input.as_deref(),
             &now,
         )?
     };
+    let history = load_history(db, &session_id)?;
+    Ok(PreparedChat {
+        session_id,
+        message,
+        skills: selected_skills,
+        state_version,
+        generation,
+        history,
+    })
+}
 
-    let history: Vec<ChatMessage> = {
-        let conn = db.connection().map_err(storage_error)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT role, content FROM conversation_messages \
-                 WHERE session_id = ?1 ORDER BY id DESC LIMIT 20",
-            )
-            .map_err(storage_error)?;
-        let mut rows: Vec<(String, String)> = stmt
-            .query_map([&session_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(storage_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)?;
-        rows.reverse();
-        rows.into_iter()
-            .map(|(role, content)| match role.as_str() {
-                "assistant" => ChatMessage::assistant(content),
-                _ => ChatMessage::user(content),
-            })
-            .collect()
-    };
+/// Load conversation history, excluding the just-persisted user message.
+fn load_history(db: &Database, session_id: &str) -> Result<Vec<Message>, ApiError> {
+    let conn = db.connection().map_err(storage_error)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT role, content FROM conversation_messages \
+             WHERE session_id = ?1 AND id < (SELECT COALESCE(MAX(id), 0) FROM conversation_messages WHERE session_id = ?1) \
+             ORDER BY id DESC LIMIT 20",
+        )
+        .map_err(storage_error)?;
+    let mut rows: Vec<(String, String)> = stmt
+        .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(storage_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage_error)?;
+    rows.reverse();
+    Ok(rows
+        .into_iter()
+        .map(|(role, content)| match role.as_str() {
+            "assistant" => Message::assistant(content),
+            _ => Message::user(content),
+        })
+        .collect())
+}
 
-    let mut messages = vec![ChatMessage::system(system_prompt(&selected_skills))];
-    messages.extend(history);
-    let llm_request = LlmChatRequest {
-        messages,
-        temperature: Some(0.3),
-        max_tokens: Some(1200),
-        call_type: Some("agent".into()),
-        session_id: Some(session_id.clone()),
-        ..Default::default()
-    };
+fn persist_assistant(db: &Database, session_id: &str, content: &str) -> Result<(), ApiError> {
+    let conn = db.connection().map_err(storage_error)?;
+    let completed_at = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO conversation_messages(session_id, role, content, created_at) \
+         VALUES (?1, 'assistant', ?2, ?3)",
+        params![session_id, content, completed_at],
+    )
+    .map_err(storage_error)?;
+    conn.execute(
+        "UPDATE conversation_sessions SET updated_at = ?1 WHERE id = ?2",
+        params![completed_at, session_id],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
 
-    let (success, content, error) = match state.extension::<LlmRegistry>() {
-        Some(registry) => {
-            let registry = (*registry).clone();
-            let request_for_llm = llm_request.clone();
-            match tokio::task::spawn_blocking(move || registry.chat(None, &request_for_llm)).await
-            {
-                Ok(Ok(response)) => (true, response.content, None),
-                Ok(Err(err)) => (false, String::new(), Some(err.to_string())),
-                Err(err) => (false, String::new(), Some(err.to_string())),
-            }
+async fn run_chat(state: Arc<ApiState>, request: ChatBody) -> Result<Value, ApiError> {
+    let service = agent_service(&state)?;
+    let db = database(&state)?;
+    let prepared = prepare_chat(&db, &request)?;
+    let mut stream_request = StreamRequest::new(prepared.session_id.clone(), prepared.message.clone());
+    stream_request.history = prepared.history;
+    stream_request.skills = prepared.skills.clone();
+    let (success, content, error, total_steps) = match service.run(stream_request).await {
+        Ok(outcome) => {
+            persist_assistant(&db, &prepared.session_id, &outcome.content)?;
+            (true, outcome.content, None, outcome.total_steps)
         }
-        None => (
-            false,
-            String::new(),
-            Some("llm_not_configured: llm registry is not attached".to_owned()),
-        ),
+        Err(err) => (false, String::new(), Some(err.to_string()), 0),
     };
-
-    if success {
-        let conn = db.connection().map_err(storage_error)?;
-        let completed_at = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO conversation_messages(session_id, role, content, created_at) \
-             VALUES (?1, 'assistant', ?2, ?3)",
-            params![session_id, content, completed_at],
-        )
-        .map_err(storage_error)?;
-        conn.execute(
-            "UPDATE conversation_sessions SET updated_at = ?1 WHERE id = ?2",
-            params![completed_at, session_id],
-        )
-        .map_err(storage_error)?;
-    }
-
     Ok(json!({
         "success": success,
         "content": content,
-        "session_id": session_id,
+        "session_id": prepared.session_id,
         "error": error,
-        "total_steps": if success { 1 } else { 0 },
+        "total_steps": total_steps,
         "active_stock_context": null,
-        "session_state_version": state_version,
-        "session_generation": generation,
-        "session_state": { "selected_skill_ids": selected_skills },
+        "session_state_version": prepared.state_version,
+        "session_generation": prepared.generation,
+        "session_state": { "selected_skill_ids": prepared.skills },
     }))
 }
 
@@ -487,44 +531,58 @@ async fn chat_stream(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<ChatBody>,
 ) -> Result<Response, ApiError> {
-    let request_id = request
-        .request_id
-        .clone()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let result = run_chat(state, request).await?;
-    let session_id = result["session_id"].as_str().unwrap_or_default().to_owned();
-    let accepted = json!({
-        "type": "accepted",
-        "backend": "llm-core",
-        "request_id": request_id,
-        "session_id": session_id,
-        "active_stock_context": result["active_stock_context"],
-        "session_state_version": result["session_state_version"],
-        "session_generation": result["session_generation"],
-        "session_state": result["session_state"],
+    let service = agent_service(&state)?;
+    let db = database(&state)?;
+    let prepared = prepare_chat(&db, &request)?;
+    let mut stream_request = StreamRequest::new(prepared.session_id.clone(), prepared.message.clone());
+    stream_request.history = prepared.history;
+    stream_request.skills = prepared.skills.clone();
+    if let Some(run_id) = request
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        stream_request.run_id = run_id.to_owned();
+    }
+    let mut core_rx = service
+        .stream(stream_request)
+        .map_err(|err| ApiError::service_unavailable(err.to_string()))?;
+
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(32);
+    let session_id = prepared.session_id.clone();
+    tokio::spawn(async move {
+        let mut content = String::new();
+        while let Some(event) = core_rx.recv().await {
+            let kind = event["type"].as_str().unwrap_or_default();
+            if kind == "TEXT_MESSAGE_CONTENT" {
+                if let Some(delta) = event["delta"].as_str() {
+                    content.push_str(delta);
+                }
+            }
+            let frame = sse_frame(&event);
+            let terminal = kind == "RUN_FINISHED" || kind == "RUN_ERROR";
+            if out_tx.send(Ok(frame)).await.is_err() {
+                break;
+            }
+            if kind == "RUN_FINISHED" {
+                let _ = persist_assistant(&db, &session_id, &content);
+                break;
+            }
+            if terminal {
+                break;
+            }
+        }
     });
-    let done = json!({
-        "type": "done",
-        "success": result["success"],
-        "content": result["content"],
-        "error": result["error"],
-        "error_code": if result["success"].as_bool() == Some(true) { Value::Null } else { json!("llm_error") },
-        "total_steps": result["total_steps"],
-        "session_id": session_id,
-        "backend": "llm-core",
-        "request_id": request_id,
+    let stream = futures_util::stream::unfold(out_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
     });
-    let body = format!(
-        "data: {}\n\ndata: {}\n\n",
-        serde_json::to_string(&accepted).unwrap_or_default(),
-        serde_json::to_string(&done).unwrap_or_default()
-    );
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
         .header("x-accel-buffering", "no")
-        .body(Body::from(body))
+        .body(Body::from_stream(stream))
         .map_err(|error| ApiError::internal_error(error.to_string()))
 }
 
@@ -608,22 +666,7 @@ async fn research(
             "question is required",
         ));
     }
-    let Some(registry) = state.extension::<LlmRegistry>().map(|r| (*r).clone()) else {
-        return Err(ApiError::bad_request_code(
-            "llm_not_configured",
-            "llm registry is not attached",
-        ));
-    };
-    let available = registry
-        .descriptors()
-        .iter()
-        .any(|provider| provider.enabled && provider.configured);
-    if !available {
-        return Err(ApiError::bad_request_code(
-            "llm_not_configured",
-            "no enabled and configured LLM provider",
-        ));
-    }
+    let service = agent_service(&state)?;
     let prompt = match request
         .stock_code
         .as_deref()
@@ -633,34 +676,20 @@ async fn research(
         Some(code) => format!("[Stock: {code}] {question}"),
         None => question,
     };
-    let llm_request = LlmChatRequest {
-        messages: vec![
-            ChatMessage::system(
-                "You are a deep research analyst. Produce a structured report with \
-                 thesis, catalysts, risks and invalidation levels.",
-            ),
-            ChatMessage::user(prompt),
-        ],
-        temperature: Some(0.2),
-        max_tokens: Some(2000),
-        call_type: Some("agent".into()),
-        ..Default::default()
-    };
-    let outcome = tokio::task::spawn_blocking(move || registry.chat(None, &llm_request)).await;
-    match outcome {
-        Ok(Ok(response)) => Ok(Json(json!({
+    let mut stream_request = StreamRequest::new(Uuid::new_v4().to_string(), prompt);
+    stream_request.preamble_override = Some(
+        "You are a deep research analyst. Produce a structured report with \
+         thesis, catalysts, risks and invalidation levels. Use the read-only tools \
+         when you need strategy details or cached quotes."
+            .to_owned(),
+    );
+    match service.run(stream_request).await {
+        Ok(outcome) => Ok(Json(json!({
             "success": true,
-            "content": response.content,
+            "content": outcome.content,
             "sources": [],
-            "token_usage": response.usage.total_tokens,
+            "token_usage": outcome.total_tokens,
             "error": null,
-        }))),
-        Ok(Err(err)) => Ok(Json(json!({
-            "success": false,
-            "content": "",
-            "sources": [],
-            "token_usage": 0,
-            "error": err.to_string(),
         }))),
         Err(err) => Ok(Json(json!({
             "success": false,
@@ -690,6 +719,8 @@ pub fn routes() -> Router<Arc<ApiState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_core::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
+    use agent_core::{AgentConfig, AgentService};
     use axum::http::Request;
     use dsa_plugin_host::PluginHost;
     use dsa_service_api::{router_with, AuthState, DesktopProof};
@@ -698,7 +729,7 @@ mod tests {
     use std::sync::RwLock;
     use tower::ServiceExt;
 
-    fn state() -> Arc<ApiState> {
+    fn base_state() -> (Arc<ApiState>, Arc<Database>) {
         let db = Arc::new(Database::in_memory().unwrap());
         db.migrate().unwrap();
         let state = ApiState::new(
@@ -707,7 +738,33 @@ mod tests {
             Arc::new(AuthState::disabled()),
             Arc::new(DesktopProof::disabled()),
         );
+        state.extensions.insert_arc(db.clone());
+        (Arc::new(state), db)
+    }
+
+    fn state() -> Arc<ApiState> {
+        base_state().0
+    }
+
+    fn state_with_model(db: Arc<Database>, model: MockCompletionModel) -> Arc<ApiState> {
+        let state = ApiState::new(
+            Arc::new(PluginHost::new()),
+            Arc::new(RwLock::new(UiRegistry::default())),
+            Arc::new(AuthState::disabled()),
+            Arc::new(DesktopProof::disabled()),
+        );
         state.extensions.insert_arc(db);
+        let service = AgentService::with_config(
+            state.extension::<Database>().unwrap(),
+            AgentConfig {
+                provider: None,
+                model: None,
+                max_turns: 4,
+                token_budget: 10_000,
+            },
+        )
+        .with_test_model(model, "mock", "mock-model");
+        state.extensions.insert(service);
         Arc::new(state)
     }
 
@@ -733,6 +790,23 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
+    async fn post_stream(state: Arc<ApiState>, body: Value) -> (StatusCode, String) {
+        let response = router_with(state, routes())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/agent/chat/stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
     #[tokio::test]
     async fn skills_and_strategies_expose_embedded_packs() {
         let state = state();
@@ -747,7 +821,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_persists_session_and_messages_without_llm() {
+    async fn chat_returns_503_without_agent_service() {
         let state = state();
         let (status, response) = call(
             state.clone(),
@@ -756,31 +830,91 @@ mod tests {
             Some(json!({"message": "hello", "skills": ["bull_trend"]})),
         )
         .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+        assert_eq!(response["error"], "service_unavailable");
+        let (status, response) =
+            post_stream(state, json!({"message": "hi"})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_emits_agui_events_and_persists_messages() {
+        let (_, db) = base_state();
+        let model = MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("多头"),
+            MockStreamEvent::text("趋势"),
+            MockStreamEvent::final_response_with_total_tokens(30),
+        ]]);
+        let state = state_with_model(db.clone(), model);
+        let (status, text) = post_stream(
+            state.clone(),
+            json!({"message": "分析 600519", "skills": ["bull_trend"], "session_id": "sess-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let events: Vec<Value> = text
+            .split("\n\n")
+            .filter_map(|frame| frame.trim().strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds.first().copied(), Some("RUN_STARTED"));
+        assert_eq!(kinds.last().copied(), Some("RUN_FINISHED"));
+        assert!(kinds.contains(&"TEXT_MESSAGE_START"));
+        assert!(kinds.contains(&"TEXT_MESSAGE_CONTENT"));
+        assert!(kinds.contains(&"TEXT_MESSAGE_END"));
+        assert!(kinds.contains(&"ACTIVITY_SNAPSHOT"));
+        let snapshot = events.iter().find(|e| e["type"] == "ACTIVITY_SNAPSHOT").unwrap();
+        assert_eq!(snapshot["activityType"], "a2ui");
+        agent_core::a2ui::validate_surface_message(&snapshot["content"]).expect("valid A2UI");
+
+        let (status, detail) =
+            call(state, "GET", "/api/v1/agent/chat/sessions/sess-1", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let messages = detail["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"], "多头趋势");
+    }
+
+    #[tokio::test]
+    async fn chat_returns_legacy_json_shape_and_handles_agui_request() {
+        let (_, db) = base_state();
+        let model = MockCompletionModel::from_turns([MockTurn::text("answer")]);
+        let state = state_with_model(db, model);
+        let (status, response) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/chat",
+            Some(json!({
+                "threadId": "thread-9",
+                "runId": "run-9",
+                "messages": [{"id": "m1", "role": "user", "content": "hello"}],
+                "forwardedProps": {"skills": ["bull_trend"]}
+            })),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{response}");
-        assert_eq!(response["success"], false);
-        let session_id = response["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(response["success"], true);
+        assert_eq!(response["content"], "answer");
+        assert_eq!(response["session_id"], "thread-9");
+        assert!(response["total_steps"].as_u64().unwrap() >= 1);
+        assert_eq!(response["session_state"]["selected_skill_ids"][0], "bull_trend");
 
         let (status, sessions) =
             call(state.clone(), "GET", "/api/v1/agent/chat/sessions", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
-        assert_eq!(sessions["sessions"][0]["message_count"], 1);
-
-        let (status, detail) = call(
-            state.clone(),
-            "GET",
-            &format!("/api/v1/agent/chat/sessions/{session_id}"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(detail["messages"][0]["role"], "user");
-        assert_eq!(detail["session_state"]["selected_skill_ids"][0], "bull_trend");
+        assert_eq!(sessions["sessions"][0]["message_count"], 2);
 
         let (status, deleted) = call(
             state.clone(),
             "DELETE",
-            &format!("/api/v1/agent/chat/sessions/{session_id}"),
+            "/api/v1/agent/chat/sessions/thread-9",
             None,
         )
         .await;
@@ -789,36 +923,11 @@ mod tests {
         let (status, _) = call(
             state,
             "GET",
-            &format!("/api/v1/agent/chat/sessions/{session_id}"),
+            "/api/v1/agent/chat/sessions/thread-9",
             None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn chat_stream_returns_sse_events() {
-        let state = state();
-        let response = router_with(state, routes())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/agent/chat/stream")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({"message": "hi"}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "text/event-stream"
-        );
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(text.contains("\"type\":\"accepted\""));
-        assert!(text.contains("\"type\":\"done\""));
     }
 
     #[tokio::test]

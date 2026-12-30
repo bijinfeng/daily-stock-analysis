@@ -748,6 +748,7 @@ dependencies = [
 name = "dsa-server"
 version = "0.1.0"
 dependencies = [
+ "agent-core",
  "alert-core",
  "analysis-core",
  "axum",
@@ -852,19 +853,20 @@ dependencies = [
 name = "dsa-service-agent-api"
 version = "0.1.0"
 dependencies = [
+ "agent-core",
  "axum",
  "chrono",
  "dsa-plugin-host",
  "dsa-service-api",
  "dsa-service-storage",
  "dsa-ui-api",
+ "futures-util",
  "http-body-util",
- "llm-core",
  "notify-core",
+ "rig-core",
  "rusqlite",
  "serde",
  "serde_json",
- "serde_yaml",
  "tokio",
  "tower",
  "uuid",

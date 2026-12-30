@@ -66,6 +66,7 @@ standard = [
   "market-efinance",
   "market-yfinance",
   "market-tickflow",
+  "agent-core",
 ]
 full = [
   "standard",
@@ -135,6 +136,7 @@ llm-vertex = ["dep:llm-vertex"]
 llm-volcengine = ["dep:llm-volcengine"]
 llm-x6ai = ["dep:llm-x6ai"]
 llm-zhipu = ["dep:llm-zhipu"]
+agent-core = ["dep:agent-core"]
 
 [dependencies]
 axum.workspace = true
@@ -182,6 +184,7 @@ notify-pushover = { path = "../plugins/notify-pushover", optional = true }
 notify-pushplus = { path = "../plugins/notify-pushplus", optional = true }
 notify-serverchan3 = { path = "../plugins/notify-serverchan3", optional = true }
 llm-core = { path = "../plugins/llm-core" }
+agent-core = { path = "../plugins/agent-core", optional = true }
 usage-core = { path = "../plugins/usage-core" }
 llm-aihubmix = { path = "../plugins/llm-aihubmix", optional = true }
 llm-anspire = { path = "../plugins/llm-anspire", optional = true }

@@ -20,5 +20,8 @@ serde_yaml = "0.9.34"
 tokio.workspace = true
 uuid.workspace = true
 
+[features]
+test-utils = ["rig-agent/test-utils", "rig-core/test-utils"]
+
 [dev-dependencies]
 rig-agent = { workspace = true, features = ["test-utils"] }
