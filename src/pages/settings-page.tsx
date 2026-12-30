@@ -43,11 +43,27 @@ import {
   type SelectItem,
 } from "nsh-ui";
 import {
+  applyLegacyImport,
+  errorMessage,
+  fetchAgentModels,
+  fetchAgentStatus,
   fetchAuthStatus,
   fetchHealth,
+  fetchNotifyChannels,
   fetchPlugins,
   isServiceUnavailable,
+  scanLegacyImport,
+  testNotifyChannel,
+  validateLegacyImport,
+  type AgentModel,
+  type AgentStatus,
   type Health,
+  type LegacyImportApplyResult,
+  type LegacyImportItem,
+  type LegacyImportScan,
+  type LegacyImportValidateResult,
+  type NotifyChannelInfo,
+  type NotifyTestResult,
   type PluginStatus,
 } from "../api";
 import { fmtDateTime, pluginFailureMessage, pluginStateLabel } from "../format";
@@ -70,7 +86,6 @@ type SettingsSection =
   | "legacy-import"
   | "about";
 
-const PLACEHOLDER_MESSAGE = "尚未接入（后续阶段提供）";
 // 960px 的窗口减去左侧主导航后只剩约 736px，设置页在这一档改用横向 Tabs。
 const NARROW_WIDTH = 1100;
 
@@ -541,28 +556,764 @@ function AppearancePanel() {
   );
 }
 
-function PlaceholderPanel(props: { title: string; description: string; icon: string }) {
+function NotificationsPanel() {
+  const refreshTick = signal(0);
+  const channels = resource(refreshTick, async (_tick, { signal: abort }) =>
+    fetchNotifyChannels(abort),
+  );
+  const title = signal("通知测试");
+  const content = signal("这是一条来自 Daily Stock Analysis 的测试通知。");
+  const testing = signal<string | null>(null);
+  const result = signal<{
+    channel: string;
+    ok: boolean;
+    summary: string;
+    details: string[];
+  } | null>(null);
+
+  const rows = () => channels()?.channels ?? [];
+
+  const describeResult = (channel: string, response: NotifyTestResult) => {
+    const attempts = response.attempts ?? [];
+    const details = attempts.map((attempt) => {
+      if (attempt.success) return `${attempt.channel} · 已投递`;
+      const code = attempt.error_code ? ` (${attempt.error_code})` : "";
+      const diagnostics = attempt.diagnostics ? ` · ${attempt.diagnostics}` : "";
+      return `${attempt.channel} · 失败${code}${diagnostics}`;
+    });
+    const delivered = Boolean(response.delivered);
+    const suppressed = response.suppressed ?? null;
+    const summary = delivered
+      ? "测试通知已投递"
+      : suppressed
+        ? `测试通知已抑制：${suppressed}`
+        : attempts.length > 0
+          ? "测试通知投递失败"
+          : "测试通知未投递";
+    return { channel, ok: delivered, summary, details };
+  };
+
+  const sendTest = async (channel: NotifyChannelInfo) => {
+    if (testing()) return;
+    testing.set(channel.id);
+    result.set(null);
+    try {
+      const response = await testNotifyChannel({
+        channel: channel.id,
+        title: title().trim() || undefined,
+        content: content().trim() || undefined,
+      });
+      result.set(describeResult(channel.id, response));
+    } catch (err) {
+      result.set({
+        channel: channel.id,
+        ok: false,
+        summary: isServiceUnavailable(err) ? "通知服务不可用（HTTP 503）" : "测试通知请求失败",
+        details: [errorMessage(err)],
+      });
+    } finally {
+      testing.set(null);
+    }
+  };
+
   return (
     <View class="gap-4">
-      <SectionHeading title={props.title} description={props.description} badge={<Badge variant="secondary">阶段 4/5</Badge>} />
-      <Alert variant="info" icon="info">
-        <AlertTitle>{PLACEHOLDER_MESSAGE}</AlertTitle>
-        <AlertDescription>
-          相关后端接口将在后续阶段接入；在此之前本页不读取、不写入、也不伪造任何配置数据。
-        </AlertDescription>
-      </Alert>
-      <Empty class="border border-dashed border-border">
-        <EmptyHeader>
-          <EmptyMedia variant="icon">
-            <Icon icon={props.icon} size={20} class="text-muted-foreground" />
-          </EmptyMedia>
-          <EmptyTitle>{PLACEHOLDER_MESSAGE}</EmptyTitle>
-          <EmptyDescription>{props.description}</EmptyDescription>
-        </EmptyHeader>
-      </Empty>
+      <SectionHeading
+        title="通知渠道"
+        description="查看已注册的通知渠道与配置状态，并向指定渠道发送测试通知。"
+        badge={<Badge variant="secondary">notify-core</Badge>}
+      />
+
+      <If when={channels.error()}>
+        <If when={isServiceUnavailable(channels.error())}>
+          <DisabledAlert title="通知渠道不可用" onRetry={() => channels.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(channels.error())}>
+          <ErrorAlert
+            title="无法加载通知渠道"
+            error={channels.error()}
+            onRetry={() => channels.refetch()}
+          />
+        </If>
+      </If>
+      <If when={channels.loading() && !channels()}>
+        <LoadingCard rows={3} label="正在加载通知渠道" />
+      </If>
+
+      <If when={channels()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <Text class="text-sm font-medium text-foreground">测试消息内容</Text>
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[220px] flex-1">
+              <FieldLabel>
+                <Text>标题</Text>
+              </FieldLabel>
+              <Input
+                value={title()}
+                onChange={({ value }) => title.set(value)}
+                placeholder="通知测试"
+                accessibilityLabel="测试通知标题"
+              />
+            </Field>
+            <Field class="min-w-[260px] flex-[1.5]">
+              <FieldLabel>
+                <Text>正文</Text>
+              </FieldLabel>
+              <Input
+                value={content()}
+                onChange={({ value }) => content.set(value)}
+                placeholder="测试通知正文"
+                accessibilityLabel="测试通知内容"
+              />
+            </Field>
+          </View>
+        </View>
+
+        <If when={result()}>
+          <Alert
+            variant={result()!.ok ? "success" : "destructive"}
+            icon={result()!.ok ? "check" : "triangle-alert"}
+          >
+            <AlertTitle>
+              {result()!.channel} · {result()!.summary}
+            </AlertTitle>
+            <AlertDescription>
+              {result()!.details.length > 0
+                ? result()!.details.join("；")
+                : "服务端未返回渠道尝试明细。"}
+            </AlertDescription>
+          </Alert>
+        </If>
+
+        <If when={rows().length === 0}>
+          <Empty class="border border-dashed border-border">
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <Icon icon={Bell} size={20} class="text-muted-foreground" />
+              </EmptyMedia>
+              <EmptyTitle>暂无通知渠道</EmptyTitle>
+              <EmptyDescription>宿主尚未注册任何通知渠道插件。</EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>
+              <Button
+                variant="outline"
+                size="sm"
+                onPress={() => channels.refetch()}
+                accessibilityLabel="重新加载通知渠道"
+              >
+                <Icon icon={RefreshCw} size={14} class="text-current" />
+                <Text class="text-sm text-current">重新加载</Text>
+              </Button>
+            </EmptyContent>
+          </Empty>
+        </If>
+        <If when={rows().length > 0}>
+          <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+            <Each of={rows()} key={(item) => item.id}>
+              {(item) => (
+                <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 last:border-b-0">
+                  <View class="min-w-[180px] flex-1 gap-0.5">
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Text class="truncate text-sm font-medium text-foreground">
+                        {item().display_name || item().id}
+                      </Text>
+                      <Badge variant={item().configured ? "success" : "secondary"} presentation="dot">
+                        {item().configured ? "已配置" : "未配置"}
+                      </Badge>
+                    </View>
+                    <Text class="truncate font-mono text-xs text-muted-foreground">{item().id}</Text>
+                  </View>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onPress={() => sendTest(item())}
+                    loading={testing() === item().id}
+                    disabled={testing() !== null && testing() !== item().id}
+                    accessibilityLabel={`发送测试 ${item().id}`}
+                  >
+                    <Text class="text-sm text-current">发送测试</Text>
+                  </Button>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+      </If>
     </View>
   );
 }
+
+function ModelRow(props: { model: AgentModel }) {
+  const model = () => props.model;
+  return (
+    <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 last:border-b-0">
+      <View class="min-w-[200px] flex-1 gap-0.5">
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Text class="truncate text-sm font-medium text-foreground">{model().model}</Text>
+          <Badge variant="secondary">{model().provider}</Badge>
+          <If when={model().is_primary}>
+            <Badge variant="success" presentation="dot">主模型</Badge>
+          </If>
+          <If when={model().is_fallback}>
+            <Badge variant="info" presentation="dot">备用</Badge>
+          </If>
+        </View>
+        <Text class="truncate font-mono text-xs text-muted-foreground">
+          {model().deployment_id} · {model().source}
+        </Text>
+        <If when={model().api_base}>
+          <Text class="truncate font-mono text-xs text-muted-foreground">{model().api_base}</Text>
+        </If>
+      </View>
+    </View>
+  );
+}
+
+function DataSourceRow(props: { plugin: PluginStatus }) {
+  const plugin = () => props.plugin;
+  const failure = () => pluginFailureMessage(props.plugin.state);
+  const providers = () => plugin().providers ?? [];
+  return (
+    <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 last:border-b-0">
+      <View class="min-w-[200px] flex-1 gap-0.5">
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Text class="truncate text-sm font-medium text-foreground">{plugin().name || plugin().id}</Text>
+          <Badge variant="secondary">v{plugin().version || "—"}</Badge>
+          <Badge variant={pluginStateTone(plugin())} presentation="dot">
+            {pluginStateLabel(plugin().state)}
+          </Badge>
+          <Badge variant={plugin().enabled ? "success" : "secondary"}>
+            {plugin().enabled ? "启用" : "禁用"}
+          </Badge>
+        </View>
+        <Text class="truncate font-mono text-xs text-muted-foreground">{plugin().id}</Text>
+        <If when={providers().length > 0}>
+          <View class="flex-row flex-wrap items-center gap-1 pt-0.5">
+            <Each of={providers()} key={(item) => item}>
+              {(item) => <Badge variant="outline">{item()}</Badge>}
+            </Each>
+          </View>
+        </If>
+        <If when={failure()}>
+          <Text class="text-xs text-destructive">{failure() ?? ""}</Text>
+        </If>
+      </View>
+    </View>
+  );
+}
+
+function IntegrationsPanel() {
+  const refreshTick = signal(0);
+  const status = resource(refreshTick, async (_tick, { signal: abort }) =>
+    fetchAgentStatus(abort),
+  );
+  const models = resource(refreshTick, async (_tick, { signal: abort }) =>
+    fetchAgentModels(abort),
+  );
+  const plugins = resource(refreshTick, async (_tick, { signal: abort }) => fetchPlugins(abort));
+
+  const modelRows = () => models()?.models ?? [];
+  const dataSources = () =>
+    (plugins()?.statuses ?? []).filter(
+      (plugin) =>
+        plugin.id.startsWith("market") ||
+        (plugin.providers ?? []).some((provider) => provider.startsWith("market")),
+    );
+
+  return (
+    <View class="gap-4">
+      <SectionHeading
+        title="LLM 与数据源"
+        description="查看 LLM 后端状态、可用模型与行情数据源插件状态。"
+        badge={<Badge variant="secondary">只读</Badge>}
+      />
+
+      <View class="gap-2">
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+            LLM 后端
+          </Text>
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={() => refreshTick.set(refreshTick() + 1)}
+            loading={status.loading() || models.loading() || plugins.loading()}
+            accessibilityLabel="刷新模型与数据源"
+          >
+            <Icon icon={RefreshCw} size={14} class="text-current" />
+            <Text class="text-sm text-current">刷新</Text>
+          </Button>
+        </View>
+        <If when={status.error()}>
+          <If when={isServiceUnavailable(status.error())}>
+            <DisabledAlert
+              title="LLM 服务不可用"
+              onRetry={() => status.refetch()}
+            />
+          </If>
+          <If when={!isServiceUnavailable(status.error())}>
+            <ErrorAlert
+              title="无法加载 LLM 状态"
+              error={status.error()}
+              onRetry={() => status.refetch()}
+            />
+          </If>
+        </If>
+        <If when={status.loading() && !status()}>
+          <LoadingCard rows={1} label="正在加载 LLM 状态" />
+        </If>
+        <If when={status()}>
+          <View class="flex-row flex-wrap items-center justify-between gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+            <View class="min-w-[180px] flex-1 gap-1">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Text class="text-sm font-medium text-foreground">
+                  {status()!.backend || "llm-core"}
+                </Text>
+                <Badge variant={status()!.available ? "success" : "warning"} presentation="dot">
+                  {status()!.available ? "可用" : "未就绪"}
+                </Badge>
+                <If when={status()!.version}>
+                  <Badge variant="secondary">v{status()!.version}</Badge>
+                </If>
+              </View>
+              <Text class="text-xs text-muted-foreground">{status()!.message || "—"}</Text>
+              <If when={status()!.error_code}>
+                <Text class="font-mono text-xs text-warning">{status()!.error_code}</Text>
+              </If>
+            </View>
+          </View>
+        </If>
+      </View>
+
+      <If when={models.error()}>
+        <If when={isServiceUnavailable(models.error())}>
+          <DisabledAlert title="模型列表不可用" onRetry={() => models.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(models.error())}>
+          <ErrorAlert
+            title="无法加载 LLM 模型"
+            error={models.error()}
+            onRetry={() => models.refetch()}
+          />
+        </If>
+      </If>
+      <If when={models.loading() && !models()}>
+        <LoadingCard rows={2} label="正在加载 LLM 模型" />
+      </If>
+      <If when={models() && !models.error()}>
+        <View class="gap-2">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+              可用模型
+            </Text>
+            <Badge variant="secondary">{modelRows().length} 个模型</Badge>
+          </View>
+          <If when={modelRows().length === 0}>
+            <Empty class="border border-dashed border-border">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Icon icon={Database} size={20} class="text-muted-foreground" />
+                </EmptyMedia>
+                <EmptyTitle>暂无 LLM 模型</EmptyTitle>
+                <EmptyDescription>服务端尚未配置任何 LLM Provider 或模型。</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          </If>
+          <If when={modelRows().length > 0}>
+            <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+              <Each of={modelRows()} key={(item) => item.deployment_id}>
+                {(item) => <ModelRow model={item()} />}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </If>
+
+      <If when={plugins.error()}>
+        <If when={isServiceUnavailable(plugins.error())}>
+          <DisabledAlert title="数据源插件不可用" onRetry={() => plugins.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(plugins.error())}>
+          <ErrorAlert
+            title="无法加载数据源插件"
+            error={plugins.error()}
+            onRetry={() => plugins.refetch()}
+          />
+        </If>
+      </If>
+      <If when={plugins.loading() && !plugins()}>
+        <LoadingCard rows={3} label="正在加载数据源插件" />
+      </If>
+      <If when={plugins() && !plugins.error()}>
+        <View class="gap-2">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+              数据源插件
+            </Text>
+            <Badge variant="secondary">{dataSources().length} 个插件</Badge>
+          </View>
+          <If when={dataSources().length === 0}>
+            <Empty class="border border-dashed border-border">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Icon icon={Server} size={20} class="text-muted-foreground" />
+                </EmptyMedia>
+                <EmptyTitle>暂无数据源插件</EmptyTitle>
+                <EmptyDescription>宿主尚未上报任何 market-* 行情或资讯插件。</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          </If>
+          <If when={dataSources().length > 0}>
+            <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+              <Each of={dataSources()} key={(item) => item.id}>
+                {(item) => <DataSourceRow plugin={item()} />}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function LegacyItemRow(props: { item: LegacyImportItem }) {
+  const item = () => props.item;
+  const details = () => item().details ?? [];
+  return (
+    <View class="gap-1.5 border-b border-border px-4 py-3 last:border-b-0">
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <View class="min-w-[160px] flex-row flex-wrap items-center gap-2">
+          <Badge variant="secondary">{item().kind}</Badge>
+          <Text class="truncate text-sm font-medium text-foreground">{item().summary}</Text>
+        </View>
+        <Badge variant={item().found ? "success" : "secondary"} presentation="dot">
+          {item().found ? "已发现" : "未发现"}
+        </Badge>
+      </View>
+      <Text class="truncate font-mono text-xs text-muted-foreground">{item().path}</Text>
+      <If when={details().length > 0}>
+        <View class="gap-0.5">
+          <Each of={details()} key={(line, index) => `${index}-${line}`}>
+            {(line) => <Text class="text-xs text-muted-foreground">· {line()}</Text>}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function formatImportValue(value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function importEntries(value: Record<string, unknown> | null | undefined): { key: string; value: string }[] {
+  return Object.entries(value ?? {}).map(([key, entry]) => ({
+    key,
+    value: formatImportValue(entry),
+  }));
+}
+
+function LegacyImportPanel() {
+  const path = signal("");
+  const scanning = signal(false);
+  const validating = signal(false);
+  const applying = signal(false);
+  const scanResult = signal<LegacyImportScan | null>(null);
+  const scanError = signal<unknown>(null);
+  const validateResult = signal<LegacyImportValidateResult | null>(null);
+  const validateError = signal<unknown>(null);
+  const applyResult = signal<LegacyImportApplyResult | null>(null);
+  const applyError = signal<unknown>(null);
+
+  const requestPath = () => path().trim() || undefined;
+  const scanItems = () => scanResult()?.items ?? [];
+  const valid = () => validateResult()?.valid === true;
+  const importedRows = () => importEntries(applyResult()?.imported);
+  const willImportRows = () => importEntries(validateResult()?.will_import);
+  const issues = () => validateResult()?.issues ?? [];
+
+  const clearOutcome = () => {
+    applyResult.set(null);
+    applyError.set(null);
+  };
+
+  const doScan = async () => {
+    if (scanning()) return;
+    scanning.set(true);
+    scanError.set(null);
+    validateResult.set(null);
+    validateError.set(null);
+    clearOutcome();
+    try {
+      scanResult.set(await scanLegacyImport(requestPath()));
+    } catch (err) {
+      scanResult.set(null);
+      scanError.set(err);
+    } finally {
+      scanning.set(false);
+    }
+  };
+
+  const doValidate = async () => {
+    if (validating()) return;
+    validating.set(true);
+    validateError.set(null);
+    clearOutcome();
+    try {
+      validateResult.set(await validateLegacyImport({ path: requestPath() }));
+    } catch (err) {
+      validateResult.set(null);
+      validateError.set(err);
+    } finally {
+      validating.set(false);
+    }
+  };
+
+  const doApply = async () => {
+    if (applying() || !valid()) return;
+    applying.set(true);
+    applyError.set(null);
+    applyResult.set(null);
+    try {
+      applyResult.set(await applyLegacyImport({ path: requestPath(), confirm: true }));
+    } catch (err) {
+      applyError.set(err);
+    } finally {
+      applying.set(false);
+    }
+  };
+
+  const busy = () => scanning() || validating() || applying();
+
+  return (
+    <View class="gap-4">
+      <SectionHeading
+        title="旧数据导入"
+        description="从旧版 Python 工作区扫描、校验并导入自选、设置、策略与登录配置。"
+        badge={<Badge variant="secondary">legacy-import</Badge>}
+      />
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Field class="min-w-[260px] flex-1">
+          <FieldLabel>
+            <Text>旧版工作区路径</Text>
+          </FieldLabel>
+          <Input
+            value={path()}
+            onChange={({ value }) => path.set(value)}
+            placeholder="留空使用服务端默认路径"
+            accessibilityLabel="旧版工作区路径"
+            cleanable={true}
+          />
+          <FieldDescription>
+            可填写旧版项目的根目录或 .env 文件路径；留空时由服务端探测默认位置。
+          </FieldDescription>
+        </Field>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            onPress={doScan}
+            loading={scanning()}
+            disabled={validating() || applying()}
+            accessibilityLabel="扫描旧数据"
+          >
+            <Icon icon={Search} size={16} class="text-current" />
+            <Text class="text-sm text-current">扫描</Text>
+          </Button>
+          <Button
+            variant="outline"
+            onPress={doValidate}
+            loading={validating()}
+            disabled={!scanResult() || scanning() || applying()}
+            accessibilityLabel="校验旧数据导入"
+          >
+            <Text class="text-sm text-current">校验</Text>
+          </Button>
+          <Button
+            onPress={doApply}
+            loading={applying()}
+            disabled={!valid() || scanning() || validating()}
+            accessibilityLabel="确认导入旧数据"
+          >
+            <Icon icon={FileUp} size={16} class="text-current" />
+            <Text class="text-sm text-current">确认导入</Text>
+          </Button>
+        </View>
+      </View>
+
+      <If when={scanError()}>
+        <Alert variant="destructive" icon="triangle-alert">
+          <AlertTitle>
+            {isServiceUnavailable(scanError()) ? "扫描失败 · 服务不可用" : "扫描失败"}
+          </AlertTitle>
+          <AlertDescription>{errorMessage(scanError())}</AlertDescription>
+        </Alert>
+      </If>
+
+      <If when={scanResult()}>
+        <View class="gap-3">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="min-w-[200px] flex-row flex-wrap items-center gap-2">
+              <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+                扫描结果
+              </Text>
+              <Badge variant={scanResult()!.exists ? "success" : "warning"} presentation="dot">
+                {scanResult()!.exists ? "路径存在" : "路径不存在"}
+              </Badge>
+            </View>
+            <Text class="truncate font-mono text-xs text-muted-foreground">
+              {scanResult()!.source_path}
+            </Text>
+          </View>
+          <If when={scanItems().length === 0}>
+            <Empty class="border border-dashed border-border">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Icon icon={FileUp} size={20} class="text-muted-foreground" />
+                </EmptyMedia>
+                <EmptyTitle>未扫描到旧版数据项</EmptyTitle>
+                <EmptyDescription>请检查路径是否正确，或留空使用默认路径重试。</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          </If>
+          <If when={scanItems().length > 0}>
+            <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
+              <Each of={scanItems()} key={(item) => `${item.kind}-${item.path}`}>
+                {(item) => <LegacyItemRow item={item()} />}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </If>
+
+      <If when={validateError()}>
+        <Alert variant="destructive" icon="triangle-alert">
+          <AlertTitle>
+            {isServiceUnavailable(validateError()) ? "校验失败 · 服务不可用" : "校验失败"}
+          </AlertTitle>
+          <AlertDescription>{errorMessage(validateError())}</AlertDescription>
+        </Alert>
+      </If>
+
+      <If when={validateResult()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+              校验结果
+            </Text>
+            <Badge variant={valid() ? "success" : "destructive"} presentation="dot">
+              {valid() ? "可以导入" : "存在阻塞问题"}
+            </Badge>
+          </View>
+          <If when={issues().length > 0}>
+            <View class="gap-1">
+              <Each of={issues()} key={(issue, index) => `${index}-${issue}`}>
+                {(issue) => (
+                  <View class="flex-row items-start gap-1.5">
+                    <Icon icon={CircleAlert} size={14} class="shrink-0 text-destructive" />
+                    <Text class="min-w-0 flex-1 text-xs text-destructive">{issue()}</Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+          <If when={issues().length === 0}>
+            <Text class="text-xs text-muted-foreground">未发现阻塞问题。</Text>
+          </If>
+          <If when={willImportRows().length > 0}>
+            <View class="gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">将导入</Text>
+              <Each of={willImportRows()} key={(item) => item.key}>
+                {(item) => (
+                  <View class="flex-row flex-wrap items-start justify-between gap-2">
+                    <Text class="font-mono text-xs text-muted-foreground">{item().key}</Text>
+                    <Text class="min-w-0 flex-1 text-right font-mono text-xs text-foreground">
+                      {item().value}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </If>
+
+      <If when={applyError()}>
+        <Alert variant="destructive" icon="triangle-alert">
+          <AlertTitle>
+            {isServiceUnavailable(applyError()) ? "导入失败 · 服务不可用" : "导入失败"}
+          </AlertTitle>
+          <AlertDescription>{errorMessage(applyError())}</AlertDescription>
+        </Alert>
+      </If>
+
+      <If when={applyResult()}>
+        <Alert variant="success" icon="check">
+          <AlertTitle>旧数据导入完成</AlertTitle>
+          <AlertDescription>
+            备份路径：{applyResult()!.backup_path || "—"}
+          </AlertDescription>
+        </Alert>
+      </If>
+      <If when={applyResult()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+              导入明细
+            </Text>
+            <Text class="truncate font-mono text-xs text-muted-foreground">
+              备份：{applyResult()!.backup_path || "—"}
+            </Text>
+          </View>
+          <If when={importedRows().length > 0}>
+            <View class="gap-1">
+              <Each of={importedRows()} key={(item) => item.key}>
+                {(item) => (
+                  <View class="flex-row flex-wrap items-start justify-between gap-2">
+                    <Text class="font-mono text-xs text-muted-foreground">{item().key}</Text>
+                    <Text class="min-w-0 flex-1 text-right font-mono text-xs text-foreground">
+                      {item().value}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+          <If when={importedRows().length === 0}>
+            <Text class="text-xs text-muted-foreground">本次没有写入任何条目。</Text>
+          </If>
+          <If when={(applyResult()?.skipped.length ?? 0) > 0}>
+            <View class="gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">已跳过</Text>
+              <View class="flex-row flex-wrap gap-1">
+                <Each of={applyResult()!.skipped} key={(item, index) => `${index}-${item}`}>
+                  {(item) => <Badge variant="secondary">{item()}</Badge>}
+                </Each>
+              </View>
+            </View>
+          </If>
+        </View>
+      </If>
+
+      <If when={!busy() && !scanResult() && !scanError()}>
+        <Alert variant="info" icon="info" role="none">
+          <AlertTitle>导入流程：扫描 → 校验 → 确认导入</AlertTitle>
+          <AlertDescription>
+            保持旧版 Python 工作区可读，导入前会先扫描可识别的数据项；应用前请确认校验结果。
+          </AlertDescription>
+        </Alert>
+      </If>
+    </View>
+  );
+}
+
 
 function AboutPanel() {
   return (
@@ -665,25 +1416,13 @@ function SectionPanel(props: { section: SettingsSection }) {
         <AppearancePanel />
       </If>
       <If when={section() === "notifications"}>
-        <PlaceholderPanel
-          title="通知渠道"
-          description="邮件、Webhook 等通知渠道的配置与测试。"
-          icon={Bell}
-        />
+        <NotificationsPanel />
       </If>
       <If when={section() === "integrations"}>
-        <PlaceholderPanel
-          title="LLM 与数据源"
-          description="LLM Provider、行情与资讯数据源的密钥和优先级配置。"
-          icon={Database}
-        />
+        <IntegrationsPanel />
       </If>
       <If when={section() === "legacy-import"}>
-        <PlaceholderPanel
-          title="旧数据导入"
-          description="从旧版 Python 工作区导入自选、历史报告与设置。"
-          icon={FileUp}
-        />
+        <LegacyImportPanel />
       </If>
       <If when={section() === "about"}>
         <AboutPanel />
