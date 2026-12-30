@@ -37,7 +37,8 @@ import {
   Tabs,
   TabsContent,
   TabsList,
-  toast,} from "nsh-ui";
+  toast,
+} from "nsh-ui";
 import { Button, Input, TabsTrigger } from "./components/ui";
 import {
   analyzeStock,
@@ -100,6 +101,7 @@ function QuickAnalysis(props: {
   onQuery: (value: string) => void;
   onSubmit: () => void;
   onPick: (value: string) => void;
+  onViewReport: () => void;
 }) {
   return (
     <Card class="border-border bg-card shadow-none">
@@ -146,6 +148,9 @@ function QuickAnalysis(props: {
                   : ""}
                 {props.result?.summary?.operation_advice || props.result?.message || "已写入分析历史"}
               </Text>
+              <Button variant="ghost" size="xs" class="self-start px-0" onPress={props.onViewReport} accessibilityLabel="查看分析报告">
+                <Text class="text-xs text-success underline">查看报告</Text>
+              </Button>
             </View>
           </View>
         </If>
@@ -603,12 +608,6 @@ export function HomePage(props: {
     try {
       const response = await analyzeStock(value);
       analyzeResult.set(response);
-      const label = response.meta?.stock_name || response.meta?.stock_code || value;
-      toast(`分析完成：${label}`, {
-        kind: "success",
-        description:
-          response.summary?.operation_advice || response.message || "已写入分析历史",
-      });
       refresh();
     } catch (err) {
       const message = isServiceUnavailable(err)
@@ -687,6 +686,11 @@ export function HomePage(props: {
                       onQuery={props.onQuery}
                       onSubmit={submit}
                       onPick={props.onPick}
+                      onViewReport={() => {
+                        const code = analyzeResult()?.meta?.stock_code;
+                        if (code) props.onQuery(code);
+                        props.onOpenAgent();
+                      }}
                     />
                   </View>
                   <If when={codes().length > 0 || watchlist.loading() || watchlist.error()}>

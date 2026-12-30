@@ -954,7 +954,7 @@ function TradesTab(props: {
                       <Text class="truncate text-sm font-medium text-foreground">{trade().symbol}</Text>
                     </TableCell>
                     <TableCell class="w-[72px] flex-none px-2">
-                      <Badge variant={trade().side === "buy" ? "success" : "destructive"}>
+                      <Badge variant={trade().side === "buy" ? "destructive" : "success"}>
                         {SIDE_LABEL[trade().side] ?? trade().side}
                       </Badge>
                     </TableCell>
@@ -1268,7 +1268,7 @@ function ImportTab(props: {
                         <Text class="truncate text-sm text-foreground">{record().symbol}</Text>
                       </TableCell>
                       <TableCell class="w-[70px] flex-none px-2">
-                        <Badge variant={record().side === "buy" ? "success" : "destructive"}>
+                        <Badge variant={record().side === "buy" ? "destructive" : "success"}>
                           {SIDE_LABEL[record().side] ?? record().side}
                         </Badge>
                       </TableCell>

@@ -32,8 +32,10 @@ import {
   FieldError,
   FieldLabel,
   type SelectItem,
-  toast,} from "nsh-ui";
-import { Button, Input, Select, Switch, Textarea } from "../components/ui";
+  ToggleGroup,
+  toast,
+} from "nsh-ui";
+import { Button, Input, Select, Switch, Textarea, ToggleGroupItem } from "../components/ui";
 import { fmtDateTime } from "../format";
 import {
   A2uiStore,
@@ -204,11 +206,23 @@ function StrategyCard(props: {
           <View class="w-full flex-row items-center justify-between gap-2">
             <Text class="min-w-0 flex-1 truncate text-sm font-medium text-current">{props.strategy.name}</Text>
             <View class="flex-row items-center gap-1">
-              <Badge variant={props.selected ? "secondary" : custom() ? "warning" : "outline"}>
-                {custom() ? "自定义" : "内置"}
-              </Badge>
-              <If when={props.isDefault}>
-                <Badge variant={props.selected ? "secondary" : "success"} presentation="dot">默认</Badge>
+              <If when={props.selected}>
+                <Text class="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+                  {custom() ? "自定义" : "内置"}
+                </Text>
+              </If>
+              <If when={!props.selected}>
+                <Badge variant={custom() ? "warning" : "outline"}>
+                  {custom() ? "自定义" : "内置"}
+                </Badge>
+              </If>
+              <If when={props.isDefault && props.selected}>
+                <Text class="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+                  默认
+                </Text>
+              </If>
+              <If when={props.isDefault && !props.selected}>
+                <Badge variant="success" presentation="dot">默认</Badge>
               </If>
             </View>
           </View>
@@ -1155,11 +1169,11 @@ export function AgentPage() {
                 <View class="gap-1.5">
                   <Each of={skills()!.skills} key={(item) => item.id}>
                     {(item) => (
-                      <View class="gap-0.5 rounded-(--radius-sm) border border-border bg-card px-2 py-1.5">
-                        <View class="flex-row items-center gap-1.5">
-                          <Text class="text-xs font-medium text-foreground">{item().name}</Text>
+                      <View class="gap-1 rounded-(--radius-md) border border-border bg-card px-3 py-2">
+                        <View class="w-full flex-row items-center justify-between gap-2">
+                          <Text class="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{item().name}</Text>
                           <If when={item().category}>
-                            <Badge variant="secondary">{strategyCategoryLabel(item().category)}</Badge>
+                            <Badge variant="outline">{strategyCategoryLabel(item().category)}</Badge>
                           </If>
                         </View>
                         <If when={item().description}>
@@ -1185,23 +1199,25 @@ export function AgentPage() {
                   {selectedStrategyInfo() ? ` · ${selectedStrategyInfo()?.description}` : ""}
                 </Text>
               </View>
-              <View class="flex-row items-center gap-1">
-                <Button
-                  variant={panelMode() === "chat" ? "default" : "outline"}
+              <View class="flex-row flex-wrap items-center justify-end gap-1">
+                <ToggleGroup
+                  variant="outline"
                   size="xs"
-                  onPress={() => panelMode.set("chat")}
-                  accessibilityLabel="切换到策略对话"
+                  value={[panelMode()]}
+                  onChange={({ value }) => {
+                    const next = value[0];
+                    if (next === "chat" || next === "research") panelMode.set(next);
+                  }}
+                  accessibilityLabel="对话模式"
                 >
-                  <Text class="text-xs text-current">策略对话</Text>
-                </Button>
-                <Button
-                  variant={panelMode() === "research" ? "default" : "outline"}
-                  size="xs"
-                  onPress={() => panelMode.set("research")}
-                  accessibilityLabel="切换到深度研究"
-                >
-                  <Text class="text-xs text-current">深度研究</Text>
-                </Button>
+                  <ToggleGroupItem value="chat" accessibilityLabel="切换到策略对话">
+                    <Text class="text-xs text-current">策略对话</Text>
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="research" accessibilityLabel="切换到深度研究">
+                    <Text class="text-xs text-current">深度研究</Text>
+                  </ToggleGroupItem>
+                </ToggleGroup>
+                <View class="mx-1 h-5 w-px bg-border" />
                 <Button
                   variant="outline"
                   size="xs"

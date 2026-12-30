@@ -628,7 +628,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
   return (
     <View class="gap-4">
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
-        <View class="flex-row flex-wrap items-start gap-3">
+        <View class="flex-row flex-wrap items-end gap-3">
           <Field class="w-[180px] flex-none">
             <FieldLabel><Text>股票代码</Text></FieldLabel>
             <Input
@@ -666,7 +666,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="回测策略"
             />
           </Field>
-          <View class="flex-row flex-wrap items-center gap-2 pt-5">
+          <View class="flex-row flex-wrap items-center gap-2">
             <Button
               variant="outline"
               onPress={() => {
@@ -754,7 +754,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
                 min={0}
                 max={100}
                 step={1}
-                accessibilityLabel="RSI 卖出阈值"
+                accessibilityLabel="卖出阈值"
               />
             </Field>
           </If>
@@ -776,7 +776,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               min={0}
               max={1000}
               step={1}
-              accessibilityLabel="手续费率"
+              accessibilityLabel="手续费 bps"
             />
           </Field>
           <Field class="min-w-0">
@@ -798,7 +798,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               min={1}
               max={100}
               step={5}
-              accessibilityLabel="仓位比例"
+              accessibilityLabel="仓位 %"
             />
           </Field>
           <Field class="min-w-0">
@@ -809,7 +809,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               min={0}
               max={20}
               step={0.5}
-              accessibilityLabel="无风险利率"
+              accessibilityLabel="无风险 %"
             />
           </Field>
         </View>
@@ -1111,7 +1111,7 @@ function EvaluationTab() {
               value={runCode()}
               onChange={({ value }) => runCode.set(value)}
               placeholder="留空评估全部"
-              accessibilityLabel="后验运行代码"
+              accessibilityLabel="股票代码"
             />
           </Field>
           <Field class="w-[140px] flex-none">
@@ -1122,7 +1122,7 @@ function EvaluationTab() {
               min={1}
               max={250}
               step={1}
-              accessibilityLabel="后验运行窗口"
+              accessibilityLabel="评估窗口"
             />
           </Field>
           <Field class="min-w-0">
@@ -1133,14 +1133,14 @@ function EvaluationTab() {
               min={1}
               max={2000}
               step={50}
-              accessibilityLabel="后验运行上限"
+              accessibilityLabel="处理上限"
             />
           </Field>
           <View class="flex-row items-center gap-2 pb-2">
             <Switch
               checked={force()}
               onChange={({ checked }) => force.set(checked)}
-              accessibilityLabel="强制重新评估"
+              accessibilityLabel="强制重评"
             >
               <Text class="text-sm text-foreground">强制重评</Text>
             </Switch>
@@ -1207,26 +1207,26 @@ function EvaluationTab() {
 
       <SectionHeading title="后验结果" meta={`${total()} 条记录`} />
 
-      <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
-        <Field class="w-[160px] flex-none">
+      <View class="grid grid-cols-2 items-end gap-3 rounded-(--radius-md) border border-border bg-card p-3 md:grid-cols-4 xl:grid-cols-[repeat(4,minmax(0,1fr))_auto]">
+        <Field class="min-w-0">
           <FieldLabel><Text>筛选代码</Text></FieldLabel>
           <Input
             value={codeInput()}
             onChange={({ value }) => codeInput.set(value)}
             placeholder="例如 600519"
-            accessibilityLabel="后验股票代码"
+            accessibilityLabel="筛选代码"
           />
         </Field>
-        <Field class="w-[150px] flex-none">
+        <Field class="min-w-0">
           <FieldLabel><Text>评估窗口</Text></FieldLabel>
           <Select
             items={EVAL_WINDOW_ITEMS}
             value={windowInput() || ""}
             onChange={({ value }) => windowInput.set(value ?? "")}
-            accessibilityLabel="后验窗口天数"
+            accessibilityLabel="评估窗口"
           />
         </Field>
-        <Field class="w-[150px] flex-none">
+        <Field class="min-w-0">
           <FieldLabel><Text>开始日期</Text></FieldLabel>
           <Input
             value={fromInput()}
@@ -1235,7 +1235,7 @@ function EvaluationTab() {
             accessibilityLabel="后验开始日期"
           />
         </Field>
-        <Field class="w-[150px] flex-none">
+        <Field class="min-w-0">
           <FieldLabel><Text>结束日期</Text></FieldLabel>
           <Input
             value={toInput()}
@@ -1244,13 +1244,15 @@ function EvaluationTab() {
             accessibilityLabel="后验结束日期"
           />
         </Field>
-        <Button onPress={applyFilters} accessibilityLabel="查询后验结果">
-          <Icon icon={RefreshCw} size={16} class="text-current" />
-          <Text class="text-sm text-current">查询</Text>
-        </Button>
-        <Button variant="ghost" onPress={resetFilters} accessibilityLabel="重置后验筛选">
-          <Text class="text-sm text-current">重置</Text>
-        </Button>
+        <View class="col-span-2 flex flex-row items-center gap-2 md:col-span-4 xl:col-span-1 xl:justify-end">
+          <Button onPress={applyFilters} accessibilityLabel="查询后验结果">
+            <Icon icon={RefreshCw} size={16} class="text-current" />
+            <Text class="text-sm text-current">查询</Text>
+          </Button>
+          <Button variant="ghost" onPress={resetFilters} accessibilityLabel="重置后验筛选">
+            <Text class="text-sm text-current">重置</Text>
+          </Button>
+        </View>
       </View>
       <If when={filterError()}>
         <FieldError>{filterError()}</FieldError>
