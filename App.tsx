@@ -6,6 +6,7 @@ import { DataPage } from "./src/data-page";
 import { LoginPage } from "./src/pages/login-page";
 import { SettingsPage } from "./src/pages/settings-page";
 import { AlertsPage } from "./src/pages/alerts-page";
+import { AgentPage } from "./src/pages/agent-page";
 import { BacktestPage } from "./src/pages/backtest-page";
 import { GalleryPage } from "./src/pages/gallery-page";
 import { HoldingsPage } from "./src/pages/holdings-page";
@@ -67,6 +68,8 @@ function App() {
         return <DataPage refreshTick={dataRefreshTick()} />;
       case "alerts":
         return <AlertsPage />;
+      case "agent":
+        return <AgentPage />;
       case "signals":
         return <SignalsPage />;
       case "holdings":
