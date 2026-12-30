@@ -4,6 +4,7 @@ import {
   Database,
   RefreshCw,
   Search,
+  Activity,
 } from "nsh-icon-lucide";
 import {
   Badge,
@@ -13,7 +14,12 @@ import {
   FieldLabel,
   Input,
   Select,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
   Table,
+  toast,
   TableBody,
   TableCell,
   TableHead,
@@ -21,12 +27,30 @@ import {
   TableRow,
 } from "nsh-ui";
 import {
+  type IntelligenceItem,
+  type IntelligenceSearchResult,
+  type IntelligenceSource,
   type MarketSnapshot,
+  type SentimentSnapshot,
   type StockHistory,
   type StockQuote,
+  createIntelligenceSource,
+  createMarketSentimentNarrative,
+  errorMessage,
+  fetchDataCapabilities,
+  fetchDataOverview,
+  fetchIntelligenceItems,
+  fetchIntelligenceSource,
+  fetchIntelligenceSources,
+  fetchMarketSentimentSnapshots,
+  fetchMarketSentimentTrend,
   fetchMarketSnapshot,
+  isServiceUnavailable,
+  searchIntelligence,
+  testIntelligenceSource,
+  type DataOverview,
 } from "./api";
-import { EmptyState as SharedEmptyState, ErrorAlert, LoadingCard, PageHeader, SignedNumber } from "./components";
+import { DisabledAlert, EmptyState as SharedEmptyState, ErrorAlert, LoadingCard, PageHeader, SignedNumber } from "./components";
 import { directionOf, fmtAmount, fmtPrice, fmtVolume } from "./format";
 
 const DAY_OPTIONS = [
@@ -224,7 +248,480 @@ function SnapshotBody(props: { snapshot: MarketSnapshot; days: number }) {
   );
 }
 
+function capabilityLabel(key: string): string {
+  const labels: Record<string, string> = {
+    realtime_quote: "实时行情",
+    daily_history: "历史日线",
+    intraday: "分时数据",
+    fundamentals: "财务基本面",
+    news: "新闻资讯",
+    portfolio: "组合持仓",
+    screening: "智能选股",
+    backtest: "历史回测",
+  };
+  return labels[key] ?? key;
+}
+
+function DataOverviewPanel() {
+  const tick = signal(0);
+  const overview = resource(tick, async (_t, { signal: abort }) => fetchDataOverview(abort));
+  const capabilities = resource(tick, async (_t, { signal: abort }) => fetchDataCapabilities(abort));
+  const error = () => overview.error() ?? capabilities.error();
+  const data = (): DataOverview | null => overview() ?? capabilities() ?? null;
+  const loading = () => (overview.loading() && !overview()) || (capabilities.loading() && !capabilities());
+
+  return (
+    <View class="gap-4">
+      <If when={error()}>
+        <If when={isServiceUnavailable(error())}>
+          <DisabledAlert title="数据概览不可用" onRetry={() => { overview.refetch(); capabilities.refetch(); }} />
+        </If>
+        <If when={!isServiceUnavailable(error())}>
+          <ErrorAlert title="无法加载数据概览" error={error()} onRetry={() => { overview.refetch(); capabilities.refetch(); }} />
+        </If>
+      </If>
+      <If when={loading()}>
+        <LoadingCard rows={4} label="正在加载数据概览" />
+      </If>
+      <If when={data() && !error()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>缓存与数据源</Text>
+            <View class="flex-row flex-wrap gap-2">
+              <Badge variant="secondary">缓存命中 {data()!.cache?.hits ?? 0}</Badge>
+              <Badge variant="secondary">未命中 {data()!.cache?.misses ?? 0}</Badge>
+            </View>
+          </View>
+          <Text class="text-xs text-muted-foreground">
+            数据源顺序：{(data()!.provider_order ?? []).join(" → ") || "—"}
+          </Text>
+          <If when={(data()!.providers ?? []).length === 0}>
+            <Text class="text-xs text-muted-foreground">当前没有已注册的行情数据源。</Text>
+          </If>
+          <Each of={data()!.providers ?? []} key={(provider) => provider.id}>
+            {(provider) => (
+              <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
+                <Badge variant={provider().healthy ? "success" : "warning"} presentation="dot">{provider().id}</Badge>
+                <Text class="text-xs text-foreground">{provider().healthy ? "健康" : "异常"}</Text>
+                <Text class="text-xs text-muted-foreground">{provider().enabled ? "已启用" : "已禁用"}</Text>
+                <Text class="font-mono text-xs text-muted-foreground">
+                  {provider().latency_ms !== null && provider().latency_ms !== undefined ? `${provider().latency_ms} ms` : "延迟 —"}
+                </Text>
+                <If when={provider().last_error}>
+                  <Text class="min-w-[160px] flex-1 text-xs text-destructive">{provider().last_error}</Text>
+                </If>
+              </View>
+            )}
+          </Each>
+        </View>
+
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>数据能力</Text>
+          <View class="flex-row flex-wrap gap-2">
+            <Each of={Object.entries(data()!.capabilities ?? {})} key={(entry) => entry[0]}>
+              {(entry) => (
+                <Badge variant={entry()[1] ? "success" : "secondary"}>
+                  {capabilityLabel(entry()[0])} · {entry()[1] ? "支持" : "未支持"}
+                </Badge>
+              )}
+            </Each>
+          </View>
+        </View>
+
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>本地数据集</Text>
+          <Each of={data()!.datasets ?? []} key={(dataset) => dataset.name}>
+            {(dataset) => (
+              <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
+                <Text class="w-[148px] font-mono text-xs text-foreground">{dataset().name}</Text>
+                <Text class="font-mono text-xs text-muted-foreground">{dataset().rows} 行</Text>
+                <If when={dataset().from_date || dataset().to_date}>
+                  <Text class="text-xs text-muted-foreground">
+                    {dataset().from_date || "—"} ~ {dataset().to_date || "—"}
+                  </Text>
+                </If>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+const INTEL_TYPE_ITEMS = [
+  { value: "rss", title: "RSS" },
+  { value: "atom", title: "Atom" },
+  { value: "newsnow", title: "NewsNow" },
+  { value: "search", title: "搜索" },
+];
+
+function IntelligencePanel() {
+  const tick = signal(0);
+  const sourceName = signal("");
+  const sourceUrl = signal("");
+  const sourceType = signal("rss");
+  const sourceMarket = signal("cn");
+  const creating = signal(false);
+  const testing = signal(false);
+  const testMessage = signal("");
+  const searchQuery = signal("");
+  const searching = signal(false);
+  const searchResult = signal<IntelligenceSearchResult | null>(null);
+  const searchError = signal("");
+  const fetchingId = signal<number | null>(null);
+
+  const sources = resource(tick, async (_t, { signal: abort }) => fetchIntelligenceSources({ page_size: 50 }, abort));
+  const items = resource(tick, async (_t, { signal: abort }) => fetchIntelligenceItems({ page_size: 30 }, abort));
+  const sourceList = (): IntelligenceSource[] => sources()?.items ?? [];
+  const itemList = (): IntelligenceItem[] => items()?.items ?? [];
+
+  const input = () => ({
+    name: sourceName().trim(),
+    url: sourceUrl().trim(),
+    source_type: sourceType(),
+    enabled: true,
+    scope_type: "market",
+    market: sourceMarket().trim() || "cn",
+  });
+
+  const testSource = async () => {
+    const payload = input();
+    if (!payload.name || !payload.url) {
+      testMessage.set("请填写情报源名称与 URL");
+      return;
+    }
+    testing.set(true);
+    testMessage.set("");
+    try {
+      const result = await testIntelligenceSource(payload);
+      testMessage.set(`连接测试成功，抓取到 ${result.fetched_count} 条样例`);
+      toast("情报源测试成功", { kind: "success", description: `${result.fetched_count} 条` });
+    } catch (err) {
+      const message = errorMessage(err);
+      testMessage.set(`连接测试失败：${message}`);
+      toast("情报源测试失败", { kind: "error", description: message });
+    } finally {
+      testing.set(false);
+    }
+  };
+
+  const createSource = async () => {
+    const payload = input();
+    if (!payload.name || !payload.url) {
+      testMessage.set("请填写情报源名称与 URL");
+      return;
+    }
+    creating.set(true);
+    try {
+      await createIntelligenceSource(payload);
+      sourceName.set("");
+      sourceUrl.set("");
+      testMessage.set(`情报源已创建：${payload.name}`);
+      toast("情报源已创建", { kind: "success", description: payload.name });
+      sources.refetch();
+    } catch (err) {
+      toast("创建情报源失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      creating.set(false);
+    }
+  };
+
+  const fetchSource = async (source: IntelligenceSource) => {
+    fetchingId.set(source.id);
+    try {
+      const result = await fetchIntelligenceSource(source.id);
+      const fetched = result.message || `抓取 ${result.fetched_count ?? 0} 条，新增 ${result.inserted_count ?? 0} 条`;
+      testMessage.set(`${source.name} 抓取完成：${fetched}`);
+      toast("情报源抓取完成", {
+        kind: "success",
+        description: fetched,
+      });
+      sources.refetch();
+      items.refetch();
+    } catch (err) {
+      toast("抓取情报源失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      fetchingId.set(null);
+    }
+  };
+
+  const search = async () => {
+    const q = searchQuery().trim();
+    if (!q) {
+      searchError.set("请输入情报搜索关键词");
+      return;
+    }
+    searching.set(true);
+    searchError.set("");
+    searchResult.set(null);
+    try {
+      searchResult.set(await searchIntelligence(q));
+    } catch (err) {
+      const message = isServiceUnavailable(err) ? "情报搜索服务不可用，请确认搜索 Provider 已配置" : errorMessage(err);
+      searchError.set(message);
+      toast("情报搜索失败", { kind: "error", description: message });
+    } finally {
+      searching.set(false);
+    }
+  };
+
+  return (
+    <View class="gap-4">
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>新建情报源</Text>
+        <View class="flex-row flex-wrap gap-2">
+          <Input value={sourceName()} onChange={({ value }) => sourceName.set(value)} placeholder="名称，例如 财联社热门" accessibilityLabel="情报源名称" class="min-w-[180px] flex-1" />
+          <Input value={sourceUrl()} onChange={({ value }) => sourceUrl.set(value)} placeholder="RSS / NewsNow 地址或搜索词" accessibilityLabel="情报源 URL" class="min-w-[220px] flex-[2]" />
+          <Select items={INTEL_TYPE_ITEMS} value={sourceType()} onChange={({ value }) => { if (value) sourceType.set(value); }} accessibilityLabel="情报源类型" class="w-[128px]" />
+          <Input value={sourceMarket()} onChange={({ value }) => sourceMarket.set(value)} placeholder="市场" accessibilityLabel="情报源市场" class="w-[96px]" />
+        </View>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" loading={testing()} onPress={testSource} accessibilityLabel="测试情报源"><Text class="text-sm text-current">测试连接</Text></Button>
+          <Button size="sm" loading={creating()} onPress={createSource} accessibilityLabel="创建情报源"><Text class="text-sm text-current">创建情报源</Text></Button>
+          <If when={testMessage()}><Text class="text-xs text-muted-foreground">{testMessage()}</Text></If>
+        </View>
+      </View>
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情报源列表</Text>
+        <If when={sources.error()}>
+          <If when={isServiceUnavailable(sources.error())}>
+            <DisabledAlert title="情报源不可用" onRetry={() => sources.refetch()} />
+          </If>
+          <If when={!isServiceUnavailable(sources.error())}>
+            <ErrorAlert title="无法加载情报源" error={sources.error()} onRetry={() => sources.refetch()} />
+          </If>
+        </If>
+        <If when={sources.loading() && !sources()}><LoadingCard rows={2} label="正在加载情报源" /></If>
+        <If when={sources() && !sources.error() && sourceList().length === 0}>
+          <Text class="text-xs text-muted-foreground">暂无情报源，可在上方创建。</Text>
+        </If>
+        <Each of={sourceList()} key={(source) => source.id}>
+          {(source) => (
+            <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
+              <Badge variant={source().enabled ? "success" : "secondary"}>{source().name}</Badge>
+              <Badge variant="secondary">{source().source_type} · {source().market}</Badge>
+              <Text class="min-w-[180px] flex-1 truncate text-xs text-muted-foreground">{source().url}</Text>
+              <If when={source().last_status}><Text class="text-xs text-muted-foreground">状态 {source().last_status}</Text></If>
+              <If when={source().last_error}><Text class="text-xs text-destructive">{source().last_error}</Text></If>
+              <Button variant="outline" size="xs" loading={fetchingId() === source().id} onPress={() => fetchSource(source())} accessibilityLabel={`抓取情报源 ${source().name}`}>
+                <Text class="text-xs text-current">抓取</Text>
+              </Button>
+            </View>
+          )}
+        </Each>
+      </View>
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情报条目</Text>
+        <If when={items.error()}>
+          <If when={isServiceUnavailable(items.error())}>
+            <DisabledAlert title="情报条目不可用" onRetry={() => items.refetch()} />
+          </If>
+          <If when={!isServiceUnavailable(items.error())}>
+            <ErrorAlert title="无法加载情报条目" error={items.error()} onRetry={() => items.refetch()} />
+          </If>
+        </If>
+        <If when={items.loading() && !items()}><LoadingCard rows={2} label="正在加载情报条目" /></If>
+        <If when={items() && !items.error() && itemList().length === 0}>
+          <Text class="text-xs text-muted-foreground">暂无情报条目，创建情报源并抓取后会显示在这里。</Text>
+        </If>
+        <Each of={itemList()} key={(item) => item.id}>
+          {(item) => (
+            <View class="gap-0.5 border-t border-border pt-2">
+              <Text class="text-sm text-foreground">{item().title}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {item().source_name || item().source_type} · {item().published_at || item().fetched_at || "时间未知"}
+              </Text>
+              <If when={item().summary}><Text class="text-xs text-muted-foreground">{item().summary}</Text></If>
+            </View>
+          )}
+        </Each>
+      </View>
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情报搜索</Text>
+        <View class="flex-row flex-wrap gap-2">
+          <Input value={searchQuery()} onChange={({ value }) => searchQuery.set(value)} onSubmit={search} placeholder="输入关键词，例如 贵州茅台" accessibilityLabel="情报搜索词" class="min-w-[200px] flex-1" />
+          <Button size="sm" loading={searching()} onPress={search} accessibilityLabel="搜索情报"><Text class="text-sm text-current">搜索情报</Text></Button>
+        </View>
+        <If when={searchError()}><Text class="text-xs text-destructive">{searchError()}</Text></If>
+        <If when={searchResult()}>
+          <Text class="text-xs text-muted-foreground">
+            Provider {searchResult()!.provider} · 共 {searchResult()!.count} 条
+          </Text>
+          <If when={searchResult()!.results.length === 0}><Text class="text-xs text-muted-foreground">未找到匹配的情报结果。</Text></If>
+          <Each of={searchResult()!.results} key={(result) => result.url}>
+            {(result) => (
+              <View class="gap-0.5 border-t border-border pt-2">
+                <Text class="text-sm text-foreground">{result().title}</Text>
+                <Text class="text-xs text-muted-foreground">{result().source || result().provider || "搜索"} · {result().published_at || "时间未知"}</Text>
+                <If when={result().snippet}><Text class="text-xs text-muted-foreground">{result().snippet}</Text></If>
+              </View>
+            )}
+          </Each>
+        </If>
+      </View>
+    </View>
+  );
+}
+
+function metricText(metrics: Record<string, unknown> | undefined, key: string): string {
+  const value = metrics?.[key];
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "number" && key.includes("ratio")) return `${(value * 100).toFixed(2)}%`;
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function SnapshotSummary(props: { snapshot: SentimentSnapshot }) {
+  const snapshot = () => props.snapshot;
+  return (
+    <View class="gap-1 border-t border-border pt-2">
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Text class="font-mono text-sm text-foreground">{snapshot().trade_date}</Text>
+        <Badge variant={snapshot().quality_status === "ok" ? "success" : "secondary"}>{snapshot().quality_status || "未知质量"}</Badge>
+      </View>
+      <View class="flex-row flex-wrap gap-x-4 gap-y-1">
+        <Text class="text-xs text-muted-foreground">上涨 {metricText(snapshot().metrics, "advancing_count")}</Text>
+        <Text class="text-xs text-muted-foreground">下跌 {metricText(snapshot().metrics, "declining_count")}</Text>
+        <Text class="text-xs text-muted-foreground">涨停 {metricText(snapshot().metrics, "limit_up_count")}</Text>
+        <Text class="text-xs text-muted-foreground">上涨占比 {metricText(snapshot().metrics, "advancing_ratio")}</Text>
+      </View>
+      <If when={snapshot().narrative?.analysis}>
+        <Text class="text-xs text-foreground">{snapshot().narrative?.analysis}</Text>
+      </If>
+    </View>
+  );
+}
+
+function SentimentPanel() {
+  const endDate = signal(new Date().toISOString().slice(0, 10));
+  const tick = signal(0);
+  const narrativeDate = signal("");
+  const narrativeText = signal("");
+  const saving = signal(false);
+  const narrativeResult = signal<{ analysis?: string | null; next_day_watch?: string | null; risk_notes?: string | null } | null>(null);
+  const narrativeError = signal("");
+
+  const key = () => `${endDate()}|${tick()}`;
+  const snapshots = resource(key, async (_k, { signal: abort }) =>
+    fetchMarketSentimentSnapshots({ end_date: endDate(), limit: 30 }, abort),
+  );
+  const trend = resource(key, async (_k, { signal: abort }) =>
+    fetchMarketSentimentTrend({ end_date: endDate(), limit: 30 }, abort),
+  );
+  const snapshotItems = (): SentimentSnapshot[] => snapshots()?.items ?? [];
+  const error = () => snapshots.error() ?? trend.error();
+
+  const generateNarrative = async () => {
+    const date = narrativeDate().trim() || snapshotItems()[0]?.trade_date || endDate();
+    if (!date) {
+      narrativeError.set("请输入交易日期");
+      return;
+    }
+    saving.set(true);
+    narrativeError.set("");
+    narrativeResult.set(null);
+    try {
+      const result = await createMarketSentimentNarrative({
+        trade_date: date,
+        ...(narrativeText().trim() ? { text: narrativeText().trim() } : {}),
+        persist: true,
+      });
+      const fields = result.narrative ?? result.fields ?? null;
+      narrativeResult.set(fields ?? { analysis: "叙述已生成" });
+      toast("市场情绪叙述已生成", { kind: "success" });
+      snapshots.refetch();
+    } catch (err) {
+      const message = errorMessage(err);
+      narrativeError.set(message);
+      toast("生成情绪叙述失败", { kind: "error", description: message });
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  return (
+    <View class="gap-4">
+      <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+        <Field class="min-w-[180px] flex-1">
+          <FieldLabel><Text>截止日期</Text></FieldLabel>
+          <Input value={endDate()} onChange={({ value }) => endDate.set(value)} placeholder="YYYY-MM-DD" accessibilityLabel="情绪截止日期" />
+        </Field>
+        <Button size="sm" onPress={() => tick.set(tick() + 1)} accessibilityLabel="加载市场情绪"><Text class="text-sm text-current">加载市场情绪</Text></Button>
+      </View>
+
+      <If when={error()}>
+        <If when={isServiceUnavailable(error())}>
+          <DisabledAlert title="市场情绪不可用" onRetry={() => { snapshots.refetch(); trend.refetch(); }} />
+        </If>
+        <If when={!isServiceUnavailable(error())}>
+          <ErrorAlert title="无法加载市场情绪" error={error()} onRetry={() => { snapshots.refetch(); trend.refetch(); }} />
+        </If>
+      </If>
+      <If when={(snapshots.loading() && !snapshots()) || (trend.loading() && !trend())}>
+        <LoadingCard rows={3} label="正在加载市场情绪" />
+      </If>
+
+      <If when={snapshots() && !snapshots.error()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情绪快照</Text>
+          <If when={snapshotItems().length === 0}><Text class="text-xs text-muted-foreground">暂无市场情绪快照。</Text></If>
+          <Each of={snapshotItems()} key={(item) => item.trade_date}>
+            {(item) => <SnapshotSummary snapshot={item()} />}
+          </Each>
+        </View>
+      </If>
+
+      <If when={trend() && !trend.error()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>情绪趋势</Text>
+            <Badge variant="secondary">窗口 {trend()!.window_sessions ?? trend()!.items.length} 个交易日</Badge>
+          </View>
+          <Text class="text-xs text-muted-foreground">
+            交易日：{(trend()!.session_dates ?? trend()!.items.map((item) => item.trade_date)).join("、") || "—"}
+          </Text>
+          <If when={trend()!.missing_dates && trend()!.missing_dates!.length > 0}>
+            <Text class="text-xs text-warning">缺失日期：{trend()!.missing_dates!.join("、")}</Text>
+          </If>
+          <Each of={trend()!.items} key={(item) => item.trade_date}>
+            {(item) => (
+              <View class="flex-row flex-wrap items-center gap-x-4 gap-y-1 border-t border-border pt-2">
+                <Text class="font-mono text-xs text-foreground">{item().trade_date}</Text>
+                <Text class="text-xs text-muted-foreground">上涨 {metricText(item().metrics, "advancing_count")}</Text>
+                <Text class="text-xs text-muted-foreground">下跌 {metricText(item().metrics, "declining_count")}</Text>
+                <Text class="text-xs text-muted-foreground">涨停 {metricText(item().metrics, "limit_up_count")}</Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>生成情绪叙述</Text>
+        <View class="flex-row flex-wrap gap-2">
+          <Input value={narrativeDate()} onChange={({ value }) => narrativeDate.set(value)} placeholder="交易日期 YYYY-MM-DD" accessibilityLabel="叙述交易日期" class="min-w-[160px] flex-1" />
+          <Input value={narrativeText()} onChange={({ value }) => narrativeText.set(value)} placeholder="可选：输入叙述文本，留空由服务端生成" accessibilityLabel="情绪叙述文本" class="min-w-[220px] flex-[2]" />
+          <Button size="sm" loading={saving()} onPress={generateNarrative} accessibilityLabel="生成情绪叙述"><Text class="text-sm text-current">生成叙述</Text></Button>
+        </View>
+        <If when={narrativeError()}><Text class="text-xs text-destructive">{narrativeError()}</Text></If>
+        <If when={narrativeResult()}>
+          <View class="gap-1 border-t border-border pt-2">
+            <Text class="text-xs text-foreground">分析：{narrativeResult()!.analysis || "—"}</Text>
+            <Text class="text-xs text-muted-foreground">次日观察：{narrativeResult()!.next_day_watch || "—"}</Text>
+            <Text class="text-xs text-muted-foreground">风险提示：{narrativeResult()!.risk_notes || "—"}</Text>
+          </View>
+        </If>
+      </View>
+    </View>
+  );
+}
+
 export function DataPage(props: { refreshTick?: number }) {
+  const tab = signal("market");
   const codeInput = signal("600519");
   const code = signal("600519");
   const days = signal("30");
@@ -258,6 +755,17 @@ export function DataPage(props: { refreshTick?: number }) {
         badge={<Badge variant="secondary" presentation="dot">Rust Provider · SQLite Cache</Badge>}
       />
 
+      <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
+        <TabsList variant="line" size="sm" accessibilityLabel="数据中心视图">
+          <TabsTrigger value="market">行情查询</TabsTrigger>
+          <TabsTrigger value="overview">数据概览</TabsTrigger>
+          <TabsTrigger value="intelligence">情报</TabsTrigger>
+          <TabsTrigger value="sentiment">市场情绪</TabsTrigger>
+        </TabsList>
+        <TabsContent value="overview" class="min-w-0 pt-3"><DataOverviewPanel /></TabsContent>
+        <TabsContent value="intelligence" class="min-w-0 pt-3"><IntelligencePanel /></TabsContent>
+        <TabsContent value="sentiment" class="min-w-0 pt-3"><SentimentPanel /></TabsContent>
+        <TabsContent value="market" class="min-w-0 gap-4 pt-3">
       <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
         <Field class="min-w-[184px] flex-1" invalid={validation().length > 0}>
           <FieldLabel>
@@ -333,6 +841,8 @@ export function DataPage(props: { refreshTick?: number }) {
         <Badge variant="secondary">API · /api/v1/stocks/{code()}/history</Badge>
         <Badge variant="secondary">缓存 · SQLite stock_daily</Badge>
       </View>
+        </TabsContent>
+      </Tabs>
     </Scroll>
   );
 }

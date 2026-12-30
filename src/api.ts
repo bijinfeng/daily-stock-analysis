@@ -2026,6 +2026,503 @@ export function applyLegacyImport(input: {
 }
 
 // ---------------------------------------------------------------------------
+// 系统配置与运维
+// ---------------------------------------------------------------------------
+
+export interface ConfigItem {
+  key: string;
+  value: unknown;
+  is_masked?: boolean;
+  raw_value_exists?: boolean;
+}
+
+export interface ConfigSchemaField {
+  key: string;
+  type: string;
+  required?: boolean;
+  secret?: boolean;
+  default?: unknown;
+  description?: string;
+}
+
+export interface SystemConfigResponse {
+  config_version: string;
+  items: ConfigItem[];
+  values?: Record<string, unknown>;
+  schema?: { fields: ConfigSchemaField[] };
+}
+
+export interface ConfigIssue {
+  key: string;
+  message: string;
+}
+
+export interface SystemConfigValidateResult {
+  valid: boolean;
+  issues: ConfigIssue[];
+}
+
+export interface SystemConfigUpdateResult {
+  config_version: string;
+  updated_count: number;
+  reloaded: boolean;
+  config?: { config_version: string; items: ConfigItem[] };
+}
+
+export interface SystemConfigExport {
+  config_version: string;
+  content: string;
+  exported_at: string;
+}
+
+export interface SystemConfigImportResult {
+  config_version: string;
+  imported_count: number;
+  reloaded: boolean;
+}
+
+export function fetchSystemConfig(signal?: AbortSignal): Promise<SystemConfigResponse> {
+  return getJson<SystemConfigResponse>("/api/v1/system/config", signal);
+}
+
+export function fetchSystemConfigSchema(signal?: AbortSignal): Promise<{ version: string; fields: ConfigSchemaField[] }> {
+  return getJson<{ version: string; fields: ConfigSchemaField[] }>("/api/v1/system/config/schema", signal);
+}
+
+export function validateSystemConfig(items: ConfigItem[]): Promise<SystemConfigValidateResult> {
+  return postJson<SystemConfigValidateResult>("/api/v1/system/config/validate", { items });
+}
+
+export function updateSystemConfig(input: {
+  config_version?: string;
+  items: ConfigItem[];
+}): Promise<SystemConfigUpdateResult> {
+  return request<SystemConfigUpdateResult>("/api/v1/system/config", {
+    method: "PUT",
+    body: { ...input, reload_now: true },
+  });
+}
+
+export function exportSystemConfig(signal?: AbortSignal): Promise<SystemConfigExport> {
+  return getJson<SystemConfigExport>("/api/v1/system/config/export", signal);
+}
+
+export function importSystemConfig(input: {
+  content: string;
+  config_version?: string;
+}): Promise<SystemConfigImportResult> {
+  return postJson<SystemConfigImportResult>("/api/v1/system/config/import", {
+    ...input,
+    reload_now: true,
+  });
+}
+
+export interface DoctorCheck {
+  id: string;
+  status: string;
+  message: string;
+}
+
+export interface SystemDoctor {
+  generated_at: string;
+  ok: boolean;
+  config?: { config_version: string; item_count: number; secret_count: number };
+  llm?: { available?: boolean; message?: string };
+  storage?: { path?: string; migrations_applied?: number; integrity_ok?: boolean };
+  checks: DoctorCheck[];
+}
+
+export interface SchedulerStatus {
+  running: boolean;
+  enabled: boolean;
+  scheduler?: string;
+  interval_minutes?: number;
+  last_run_at?: string | null;
+  last_finished_at?: string | null;
+  next_run_at?: string | null;
+  last_error?: string | null;
+  stats?: Record<string, unknown> | null;
+}
+
+export interface SchedulerRunResult {
+  accepted?: boolean;
+  task_id?: string;
+  started_at?: string;
+  finished_at?: string;
+  message?: string;
+  stats?: Record<string, unknown> | null;
+  error?: string | null;
+  running?: boolean;
+}
+
+export function fetchSystemDoctor(signal?: AbortSignal): Promise<SystemDoctor> {
+  return getJson<SystemDoctor>("/api/v1/system/doctor", signal);
+}
+
+export function fetchSchedulerStatus(signal?: AbortSignal): Promise<SchedulerStatus> {
+  return getJson<SchedulerStatus>("/api/v1/system/scheduler/status", signal);
+}
+
+export function runSchedulerNow(): Promise<SchedulerRunResult> {
+  return postJson<SchedulerRunResult>("/api/v1/system/scheduler/run-now");
+}
+
+// ---------------------------------------------------------------------------
+// 数据概览、情报与市场情绪
+// ---------------------------------------------------------------------------
+
+export interface DataOverview {
+  generated_at?: string;
+  providers?: { id: string; enabled: boolean; healthy: boolean; latency_ms?: number | null; last_error?: string | null }[];
+  provider_order?: string[];
+  cache?: { hits: number; misses: number };
+  datasets?: { name: string; rows: number; from_date?: string | null; to_date?: string | null }[];
+  capabilities?: Record<string, boolean>;
+}
+
+export function fetchDataOverview(signal?: AbortSignal): Promise<DataOverview> {
+  return getJson<DataOverview>("/api/v1/data/overview", signal);
+}
+
+export function fetchDataCapabilities(signal?: AbortSignal): Promise<DataOverview> {
+  return getJson<DataOverview>("/api/v1/data/capabilities", signal);
+}
+
+export interface IntelligenceSource {
+  id: number;
+  name: string;
+  source_type: string;
+  url: string;
+  enabled: boolean;
+  scope_type: string;
+  scope_value?: string | null;
+  market: string;
+  description?: string | null;
+  last_status?: string | null;
+  last_error?: string | null;
+  last_fetched_at?: string | null;
+}
+
+export interface IntelligenceSourceInput {
+  name: string;
+  url: string;
+  source_type: string;
+  enabled?: boolean;
+  scope_type?: string;
+  scope_value?: string | null;
+  market?: string;
+  description?: string | null;
+  query?: string | null;
+}
+
+export interface IntelligenceItem {
+  id: number;
+  source_id?: number | null;
+  source_name?: string | null;
+  source_type: string;
+  title: string;
+  summary?: string | null;
+  url: string;
+  source?: string | null;
+  published_at?: string | null;
+  scope_type?: string;
+  scope_value?: string | null;
+  market?: string;
+  fetched_at?: string | null;
+}
+
+export interface IntelligenceTestResult {
+  ok: boolean;
+  fetched_count: number;
+  sample_items?: { title?: string; url?: string; published_at?: string | null }[];
+}
+
+export interface IntelligenceFetchResult {
+  source_id?: number;
+  fetched_count?: number;
+  inserted_count?: number;
+  skipped_count?: number;
+  status?: string;
+  message?: string;
+}
+
+export interface IntelligenceSearchResult {
+  query: string;
+  provider: string;
+  count: number;
+  results: { title: string; url: string; snippet?: string; source?: string; provider?: string; published_at?: string | null }[];
+}
+
+export function fetchIntelligenceSources(params: { page?: number; page_size?: number } = {}, signal?: AbortSignal): Promise<{ items: IntelligenceSource[]; total: number }> {
+  return getJson<{ items: IntelligenceSource[]; total: number }>(`/api/v1/intelligence/sources${query(params)}`, signal);
+}
+
+export function createIntelligenceSource(input: IntelligenceSourceInput): Promise<IntelligenceSource> {
+  return postJson<IntelligenceSource>("/api/v1/intelligence/sources", input);
+}
+
+export function testIntelligenceSource(input: IntelligenceSourceInput): Promise<IntelligenceTestResult> {
+  return postJson<IntelligenceTestResult>("/api/v1/intelligence/sources/test", input);
+}
+
+export function fetchIntelligenceSource(sourceId: number): Promise<IntelligenceFetchResult> {
+  return postJson<IntelligenceFetchResult>(`/api/v1/intelligence/sources/${sourceId}/fetch`);
+}
+
+export function fetchIntelligenceItems(params: { page?: number; page_size?: number; query?: string } = {}, signal?: AbortSignal): Promise<{ items: IntelligenceItem[]; total: number }> {
+  return getJson<{ items: IntelligenceItem[]; total: number }>(`/api/v1/intelligence/items${query(params)}`, signal);
+}
+
+export function searchIntelligence(q: string, signal?: AbortSignal): Promise<IntelligenceSearchResult> {
+  return getJson<IntelligenceSearchResult>(`/api/v1/intelligence/search${query({ q })}`, signal);
+}
+
+export interface SentimentSnapshot {
+  market?: string;
+  trade_date: string;
+  created_at?: string;
+  quality_status?: string;
+  metrics?: Record<string, unknown>;
+  narrative?: {
+    analysis?: string | null;
+    next_day_watch?: string | null;
+    risk_notes?: string | null;
+  } | null;
+}
+
+export interface SentimentTrend {
+  end_date: string;
+  window_sessions?: number;
+  session_dates?: string[];
+  missing_dates?: string[];
+  items: SentimentSnapshot[];
+}
+
+export interface SentimentNarrativeResult {
+  trade_date?: string;
+  narrative?: { analysis?: string | null; next_day_watch?: string | null; risk_notes?: string | null; model?: string | null };
+  fields?: { analysis?: string | null; next_day_watch?: string | null; risk_notes?: string | null };
+  persisted?: boolean;
+}
+
+export function fetchMarketSentimentSnapshots(params: { end_date?: string; limit?: number } = {}, signal?: AbortSignal): Promise<{ items: SentimentSnapshot[] }> {
+  return getJson<{ items: SentimentSnapshot[] }>(`/api/v1/market-sentiment/snapshots${query(params)}`, signal);
+}
+
+export function fetchMarketSentimentTrend(params: { end_date: string; limit?: number }, signal?: AbortSignal): Promise<SentimentTrend> {
+  return getJson<SentimentTrend>(`/api/v1/market-sentiment/trend${query(params)}`, signal);
+}
+
+export function createMarketSentimentNarrative(input: { trade_date: string; text?: string; persist?: boolean }): Promise<SentimentNarrativeResult> {
+  return postJson<SentimentNarrativeResult>("/api/v1/market-sentiment/narratives", input);
+}
+
+// ---------------------------------------------------------------------------
+// 分析任务、历史报告与市场复盘
+// ---------------------------------------------------------------------------
+
+export interface AnalysisTask {
+  task_id?: string;
+  id?: string;
+  kind?: string;
+  task_type?: string;
+  status?: string;
+  progress?: number;
+  message?: string | null;
+  error?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  record_id?: string | null;
+  results?: unknown[];
+}
+
+export interface AnalysisTaskStatus {
+  task_id: string;
+  trace_id?: string;
+  kind?: string;
+  task_type?: string;
+  status: string;
+  progress?: number;
+  message?: string | null;
+  error?: string | null;
+  record_id?: string | null;
+  result?: unknown;
+  flow?: { step?: string; status?: string; [key: string]: unknown }[];
+}
+
+export interface AnalysisTaskFlow {
+  task_id: string;
+  status?: string;
+  steps?: { step?: string; status?: string; [key: string]: unknown }[];
+  flow?: { step?: string; status?: string; [key: string]: unknown }[];
+}
+
+export interface AnalysisReport {
+  [key: string]: unknown;
+}
+
+export function fetchAnalysisTasks(params: { limit?: number; status?: string } = {}, signal?: AbortSignal): Promise<{ tasks: AnalysisTask[]; items?: AnalysisTask[]; total?: number }> {
+  return getJson<{ tasks: AnalysisTask[]; items?: AnalysisTask[]; total?: number }>(`/api/v1/analysis/tasks${query(params)}`, signal);
+}
+
+export function fetchAnalysisTaskStatus(taskId: string, signal?: AbortSignal): Promise<AnalysisTaskStatus> {
+  return getJson<AnalysisTaskStatus>(`/api/v1/analysis/status/${encodeURIComponent(taskId)}`, signal);
+}
+
+export function fetchAnalysisTaskFlow(taskId: string, signal?: AbortSignal): Promise<AnalysisTaskFlow> {
+  return getJson<AnalysisTaskFlow>(`/api/v1/analysis/tasks/${encodeURIComponent(taskId)}/flow`, signal);
+}
+
+export function fetchAnalysisReport(recordId: string, signal?: AbortSignal): Promise<AnalysisReport> {
+  return getJson<AnalysisReport>(`/api/v1/history/${encodeURIComponent(recordId)}`, signal);
+}
+
+export function fetchAnalysisReportMarkdown(recordId: string, signal?: AbortSignal): Promise<{ content: string }> {
+  return getJson<{ content: string }>(`/api/v1/history/${encodeURIComponent(recordId)}/markdown`, signal);
+}
+
+export function triggerMarketReview(input: { region?: string; trade_date?: string; language?: string } = {}): Promise<AnalysisTaskStatus & { task_id: string }> {
+  return postJson<AnalysisTaskStatus & { task_id: string }>("/api/v1/analysis/market-review", input);
+}
+
+// ---------------------------------------------------------------------------
+// Agent 技能与深度研究
+// ---------------------------------------------------------------------------
+
+export interface AgentSkill {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  version?: string;
+}
+
+export interface AgentResearchResult {
+  success: boolean;
+  content: string;
+  sources?: unknown[];
+  token_usage?: number;
+  error?: string | null;
+}
+
+export function fetchAgentSkills(signal?: AbortSignal): Promise<{ skills: AgentSkill[]; default_skill_id?: string }> {
+  return getJson<{ skills: AgentSkill[]; default_skill_id?: string }>("/api/v1/agent/skills", signal);
+}
+
+export function researchAgent(input: { question: string; stock_code?: string }): Promise<AgentResearchResult> {
+  const stockCode = input.stock_code?.trim();
+  return postJson<AgentResearchResult>("/api/v1/agent/research", {
+    question: input.question,
+    ...(stockCode ? { stock_code: stockCode } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 持仓汇率刷新、持仓分析与账户管理
+// ---------------------------------------------------------------------------
+
+export interface FxRefreshResult {
+  as_of: string;
+  account_count: number;
+  refresh_enabled: boolean;
+  disabled_reason?: string | null;
+  pair_count: number;
+  updated_count: number;
+  stale_count: number;
+  error_count: number;
+}
+
+export interface PositionAnalysisResult {
+  task_id: string;
+  trace_id?: string;
+  status: string;
+  message: string;
+  analysis_phase?: string;
+}
+
+export function refreshPortfolioFx(params: { account_id?: number; as_of?: string } = {}): Promise<FxRefreshResult> {
+  return postJson<FxRefreshResult>(`/api/v1/portfolio/fx/refresh${query(params)}`);
+}
+
+export function analyzePortfolioPosition(symbol: string, input: { account_id?: number; analysis_phase?: string; force?: boolean } = {}): Promise<PositionAnalysisResult> {
+  return postJson<PositionAnalysisResult>(`/api/v1/portfolio/positions/${encodeURIComponent(symbol)}/analysis`, input);
+}
+
+export function updatePortfolioAccount(accountId: number, patch: {
+  name?: string;
+  broker?: string;
+  market?: string;
+  base_currency?: string;
+  owner_id?: string;
+  is_active?: boolean;
+}): Promise<PortfolioAccount> {
+  return request<PortfolioAccount>(`/api/v1/portfolio/accounts/${accountId}`, { method: "PUT", body: patch });
+}
+
+export function deletePortfolioAccount(accountId: number): Promise<{ deleted: number }> {
+  return deleteJson<{ deleted: number }>(`/api/v1/portfolio/accounts/${accountId}`);
+}
+
+// ---------------------------------------------------------------------------
+// 选股状态、热点与运行后续动作
+// ---------------------------------------------------------------------------
+
+export interface ScreeningStatusInfo {
+  enabled: boolean;
+  available: boolean;
+  engine?: string;
+  contract_version?: string;
+  version?: string;
+  strategy_count?: number;
+  supported_markets?: string[];
+  runs_persisted?: number;
+}
+
+export interface ScreeningHotspots {
+  enabled?: boolean;
+  provider?: string;
+  provider_used?: string;
+  hotspot_count?: number;
+  hotspots?: Record<string, unknown>[];
+  message?: string;
+}
+
+export interface ScreeningPromoteResult {
+  run_id: string;
+  top_n?: number;
+  added_count: number;
+  skipped_count?: number;
+  added?: { code: string; name?: string }[];
+  skipped?: { code: string; reason?: string }[];
+  watchlist_count?: number;
+}
+
+export interface ScreeningAnalyzeTopResult {
+  run_id: string;
+  top_n?: number;
+  report_type?: string;
+  requested?: number;
+  analyzed?: { code: string; name?: string; task_id?: string; status?: string }[];
+  message?: string;
+}
+
+export function fetchScreeningStatus(signal?: AbortSignal): Promise<ScreeningStatusInfo> {
+  return getJson<ScreeningStatusInfo>("/api/v1/screening/status", signal);
+}
+
+export function fetchScreeningHotspots(params: { provider?: string; top?: number } = {}, signal?: AbortSignal): Promise<ScreeningHotspots> {
+  return getJson<ScreeningHotspots>(`/api/v1/screening/hotspots${query(params)}`, signal);
+}
+
+export function promoteScreeningRun(runId: string, input: { top_n?: number } = {}): Promise<ScreeningPromoteResult> {
+  return postJson<ScreeningPromoteResult>(`/api/v1/screening/runs/${encodeURIComponent(runId)}/promote-watchlist`, input);
+}
+
+export function analyzeScreeningTop(runId: string, input: { top_n?: number; report_type?: string } = {}): Promise<ScreeningAnalyzeTopResult> {
+  return postJson<ScreeningAnalyzeTopResult>(`/api/v1/screening/runs/${encodeURIComponent(runId)}/analyze-top`, input);
+}
+
+// ---------------------------------------------------------------------------
 // 错误工具
 // ---------------------------------------------------------------------------
 

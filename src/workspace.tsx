@@ -47,13 +47,20 @@ import {
   errorMessage,
   fetchAlertRules,
   fetchAnalysisHistory,
+  fetchAnalysisReport,
+  fetchAnalysisReportMarkdown,
+  fetchAnalysisTaskFlow,
+  fetchAnalysisTaskStatus,
+  fetchAnalysisTasks,
   fetchQuote,
   fetchWatchlist,
   isServiceUnavailable,
+  triggerMarketReview,
+  type AnalysisReport,
   type AnalyzeResponse,
   type StockQuote,
 } from "./api";
-import { EmptyState, ErrorAlert, LoadingCard } from "./components";
+import { DisabledAlert, EmptyState, ErrorAlert, LoadingCard } from "./components";
 import { fmtDateTime, fmtPct, fmtPrice } from "./format";
 import { RightContextPanel } from "./chrome";
 
@@ -417,6 +424,19 @@ function RecentAnalyses(props: {
   );
 }
 
+function reportText(report: AnalysisReport | null | undefined, keys: string[]): string {
+  for (const key of keys) {
+    const value = report?.[key];
+    if (typeof value === "string" && value.trim()) return value;
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+  }
+  return "—";
+}
+
+function taskIdOf(task: { task_id?: string; id?: string }): string {
+  return task.task_id || task.id || "";
+}
+
 export function HomePage(props: {
   query: string;
   refreshTick?: number;
@@ -432,6 +452,14 @@ export function HomePage(props: {
   const analyzing = signal(false);
   const analyzeError = signal("");
   const analyzeResult = signal<AnalyzeResponse | null>(null);
+  const tasksTick = signal(0);
+  const selectedTaskId = signal("");
+  const selectedReportId = signal("");
+  const reviewDate = signal("");
+  const reviewBusy = signal(false);
+  const reviewResult = signal<{ task_id?: string; status?: string; message?: string | null } | null>(null);
+  const reviewError = signal("");
+  const reportTick = signal(0);
 
   const sourceKey = () => `${refreshTick()}|${props.refreshTick ?? 0}`;
   const history = resource(sourceKey, async (_tick, { signal: abort }) =>
@@ -446,6 +474,60 @@ export function HomePage(props: {
     () => (firstCode() ? firstCode() : null),
     async (code, { signal: abort }) => (code ? fetchQuote(code, abort) : null),
   );
+  const tasks = resource(tasksTick, async (_tick, { signal: abort }) =>
+    fetchAnalysisTasks({ limit: 20 }, abort),
+  );
+  const taskStatus = resource(
+    () => selectedTaskId() || null,
+    async (taskId, { signal: abort }) => (taskId ? fetchAnalysisTaskStatus(taskId, abort) : null),
+  );
+  const taskFlow = resource(
+    () => selectedTaskId() || null,
+    async (taskId, { signal: abort }) => (taskId ? fetchAnalysisTaskFlow(taskId, abort) : null),
+  );
+  const report = resource(
+    () => (selectedReportId() ? `${selectedReportId()}|${reportTick()}` : null),
+    async (key, { signal: abort }) => {
+      if (!key) return null;
+      const id = key.split("|")[0];
+      return fetchAnalysisReport(id, abort);
+    },
+  );
+  const reportMarkdown = resource(
+    () => (selectedReportId() ? `${selectedReportId()}|${reportTick()}` : null),
+    async (key, { signal: abort }) => {
+      if (!key) return null;
+      const id = key.split("|")[0];
+      return fetchAnalysisReportMarkdown(id, abort);
+    },
+  );
+  const taskItems = () => tasks()?.tasks ?? tasks()?.items ?? [];
+
+  const startMarketReview = async () => {
+    if (reviewBusy()) return;
+    reviewBusy.set(true);
+    reviewError.set("");
+    reviewResult.set(null);
+    try {
+      const date = reviewDate().trim();
+      const result = await triggerMarketReview({
+        region: "cn",
+        ...(date ? { trade_date: date } : {}),
+      });
+      reviewResult.set(result);
+      toast("市场复盘任务已创建", {
+        kind: "success",
+        description: result.task_id || result.message || "已接受",
+      });
+      tasksTick.set(tasksTick() + 1);
+    } catch (err) {
+      const message = isServiceUnavailable(err) ? "分析服务暂时不可用" : errorMessage(err);
+      reviewError.set(message);
+      toast("创建市场复盘失败", { kind: "error", description: message });
+    } finally {
+      reviewBusy.set(false);
+    }
+  };
 
   const codes = () => watchlist()?.stock_codes ?? [];
   const historyItems = () => history()?.items ?? [];
@@ -608,20 +690,200 @@ export function HomePage(props: {
           <View class="min-h-0 flex-1 flex-row">
             <View class="min-w-0 flex-1">
               <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
-                <Text class="text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>
-                  分析任务
-                </Text>
-                <Text class="text-sm text-muted-foreground">
-                  最近分析记录来自后端分析历史；运行选股和回测可前往对应模块。
-                </Text>
-                <RecentAnalyses
-                  items={historyItems()}
-                  total={historyTotal()}
-                  loading={history.loading() && !history()}
-                  error={history.error()}
-                  onRetry={() => history.refetch()}
-                  onAnalyze={props.onPick}
-                />
+                <View class="flex-row flex-wrap items-center justify-between gap-2">
+                  <View class="gap-0.5">
+                    <Text class="text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>
+                      分析任务
+                    </Text>
+                    <Text class="text-sm text-muted-foreground">
+                      查看后端分析任务、执行流程、历史报告，并可触发市场复盘。
+                    </Text>
+                  </View>
+                  <Button variant="outline" size="sm" onPress={() => tasksTick.set(tasksTick() + 1)} accessibilityLabel="刷新分析任务">
+                    <Text class="text-sm text-current">刷新任务</Text>
+                  </Button>
+                </View>
+
+                <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+                  <Text class="text-sm font-medium text-foreground">市场复盘</Text>
+                  <View class="flex-row flex-wrap items-end gap-2">
+                    <Input
+                      value={reviewDate()}
+                      onChange={({ value }) => reviewDate.set(value)}
+                      placeholder="可选交易日期 YYYY-MM-DD"
+                      accessibilityLabel="市场复盘日期"
+                      class="min-w-[180px] flex-1"
+                    />
+                    <Button size="sm" loading={reviewBusy()} onPress={startMarketReview} accessibilityLabel="创建市场复盘">
+                      <Text class="text-sm text-current">创建市场复盘</Text>
+                    </Button>
+                  </View>
+                  <If when={reviewError()}>
+                    <Text class="text-xs text-destructive">{reviewError()}</Text>
+                  </If>
+                  <If when={reviewResult()}>
+                    <Text class="text-xs text-muted-foreground">
+                      已提交任务 {reviewResult()!.task_id || "—"} · {reviewResult()!.status || "pending"}
+                    </Text>
+                  </If>
+                </View>
+
+                <View class="gap-2">
+                  <SectionHeader title="任务列表" meta={`共 ${taskItems().length} 条`} />
+                  <If when={tasks.error()}>
+                    <If when={isServiceUnavailable(tasks.error())}>
+                      <DisabledAlert title="分析任务不可用" onRetry={() => tasks.refetch()} />
+                    </If>
+                    <If when={!isServiceUnavailable(tasks.error())}>
+                      <ErrorAlert title="无法加载分析任务" error={tasks.error()} onRetry={() => tasks.refetch()} />
+                    </If>
+                  </If>
+                  <If when={tasks.loading() && !tasks()}>
+                    <LoadingCard rows={2} label="正在加载分析任务" />
+                  </If>
+                  <If when={tasks() && !tasks.error() && taskItems().length === 0}>
+                    <EmptyState icon={FlaskConical} title="暂无分析任务" description="创建分析或市场复盘后，任务会显示在这里。" />
+                  </If>
+                  <If when={taskItems().length > 0}>
+                    <View class="rounded-(--radius-md) border border-border bg-card">
+                      <Each of={taskItems()} key={(task) => taskIdOf(task) || `${task.created_at ?? ""}-${task.status ?? ""}`}>
+                        {(task) => (
+                          <View class="flex-row flex-wrap items-center gap-2 border-b border-border px-3 py-2 last:border-b-0">
+                            <Badge variant={task().status === "completed" ? "success" : task().status === "failed" ? "destructive" : "info"}>
+                              {task().status || "未知"}
+                            </Badge>
+                            <Text class="w-[128px] truncate text-xs text-foreground">{task().task_type || task().kind || "analysis"}</Text>
+                            <Text class="min-w-[140px] flex-1 truncate font-mono text-xs text-muted-foreground">
+                              {taskIdOf(task()) || "—"}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground">{fmtDateTime(task().created_at)}</Text>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              disabled={!taskIdOf(task())}
+                              onPress={() => selectedTaskId.set(taskIdOf(task()))}
+                              accessibilityLabel={`查看任务 ${taskIdOf(task())}`}
+                            >
+                              <Text class="text-xs text-current">详情</Text>
+                            </Button>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                  <If when={selectedTaskId()}>
+                    <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+                      <View class="flex-row flex-wrap items-center justify-between gap-2">
+                        <Text class="text-sm font-medium text-foreground">任务详情 {selectedTaskId()}</Text>
+                        <Button variant="ghost" size="xs" onPress={() => { taskStatus.refetch(); taskFlow.refetch(); }} accessibilityLabel="刷新任务详情">
+                          <Text class="text-xs text-current">刷新详情</Text>
+                        </Button>
+                      </View>
+                      <If when={taskStatus.error()}>
+                        <ErrorAlert title="无法加载任务状态" error={taskStatus.error()} onRetry={() => taskStatus.refetch()} />
+                      </If>
+                      <If when={taskStatus.loading() && !taskStatus()}>
+                        <LoadingCard rows={2} label="正在加载任务状态" />
+                      </If>
+                      <If when={taskStatus()}>
+                        <Text class="text-xs text-foreground">
+                          状态：{taskStatus()!.status} · 进度：{taskStatus()!.progress ?? 0}%
+                          {taskStatus()!.message ? ` · ${taskStatus()!.message}` : ""}
+                        </Text>
+                        <If when={taskStatus()!.error}>
+                          <Text class="text-xs text-destructive">错误：{taskStatus()!.error}</Text>
+                        </If>
+                        <If when={taskStatus()!.record_id}>
+                          <Button variant="outline" size="xs" class="self-start" onPress={() => selectedReportId.set(String(taskStatus()!.record_id))} accessibilityLabel="查看任务报告">
+                            <Text class="text-xs text-current">查看任务报告</Text>
+                          </Button>
+                        </If>
+                      </If>
+                      <If when={taskFlow.error()}>
+                        <ErrorAlert title="无法加载任务流程" error={taskFlow.error()} onRetry={() => taskFlow.refetch()} />
+                      </If>
+                      <If when={taskFlow()}>
+                        <Each of={taskFlow()!.steps ?? taskFlow()!.flow ?? []} key={(step, index) => `${index}-${step.step ?? ""}`}>
+                          {(step) => (
+                            <Text class="text-xs text-muted-foreground">· {step().step || "步骤"}：{step().status || "未知"}</Text>
+                          )}
+                        </Each>
+                      </If>
+                    </View>
+                  </If>
+                </View>
+
+                <View class="gap-2">
+                  <SectionHeader title="历史报告" meta={`共 ${historyTotal()} 条`} />
+                  <RecentAnalyses
+                    items={historyItems()}
+                    total={historyTotal()}
+                    loading={history.loading() && !history()}
+                    error={history.error()}
+                    onRetry={() => history.refetch()}
+                    onAnalyze={props.onPick}
+                  />
+                  <If when={historyItems().length > 0}>
+                    <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+                      <Text class="text-sm font-medium text-foreground">查看完整报告</Text>
+                      <View class="flex-row flex-wrap gap-2">
+                        <Each of={historyItems()} key={(item) => `${item.id ?? item.query_id}`}>
+                          {(item) => (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              disabled={item().id === null}
+                              onPress={() => selectedReportId.set(String(item().id ?? item().query_id))}
+                              accessibilityLabel={`查看报告 ${item().id ?? item().query_id}`}
+                            >
+                              <Text class="text-xs text-current">{item().stock_name || item().stock_code} #{item().id ?? item().query_id}</Text>
+                            </Button>
+                          )}
+                        </Each>
+                      </View>
+                      <If when={selectedReportId()}>
+                        <View class="gap-2 border-t border-border pt-2">
+                          <View class="flex-row flex-wrap items-center justify-between gap-2">
+                            <Text class="text-sm font-medium text-foreground">报告 {selectedReportId()}</Text>
+                            <Button variant="ghost" size="xs" onPress={() => reportTick.set(reportTick() + 1)} accessibilityLabel="刷新报告详情">
+                              <Text class="text-xs text-current">刷新报告</Text>
+                            </Button>
+                          </View>
+                          <If when={report.error()}>
+                            <ErrorAlert title="无法加载报告详情" error={report.error()} onRetry={() => report.refetch()} />
+                          </If>
+                          <If when={report.loading() && !report()}>
+                            <LoadingCard rows={2} label="正在加载报告详情" />
+                          </If>
+                          <If when={report()}>
+                            <Text class="text-sm text-foreground">
+                              {reportText(report(), ["stock_name", "stock_code"])} · 建议 {reportText(report(), ["operation_advice", "action_label", "action"])} · 评分 {reportText(report(), ["sentiment_score"])}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground">
+                              摘要：{reportText(report(), ["analysis_summary", "summary", "trend_prediction"])}
+                            </Text>
+                          </If>
+                          <If when={reportMarkdown.error()}>
+                            <ErrorAlert title="无法加载 Markdown 报告" error={reportMarkdown.error()} onRetry={() => reportMarkdown.refetch()} />
+                          </If>
+                          <If when={reportMarkdown.loading() && !reportMarkdown()}>
+                            <LoadingCard rows={2} label="正在加载 Markdown" />
+                          </If>
+                          <If when={reportMarkdown()}>
+                            <Text class="text-xs font-medium text-muted-foreground">Markdown</Text>
+                            <View class="max-h-64 gap-0 overflow-hidden rounded-(--radius-sm) bg-muted p-2">
+                              <Scroll class="max-h-60" contentClass="gap-0">
+                                <Each of={reportMarkdown()!.content.split("\n")} key={(line, index) => `${index}-${line}`}>
+                                  {(line) => <Text class="select-text font-mono text-xs text-foreground">{line() || " "}</Text>}
+                                </Each>
+                              </Scroll>
+                            </View>
+                          </If>
+                        </View>
+                      </If>
+                    </View>
+                  </If>
+                </View>
               </Scroll>
             </View>
             <RightContextPanel />

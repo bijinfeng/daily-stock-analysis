@@ -49,19 +49,27 @@ import {
   type SelectItem,
 } from "nsh-ui";
 import {
+  analyzeScreeningTop,
   checkScreeningHardFilters,
   createScreeningView,
   deleteScreeningView,
   errorMessage,
   fetchScreeningHistory,
+  fetchScreeningHotspots,
   fetchScreeningRun,
+  fetchScreeningStatus,
   fetchScreeningStrategies,
   fetchScreeningViews,
   isServiceUnavailable,
+  promoteScreeningRun,
   runScreening,
   type ScreeningCheckItem,
   type ScreeningCheckResult,
+  type ScreeningAnalyzeTopResult,
+  type ScreeningHotspots,
   type ScreeningPick,
+  type ScreeningPromoteResult,
+  type ScreeningStatusInfo,
   type ScreeningResult,
   type ScreeningRunSummary,
   type ScreeningSavedView,
@@ -1123,6 +1131,21 @@ function RunTab(props: {
 // History tab
 // ---------------------------------------------------------------------------
 
+function hotspotSummary(item: Record<string, unknown>): string {
+  const keys = ["rank", "code", "symbol", "name", "score", "heat", "change_pct", "reason", "topic", "title"];
+  const parts: string[] = [];
+  for (const key of keys) {
+    const value = item[key];
+    if (typeof value === "string" || typeof value === "number") parts.push(`${key}: ${value}`);
+  }
+  if (parts.length > 0) return parts.join(" · ");
+  return Object.entries(item)
+    .filter(([, value]) => typeof value === "string" || typeof value === "number" || typeof value === "boolean")
+    .slice(0, 5)
+    .map(([key, value]) => `${key}: ${value}`)
+    .join(" · ") || JSON.stringify(item);
+}
+
 function HistoryTab(props: {
   runs: ScreeningRunSummary[];
   loading: boolean;
@@ -1137,6 +1160,64 @@ function HistoryTab(props: {
     async (runId, { signal: abort }) => (runId ? fetchScreeningRun(runId, abort) : null),
   );
   const expanded = signal<string | null>(null);
+  const actionTopN = signal<number | null>(5);
+  const actionBusy = signal<"analyze" | "promote" | "">("");
+  const actionError = signal("");
+  const analyzeResult = signal<ScreeningAnalyzeTopResult | null>(null);
+  const promoteResult = signal<ScreeningPromoteResult | null>(null);
+
+  const doAnalyzeTop = async () => {
+    if (actionBusy()) return;
+    const runId = props.selectedRunId;
+    if (!runId) return;
+    actionBusy.set("analyze");
+    actionError.set("");
+    analyzeResult.set(null);
+    promoteResult.set(null);
+    try {
+      const topN = actionTopN();
+      const result = await analyzeScreeningTop(runId, {
+        report_type: "detailed",
+        ...(topN !== null && topN > 0 ? { top_n: topN } : {}),
+      });
+      analyzeResult.set(result);
+      toast("已提交前 N 名分析", {
+        kind: "success",
+        description: result.message || `已提交 ${result.analyzed?.length ?? result.requested ?? 0} 个`,
+      });
+    } catch (err) {
+      const message = isServiceUnavailable(err) ? "分析服务暂时不可用" : errorMessage(err);
+      actionError.set(message);
+      toast("提交分析失败", { kind: "error", description: message });
+    } finally {
+      actionBusy.set("");
+    }
+  };
+
+  const doPromote = async () => {
+    if (actionBusy()) return;
+    const runId = props.selectedRunId;
+    if (!runId) return;
+    actionBusy.set("promote");
+    actionError.set("");
+    analyzeResult.set(null);
+    promoteResult.set(null);
+    try {
+      const topN = actionTopN();
+      const result = await promoteScreeningRun(runId, topN !== null && topN > 0 ? { top_n: topN } : {});
+      promoteResult.set(result);
+      toast("已加入自选", {
+        kind: "success",
+        description: `新增 ${result.added_count} 个，跳过 ${result.skipped_count ?? 0} 个`,
+      });
+    } catch (err) {
+      const message = isServiceUnavailable(err) ? "自选服务暂时不可用" : errorMessage(err);
+      actionError.set(message);
+      toast("加入自选失败", { kind: "error", description: message });
+    } finally {
+      actionBusy.set("");
+    }
+  };
 
   return (
     <View class="flex-row flex-wrap gap-4">
@@ -1258,6 +1339,65 @@ function HistoryTab(props: {
             <If when={!detail()?.result}>
               <EmptyState icon={CircleAlert} title="该运行没有保存结果" description="数据库中的结果字段为空或无法解析。" />
             </If>
+            <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+              <Text class="text-sm font-medium text-foreground">后续动作</Text>
+              <View class="flex-row flex-wrap items-end gap-2">
+                <Field class="w-[140px]">
+                  <FieldLabel><Text>前 N 名</Text></FieldLabel>
+                  <NumberInput
+                    value={actionTopN()}
+                    onChange={({ value }) => actionTopN.set(value)}
+                    min={1}
+                    max={50}
+                    accessibilityLabel="后续动作前 N 名"
+                  />
+                </Field>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  loading={actionBusy() === "analyze"}
+                  disabled={actionBusy() !== ""}
+                  onPress={doAnalyzeTop}
+                  accessibilityLabel="分析前 N 名"
+                >
+                  <Text class="text-sm text-current">分析前 N 名</Text>
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  loading={actionBusy() === "promote"}
+                  disabled={actionBusy() !== ""}
+                  onPress={doPromote}
+                  accessibilityLabel="前 N 名加入自选"
+                >
+                  <Text class="text-sm text-current">加入自选</Text>
+                </Button>
+              </View>
+              <If when={actionError()}>
+                <Text class="text-xs text-destructive">{actionError()}</Text>
+              </If>
+              <If when={analyzeResult()}>
+                <View class="gap-1">
+                  <Text class="text-xs text-foreground">
+                    已提交 {analyzeResult()!.analyzed?.length ?? analyzeResult()!.requested ?? 0} 个分析任务
+                    {analyzeResult()!.message ? ` · ${analyzeResult()!.message}` : ""}
+                  </Text>
+                  <Each of={analyzeResult()!.analyzed ?? []} key={(item, index) => `${index}-${item.code}`}>
+                    {(item) => (
+                      <Text class="text-xs text-muted-foreground">
+                        · {item().code} {item().name || ""} · {item().status || "pending"} · {item().task_id || "—"}
+                      </Text>
+                    )}
+                  </Each>
+                </View>
+              </If>
+              <If when={promoteResult()}>
+                <Text class="text-xs text-foreground">
+                  新增 {promoteResult()!.added_count} 个，跳过 {promoteResult()!.skipped_count ?? 0} 个
+                  {promoteResult()!.watchlist_count !== undefined ? `，自选总数 ${promoteResult()!.watchlist_count}` : ""}
+                </Text>
+              </If>
+            </View>
           </If>
         </If>
       </View>
@@ -1428,8 +1568,23 @@ export function ScreenerPage() {
   const riskEnabled = signal(true);
   const portfolioEnabled = signal(true);
   const lastResult = signal<ScreeningResult | null>(null);
+  const hotspotProvider = signal("");
+  const hotspotTop = signal<number | null>(10);
+  const hotspotTick = signal(0);
 
   const catalog = resource(async ({ signal: abort }) => fetchScreeningStrategies(abort));
+  const screeningStatus = resource(async ({ signal: abort }) => fetchScreeningStatus(abort));
+  const hotspots = resource(
+    () => `${hotspotProvider().trim()}|${hotspotTop() ?? ""}|${hotspotTick()}`,
+    async (_key, { signal: abort }) =>
+      fetchScreeningHotspots(
+        {
+          ...(hotspotProvider().trim() ? { provider: hotspotProvider().trim() } : {}),
+          ...(hotspotTop() !== null && hotspotTop()! > 0 ? { top: hotspotTop()! } : {}),
+        },
+        abort,
+      ),
+  );
   const savedViews = resource(async ({ signal: abort }) => fetchScreeningViews(abort));
   const history = resource(
     () => `${historyTick()}|${selectedStrategy()}|${market()}`,
@@ -1502,6 +1657,8 @@ export function ScreenerPage() {
     catalog.refetch();
     savedViews.refetch();
     refreshHistory();
+    screeningStatus.refetch();
+    hotspotTick.set(hotspotTick() + 1);
   };
 
   const currentDisplay = () => {
@@ -1580,6 +1737,115 @@ export function ScreenerPage() {
           onDelete={removeSavedView}
           strategyLabel={(name) => strategyName(strategies(), name)}
         />
+
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-semibold text-foreground">选股引擎状态与市场热点</Text>
+            <Button
+              variant="outline"
+              size="xs"
+              onPress={() => {
+                screeningStatus.refetch();
+                hotspotTick.set(hotspotTick() + 1);
+              }}
+              accessibilityLabel="刷新选股状态与热点"
+            >
+              <Text class="text-xs text-current">刷新状态/热点</Text>
+            </Button>
+          </View>
+          <If when={screeningStatus.error()}>
+            <If when={isServiceUnavailable(screeningStatus.error())}>
+              <DisabledAlert title="选股状态不可用" onRetry={() => screeningStatus.refetch()} />
+            </If>
+            <If when={!isServiceUnavailable(screeningStatus.error())}>
+              <ErrorAlert title="无法加载选股状态" error={screeningStatus.error()} onRetry={() => screeningStatus.refetch()} />
+            </If>
+          </If>
+          <If when={screeningStatus.loading() && !screeningStatus()}>
+            <LoadingCard rows={1} label="正在加载选股状态" />
+          </If>
+          <If when={screeningStatus()}>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Badge variant={screeningStatus()!.enabled ? "success" : "secondary"} presentation="dot">
+                {screeningStatus()!.enabled ? "已启用" : "未启用"}
+              </Badge>
+              <Badge variant={screeningStatus()!.available ? "success" : "warning"} presentation="dot">
+                {screeningStatus()!.available ? "可用" : "不可用"}
+              </Badge>
+              <Badge variant="secondary">engine {screeningStatus()!.engine || "—"}</Badge>
+              <Badge variant="secondary">v{screeningStatus()!.version || screeningStatus()!.contract_version || "—"}</Badge>
+              <Badge variant="secondary">策略 {screeningStatus()!.strategy_count ?? "—"}</Badge>
+              <Badge variant="secondary">持久化运行 {screeningStatus()!.runs_persisted ?? "—"}</Badge>
+              <If when={(screeningStatus()!.supported_markets?.length ?? 0) > 0}>
+                <Badge variant="outline">{screeningStatus()!.supported_markets!.join(" / ")}</Badge>
+              </If>
+            </View>
+          </If>
+          <View class="flex-row flex-wrap items-end gap-2">
+            <Field class="min-w-[140px] flex-1">
+              <FieldLabel><Text>热点来源（可选）</Text></FieldLabel>
+              <Input
+                value={hotspotProvider()}
+                onChange={({ value }) => hotspotProvider.set(value)}
+                placeholder="例如 eastmoney"
+                accessibilityLabel="热点来源"
+              />
+            </Field>
+            <Field class="w-[120px]">
+              <FieldLabel><Text>热点数量</Text></FieldLabel>
+              <NumberInput
+                value={hotspotTop()}
+                onChange={({ value }) => hotspotTop.set(value)}
+                min={1}
+                max={50}
+                accessibilityLabel="热点数量"
+              />
+            </Field>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={hotspots.loading()}
+              onPress={() => hotspotTick.set(hotspotTick() + 1)}
+              accessibilityLabel="加载市场热点"
+            >
+              <Text class="text-sm text-current">加载热点</Text>
+            </Button>
+          </View>
+          <If when={hotspots.error()}>
+            <If when={isServiceUnavailable(hotspots.error())}>
+              <DisabledAlert title="市场热点不可用" onRetry={() => hotspots.refetch()} />
+            </If>
+            <If when={!isServiceUnavailable(hotspots.error())}>
+              <ErrorAlert title="无法加载市场热点" error={hotspots.error()} onRetry={() => hotspots.refetch()} />
+            </If>
+          </If>
+          <If when={hotspots.loading() && !hotspots()}>
+            <LoadingCard rows={2} label="正在加载市场热点" />
+          </If>
+          <If when={hotspots()}>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Badge variant={hotspots()!.enabled === false ? "secondary" : "info"}>
+                {hotspots()!.provider_used ? `来源 ${hotspots()!.provider_used}` : hotspots()!.provider || "热点"}
+              </Badge>
+              <Badge variant="secondary">共 {hotspots()!.hotspot_count ?? hotspots()!.hotspots?.length ?? 0} 条</Badge>
+            </View>
+            <If when={hotspots()!.message}>
+              <Text class="text-xs text-muted-foreground">{hotspots()!.message}</Text>
+            </If>
+            <If when={(hotspots()!.hotspots?.length ?? 0) === 0}>
+              <Text class="text-xs text-muted-foreground">暂无热点数据。</Text>
+            </If>
+            <If when={(hotspots()!.hotspots?.length ?? 0) > 0}>
+              <View class="gap-1">
+                <Each of={hotspots()!.hotspots ?? []} key={(item, index) => `${index}-${hotspotSummary(item)}`}>
+                  {(item) => (
+                    <Text class="select-text text-xs text-foreground">· {hotspotSummary(item())}</Text>
+                  )}
+                </Each>
+              </View>
+            </If>
+          </If>
+        </View>
 
         <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
           <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">

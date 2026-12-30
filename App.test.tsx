@@ -199,7 +199,7 @@ test("switches workspace tabs", async () => {
   await app.press("role:tab[决策信号]");
   await app.waitFor("今日决策信号");
   await app.press("role:tab[分析任务]");
-  await app.waitFor("最近分析记录来自后端分析历史；运行选股和回测可前往对应模块。");
+  await app.waitFor("查看后端分析任务、执行流程、历史报告，并可触发市场复盘。");
   await app.press("role:tab[概览]");
   await app.waitFor("重点自选");
 });
@@ -2806,4 +2806,632 @@ test("localizes legacy import details, issues and skipped items", async () => {
   expect(text).toContain("登录凭据");
   expect(text).toContain("已跳过");
   expect(text).not.toContain("oauth");
+});
+
+// ---------------------------------------------------------------------------
+// Round B：系统配置/运维、数据中心、任务历史、深度研究、持仓与选股动作
+// ---------------------------------------------------------------------------
+
+const systemConfigFixture = {
+  config_version: "v1",
+  items: [{ key: "llm.model", value: "gpt-x", is_masked: false, raw_value_exists: true }],
+  values: { "llm.model": "gpt-x" },
+  schema: {
+    fields: [
+      { key: "llm.model", type: "string", required: true, secret: false, default: "", description: "LLM model" },
+    ],
+  },
+};
+
+const systemConfigSchemaFixture = {
+  version: "v1",
+  fields: [
+    { key: "llm.model", type: "string", required: true, secret: false, default: "", description: "LLM model" },
+  ],
+};
+
+test("Round B: edits validates saves exports and imports system config", async () => {
+  let validated: Record<string, unknown> | null = null;
+  let saved: Record<string, unknown> | null = null;
+  let imported: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/system/config`]: { body: systemConfigFixture },
+      [`GET ${API}/api/v1/system/config/schema`]: { body: systemConfigSchemaFixture },
+      [`POST ${API}/api/v1/system/config/validate`]: (request: { body: string }) => {
+        validated = JSON.parse(request.body);
+        return { body: { valid: true, issues: [] } };
+      },
+      [`PUT ${API}/api/v1/system/config`]: (request: { body: string }) => {
+        saved = JSON.parse(request.body);
+        return {
+          body: { config_version: "v2", updated_count: 1, reloaded: true, config: { "llm.model": "gpt-y" } },
+        };
+      },
+      [`GET ${API}/api/v1/system/config/export`]: {
+        body: { config_version: "v1", content: "llm.model: gpt-x", exported_at: "2026-12-30T10:00:00Z" },
+      },
+      [`POST ${API}/api/v1/system/config/import`]: (request: { body: string }) => {
+        imported = JSON.parse(request.body);
+        return { body: { config_version: "v3", imported_count: 1, reloaded: true } };
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[系统配置]");
+  await app.waitFor("llm.model");
+  await app.clear("label:配置值 llm.model");
+  await app.type("label:配置值 llm.model", "gpt-y");
+  await app.press("label:校验系统配置");
+  await app.waitFor("配置校验通过");
+  const validatedBody = validated as Record<string, unknown> | null;
+  const validatedItems = validatedBody?.items as { key: string; value: string }[] | undefined;
+  expect(validatedItems?.[0]?.key).toBe("llm.model");
+  expect(validatedItems?.[0]?.value).toBe("gpt-y");
+  await app.press("label:保存系统配置");
+  await app.waitFor("已保存 1 项配置");
+  const savedBody = saved as Record<string, unknown> | null;
+  expect(savedBody?.config_version).toBe("v1");
+  const savedItems = savedBody?.items as { key: string; value: string }[] | undefined;
+  expect(savedItems?.[0]?.value).toBe("gpt-y");
+  await app.press("label:导出系统配置");
+  await app.waitFor("llm.model: gpt-x");
+  await app.type("label:导入配置内容", "llm.model=other");
+  await app.press("label:导入系统配置");
+  await app.waitFor("已导入 1 项配置");
+  const importedBody = imported as Record<string, unknown> | null;
+  expect(importedBody?.content).toBe("llm.model=other");
+});
+
+test("Round B: shows doctor, scheduler busy conflict and successful run", async () => {
+  let calls = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/system/doctor`]: {
+        body: {
+          generated_at: "2026-12-30T10:00:00Z",
+          ok: true,
+          storage: { path: "/data/dsa.db", migrations_applied: 5, integrity_ok: true },
+          checks: [
+            { id: "sqlite", status: "ok", message: "database ready" },
+            { id: "llm", status: "warn", message: "no provider" },
+          ],
+        },
+      },
+      [`GET ${API}/api/v1/system/scheduler/status`]: {
+        body: {
+          running: false,
+          enabled: true,
+          scheduler: "in-process",
+          interval_minutes: 30,
+          last_run_at: "2026-12-30T09:30:00Z",
+          next_run_at: "2026-12-30T10:30:00Z",
+          stats: {},
+          last_error: null,
+        },
+      },
+      [`POST ${API}/api/v1/system/scheduler/run-now`]: () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            status: 409,
+            body: { error: "scheduler_busy", message: "A scheduled analysis is already running", reason: "analysis_already_running" },
+          };
+        }
+        return {
+          body: {
+            accepted: true,
+            task_id: "task-run-1",
+            started_at: "2026-12-30T10:00:00Z",
+            finished_at: "2026-12-30T10:00:02Z",
+            message: "analysis completed",
+            stats: {},
+            error: null,
+            running: false,
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[系统运维]");
+  await app.waitFor("系统诊断");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("整体正常");
+  expect(text).toContain("sqlite");
+  expect(text).toContain("/data/dsa.db");
+  expect(text).toContain("in-process");
+  await app.press("label:立即运行调度");
+  await app.waitFor("已有分析任务正在运行，请稍后重试");
+  await app.press("label:立即运行调度");
+  await app.waitFor("调度已执行：analysis completed");
+  expect(app.texts().join(" ")).toContain("task-run-1");
+});
+
+const dataOverviewFixture = {
+  generated_at: "2026-12-30T10:00:00Z",
+  providers: [{ id: "tencent", enabled: true, healthy: true, latency_ms: 12, last_error: null }],
+  provider_order: ["tencent"],
+  cache: { hits: 10, misses: 2 },
+  datasets: [{ name: "daily_bars", rows: 1000, from_date: "2026-01-01", to_date: "2026-12-30" }],
+  capabilities: { realtime_quote: true, daily_history: true, intraday: false, fundamentals: true, news: true, portfolio: true, screening: true, backtest: true },
+};
+
+const intelligenceSourceFixture = {
+  id: 7,
+  name: "财联社热门",
+  source_type: "rss",
+  url: "https://example.com/rss",
+  enabled: true,
+  scope_type: "market",
+  market: "cn",
+  last_status: "ok",
+};
+
+test("Round B: data overview, intelligence sources fetch search and sentiment", async () => {
+  let created: Record<string, unknown> | null = null;
+  let tested: Record<string, unknown> | null = null;
+  let narrative: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: dataRoutes({
+      [`GET ${API}/api/v1/data/overview`]: { body: dataOverviewFixture },
+      [`GET ${API}/api/v1/data/capabilities`]: { body: dataOverviewFixture },
+      [`GET ${API}/api/v1/intelligence/sources?page_size=50`]: {
+        body: { items: [intelligenceSourceFixture], total: 1 },
+      },
+      [`GET ${API}/api/v1/intelligence/items?page_size=30`]: {
+        body: {
+          items: [
+            {
+              id: 11,
+              source_id: 7,
+              source_name: "财联社热门",
+              source_type: "rss",
+              title: "茅台发布年报",
+              summary: "业绩稳健",
+              url: "https://example.com/news/11",
+              published_at: "2026-12-30T09:00:00Z",
+              fetched_at: "2026-12-30T09:05:00Z",
+              market: "cn",
+            },
+          ],
+          total: 1,
+        },
+      },
+      [`POST ${API}/api/v1/intelligence/sources/test`]: (request: { body: string }) => {
+        tested = JSON.parse(request.body);
+        return { body: { ok: true, source: { name: "测试源" }, fetched_count: 3, sample_items: [] } };
+      },
+      [`POST ${API}/api/v1/intelligence/sources`]: (request: { body: string }) => {
+        created = JSON.parse(request.body);
+        return { body: { ...intelligenceSourceFixture, id: 8, name: "测试源" } };
+      },
+      [`POST ${API}/api/v1/intelligence/sources/7/fetch`]: {
+        body: { message: "fetched 2 items", fetched_count: 2, inserted_count: 1 },
+      },
+      [`GET ${API}/api/v1/intelligence/search?q=%E8%8C%85%E5%8F%B0`]: {
+        body: {
+          query: "茅台",
+          provider: "search",
+          count: 1,
+          results: [
+            { title: "茅台搜索命中", url: "https://example.com/s/1", snippet: "搜索结果摘要", source: "web", provider: "search", published_at: "2026-12-30T08:00:00Z" },
+          ],
+        },
+      },
+      [`GET ${API}/api/v1/market-sentiment/snapshots?end_date=2026-12-30&limit=30`]: {
+        body: {
+          items: [
+            {
+              market: "cn",
+              trade_date: "2026-12-30",
+              quality_status: "ok",
+              metrics: { advancing_count: 3000, declining_count: 1800, limit_up_count: 60, advancing_ratio: 0.62 },
+              narrative: { analysis: "情绪偏暖" },
+            },
+          ],
+        },
+      },
+      [`GET ${API}/api/v1/market-sentiment/trend?end_date=2026-12-30&limit=30`]: {
+        body: {
+          end_date: "2026-12-30",
+          window_sessions: 30,
+          session_dates: ["2026-12-30"],
+          missing_dates: [],
+          items: [
+            {
+              trade_date: "2026-12-30",
+              metrics: { advancing_count: 3000, declining_count: 1800, limit_up_count: 60 },
+            },
+          ],
+        },
+      },
+      [`POST ${API}/api/v1/market-sentiment/narratives`]: (request: { body: string }) => {
+        narrative = JSON.parse(request.body);
+        return {
+          body: {
+            trade_date: "2026-12-30",
+            narrative: { analysis: "生成的情绪分析", next_day_watch: "关注量能", risk_notes: "注意回落" },
+            persisted: true,
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:数据中心");
+  await app.press("role:tab[数据概览]");
+  await app.waitFor("tencent");
+  const overviewText = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(overviewText).toContain("daily_bars");
+  expect(overviewText).toContain("实时行情");
+  expect(overviewText).toContain("10");
+
+  await app.press("role:tab[情报]");
+  await app.waitFor("财联社热门");
+  await app.waitFor("茅台发布年报");
+  const intelText = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(intelText).toContain("业绩稳健");
+  await app.type("label:情报源名称", "测试源");
+  await app.type("label:情报源 URL", "https://example.com/test");
+  await app.press("label:测试情报源");
+  await app.waitFor("连接测试成功，抓取到 3 条样例");
+  const testedBody = tested as Record<string, unknown> | null;
+  expect(testedBody?.name).toBe("测试源");
+  await app.press("label:创建情报源");
+  await app.waitFor("情报源已创建：测试源");
+  const createdBody = created as Record<string, unknown> | null;
+  expect(createdBody?.url).toBe("https://example.com/test");
+  expect(createdBody?.source_type).toBe("rss");
+  await app.press("label:抓取情报源 财联社热门");
+  await app.waitFor("财联社热门 抓取完成：fetched 2 items");
+  await app.type("label:情报搜索词", "茅台");
+  await app.press("label:搜索情报");
+  await app.waitFor("茅台搜索命中");
+  expect(app.texts().join(" ")).toContain("搜索结果摘要");
+
+  await app.press("role:tab[市场情绪]");
+  await app.waitFor("情绪快照");
+  await app.waitFor("情绪偏暖");
+  const sentimentText = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(sentimentText).toContain("上涨 3000");
+  expect(sentimentText).toContain("情绪趋势");
+  await app.type("label:叙述交易日期", "2026-12-30");
+  await app.type("label:情绪叙述文本", "市场情绪平稳");
+  await app.press("label:生成情绪叙述");
+  await app.waitFor("分析：生成的情绪分析");
+  const narrativeBody = narrative as Record<string, unknown> | null;
+  expect(narrativeBody?.trade_date).toBe("2026-12-30");
+  expect(narrativeBody?.text).toBe("市场情绪平稳");
+});
+
+test("Round B: analysis tasks, flow, report markdown and market review", async () => {
+  let review: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/v1/analysis/tasks?limit=20`]: {
+        body: {
+          total: 1,
+          tasks: [
+            {
+              task_id: "task-1",
+              task_type: "stock_analysis",
+              status: "completed",
+              progress: 100,
+              created_at: "2026-12-30T09:00:00Z",
+            },
+          ],
+        },
+      },
+      [`GET ${API}/api/v1/analysis/status/task-1`]: {
+        body: {
+          task_id: "task-1",
+          trace_id: "trace-1",
+          kind: "analysis",
+          task_type: "stock_analysis",
+          status: "completed",
+          progress: 100,
+          message: "done",
+          error: null,
+          record_id: "1",
+          result: {},
+          flow: [],
+        },
+      },
+      [`GET ${API}/api/v1/analysis/tasks/task-1/flow`]: {
+        body: { task_id: "task-1", status: "completed", steps: [{ step: "fetch_quote", status: "completed" }] },
+      },
+      [`GET ${API}/api/v1/analysis/status/task-review`]: {
+        body: { task_id: "task-review", status: "pending", progress: 0 },
+      },
+      [`GET ${API}/api/v1/analysis/tasks/task-review/flow`]: {
+        body: { task_id: "task-review", status: "pending", steps: [] },
+      },
+      [`GET ${API}/api/v1/history/1`]: {
+        body: {
+          id: 1,
+          stock_code: "600519",
+          stock_name: "贵州茅台",
+          operation_advice: "买入",
+          sentiment_score: 75,
+          analysis_summary: "趋势向好",
+        },
+      },
+      [`GET ${API}/api/v1/history/1/markdown`]: {
+        body: { content: "# 贵州茅台分析\n\n趋势向好，建议关注量能。" },
+      },
+      [`POST ${API}/api/v1/analysis/market-review`]: (request: { body: string }) => {
+        review = JSON.parse(request.body);
+        return { body: { task_id: "task-review", status: "pending", message: "accepted" } };
+      },
+    }),
+  });
+  await app.press("role:tab[分析任务]");
+  await app.waitFor("task-1");
+  await app.press("label:查看任务 task-1");
+  await app.waitFor("· fetch_quote：completed");
+  const taskText = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(taskText).toContain("状态：completed");
+  expect(taskText).toContain("查看任务报告");
+  await app.press("label:查看报告 1");
+  await app.waitFor("# 贵州茅台分析");
+  const reportText = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(reportText).toContain("趋势向好，建议关注量能。");
+  expect(reportText).toContain("建议 买入");
+  await app.type("label:市场复盘日期", "2026-12-29");
+  await app.press("label:创建市场复盘");
+  await app.waitFor("task-review");
+  const reviewBody = review as Record<string, unknown> | null;
+  expect(reviewBody?.region).toBe("cn");
+  expect(reviewBody?.trade_date).toBe("2026-12-29");
+});
+
+test("Round B: agent skills list and deep research", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: agentRoutes({
+      [`GET ${API}/api/v1/agent/skills`]: {
+        body: {
+          skills: [
+            { id: "research", name: "深度研究", description: "多步研究并汇总来源", category: "research", version: "1.0" },
+          ],
+          default_skill_id: "research",
+        },
+      },
+      [`POST ${API}/api/v1/agent/research`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          body: {
+            success: true,
+            content: "深度研究结论：估值合理，关注现金流。",
+            sources: [{ title: "年报", url: "https://example.com/report" }],
+            token_usage: 321,
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:策略问股");
+  await app.waitFor("可用技能");
+  await app.waitFor("多步研究并汇总来源");
+  await app.press("label:切换到深度研究");
+  await app.waitFor("开始深度研究");
+  await app.type("label:深度研究问题", "分析 600519 的估值与风险");
+  await app.type("label:深度研究股票代码", "600519");
+  await app.press("label:开始深度研究");
+  await app.waitFor("深度研究结论：估值合理，关注现金流。");
+  expect(app.texts().join(" ")).toContain("年报 — https://example.com/report");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.question).toBe("分析 600519 的估值与风险");
+  expect(body?.stock_code).toBe("600519");
+});
+
+test("Round B: portfolio FX refresh and position analysis", async () => {
+  let analyzed: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`POST ${API}/api/v1/portfolio/fx/refresh`]: {
+        body: {
+          as_of: "2026-12-30",
+          account_count: 1,
+          refresh_enabled: true,
+          pair_count: 2,
+          updated_count: 2,
+          stale_count: 0,
+          error_count: 0,
+        },
+      },
+      [`POST ${API}/api/v1/portfolio/positions/600519/analysis`]: (request: { body: string }) => {
+        analyzed = JSON.parse(request.body);
+        return {
+          status: 202,
+          body: { task_id: "task-pos-1", status: "pending", message: "持仓分析已排队", analysis_phase: "auto" },
+        };
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("华泰主账户");
+  await app.press("label:分析持仓 600519");
+  await app.waitFor("持仓分析任务 task-pos-1 · 持仓分析已排队");
+  const analyzedBody = analyzed as Record<string, unknown> | null;
+  expect(analyzedBody?.account_id).toBeUndefined();
+  await app.press("label:刷新汇率");
+  await app.waitFor("汇率截至 2026-12-30 · 币种对 2 · 更新 2 · 过期 0 · 失败 0");
+  expect(app.texts().join(" ")).toContain("更新 2");
+});
+
+test("Round B: portfolio account edit", async () => {
+  let updated: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`PUT ${API}/api/v1/portfolio/accounts/1`]: (request: { body: string }) => {
+        updated = JSON.parse(request.body);
+        return { body: { ...portfolioAccount, name: "新账户" } };
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("华泰主账户");
+  await app.press("label:编辑账户 华泰主账户");
+  await app.waitFor("编辑组合账户");
+  await app.clear("label:编辑账户名称");
+  await app.type("label:编辑账户名称", "新账户");
+  await app.press("label:保存账户修改");
+  await app.waitFor("账户已更新");
+  const updatedBody = updated as Record<string, unknown> | null;
+  expect(updatedBody?.name).toBe("新账户");
+});
+
+test("Round B: portfolio account delete", async () => {
+  let deleted = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`DELETE ${API}/api/v1/portfolio/accounts/1`]: () => {
+        deleted += 1;
+        return { body: { deleted: 1 } };
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("华泰主账户");
+  await app.press("label:删除账户 华泰主账户");
+  await app.waitFor("删除账户 华泰主账户？");
+  await app.press("label:确认删除账户");
+  await app.waitFor("账户已删除");
+  expect(deleted).toBe(1);
+});
+
+test("Round B: screening status, hotspots, analyze top and promote watchlist", async () => {
+  let analyzed: Record<string, unknown> | null = null;
+  let promoted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: screeningRoutes({
+      [`GET ${API}/api/v1/screening/status`]: {
+        body: {
+          enabled: true,
+          available: true,
+          engine: "screening-core",
+          contract_version: "v1",
+          version: "0.2.0",
+          strategy_count: 2,
+          supported_markets: ["cn", "us"],
+          runs_persisted: 3,
+        },
+      },
+      [`GET ${API}/api/v1/screening/hotspots?top=10`]: {
+        body: {
+          enabled: true,
+          provider_used: "eastmoney",
+          hotspot_count: 1,
+          hotspots: [{ rank: 1, code: "300750", name: "宁德时代", score: 95 }],
+          message: "",
+        },
+      },
+      [`GET ${API}/api/v1/screening/history/run-1`]: { body: screeningRun },
+      [`POST ${API}/api/v1/screening/runs/run-1/analyze-top`]: (request: { body: string }) => {
+        analyzed = JSON.parse(request.body);
+        return {
+          body: {
+            run_id: "run-1",
+            top_n: 5,
+            requested: 1,
+            analyzed: [{ code: "600001", name: "示例银行", task_id: "task-top-1", status: "pending" }],
+            message: "submitted",
+          },
+        };
+      },
+      [`POST ${API}/api/v1/screening/runs/run-1/promote-watchlist`]: (request: { body: string }) => {
+        promoted = JSON.parse(request.body);
+        return { body: { run_id: "run-1", top_n: 5, added_count: 1, skipped_count: 0, added: [{ code: "600001", name: "示例银行" }], watchlist_count: 2 } };
+      },
+    }),
+  });
+  await app.press("label:智能选股");
+  await app.waitFor("双低选股");
+  await app.waitFor("选股引擎状态与市场热点");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("screening-core");
+  expect(text).toContain("持久化运行 3");
+  expect(text).toContain("宁德时代");
+  expect(text).toContain("来源 eastmoney");
+  await app.press("text:历史记录");
+  await app.waitFor("查看选股运行 run-1");
+  await app.press("label:查看选股运行 run-1");
+  await app.waitFor("后续动作");
+  await app.press("label:分析前 N 名");
+  await app.waitFor("已提交 1 个分析任务 · submitted");
+  const analyzedBody = analyzed as Record<string, unknown> | null;
+  expect(analyzedBody?.top_n).toBe(5);
+  expect(analyzedBody?.report_type).toBe("detailed");
+  await app.press("label:前 N 名加入自选");
+  await app.waitFor("新增 1 个，跳过 0 个，自选总数 2");
+  const promotedBody = promoted as Record<string, unknown> | null;
+  expect(promotedBody?.top_n).toBe(5);
+});
+
+test("Round B: toggles auth protection off and on from settings overview", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/auth/status`]: {
+        body: {
+          authEnabled: true,
+          loggedIn: true,
+          passwordSet: true,
+          passwordChangeable: true,
+          setupState: "enabled",
+        },
+      },
+      [`GET ${API}/api/auth/status`]: {
+        body: {
+          authEnabled: true,
+          loggedIn: true,
+          passwordSet: true,
+          passwordChangeable: true,
+          setupState: "enabled",
+        },
+      },
+      [`POST ${API}/api/v1/auth/settings`]: (request: { body: string }) => {
+        const body = JSON.parse(request.body) as Record<string, unknown>;
+        bodies.push(body);
+        return {
+          body: {
+            authEnabled: body.authEnabled === true,
+            loggedIn: true,
+            passwordSet: true,
+            passwordChangeable: true,
+            setupState: body.authEnabled === true ? "enabled" : "disabled",
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.waitFor("登录保护开关");
+  await app.type("label:认证开关当前密码", "old-secret");
+  await app.press("label:关闭登录保护");
+  await app.waitFor("登录保护已关闭");
+  expect(bodies.length).toBe(1);
+  expect(bodies[0]?.authEnabled).toBe(false);
+  expect(bodies[0]?.currentPassword).toBe("old-secret");
 });

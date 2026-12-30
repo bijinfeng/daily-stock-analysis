@@ -35,6 +35,7 @@ import {
   FieldLabel,
   Input,
   Select,
+  Switch,
   Tabs,
   TabsContent,
   TabsList,
@@ -51,10 +52,12 @@ import {
   type SelectItem,
 } from "nsh-ui";
 import {
+  analyzePortfolioPosition,
   commitCsvImport,
   commitPortfolioImport,
   createPortfolioAccount,
   createPortfolioTrade,
+  deletePortfolioAccount,
   deletePortfolioTrade,
   errorMessage,
   fetchCsvBrokers,
@@ -66,13 +69,17 @@ import {
   isServiceUnavailable,
   parseCsvImport,
   parsePortfolioImport,
+  refreshPortfolioFx,
+  updatePortfolioAccount,
   type AccountSnapshot,
   type CsvCommitResult,
   type CsvParseResult,
+  type FxRefreshResult,
   type PortfolioAccount,
   type PortfolioImportFormat,
   type PortfolioPosition,
   type PortfolioTrade,
+  type PositionAnalysisResult,
   type RiskReport,
 } from "../api";
 import {
@@ -231,6 +238,116 @@ function AccountDialog(props: { open: boolean; onClose: () => void; onCreated: (
           </Button>
           <Button onPress={submit} loading={busy()} accessibilityLabel="确认创建账户">
             <Text class="text-sm text-current">创建账户</Text>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function AccountEditDialog(props: {
+  account: PortfolioAccount;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const account = props.account;
+  const name = signal(account.name ?? "");
+  const broker = signal(account.broker ?? "");
+  const market = signal(account.market ?? "cn");
+  const currency = signal(account.base_currency ?? "CNY");
+  const active = signal(account.is_active !== false);
+  const error = signal("");
+  const busy = signal(false);
+
+  const submit = async () => {
+    if (busy()) return;
+    if (!name().trim()) {
+      error.set("请输入账户名称");
+      return;
+    }
+    error.set("");
+    busy.set(true);
+    try {
+      await updatePortfolioAccount(account.id, {
+        name: name().trim(),
+        broker: broker().trim() || undefined,
+        market: market(),
+        base_currency: currency().trim() || undefined,
+        is_active: active(),
+      });
+      toast("账户已更新", { kind: "success" });
+      props.onClose();
+      props.onSaved();
+    } catch (err) {
+      error.set(errorMessage(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  return (
+    <Dialog open={true} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
+      <DialogContent class="sm:max-w-[480px]">
+        <DialogHeader>
+          <DialogTitle>编辑组合账户</DialogTitle>
+          <DialogDescription>修改账户 {account.name} 的基础信息与启用状态。</DialogDescription>
+        </DialogHeader>
+        <View class="gap-3 py-2">
+          <Field>
+            <FieldLabel><Text>账户名称</Text></FieldLabel>
+            <Input
+              value={name()}
+              onChange={({ value }) => name.set(value)}
+              placeholder="例如 华泰主账户"
+              accessibilityLabel="编辑账户名称"
+            />
+          </Field>
+          <Field>
+            <FieldLabel><Text>券商</Text></FieldLabel>
+            <Input
+              value={broker()}
+              onChange={({ value }) => broker.set(value)}
+              placeholder="可选，例如 huatai"
+              accessibilityLabel="编辑账户券商"
+            />
+          </Field>
+          <View class="flex-row flex-wrap gap-3">
+            <Field class="min-w-[140px] flex-1">
+              <FieldLabel><Text>市场</Text></FieldLabel>
+              <Select
+                items={MARKET_ITEMS}
+                value={market()}
+                onChange={({ value }) => { if (value) market.set(value); }}
+                accessibilityLabel="编辑账户市场"
+              />
+            </Field>
+            <Field class="min-w-[140px] flex-1">
+              <FieldLabel><Text>本位币</Text></FieldLabel>
+              <Input
+                value={currency()}
+                onChange={({ value }) => currency.set(value)}
+                placeholder="CNY"
+                accessibilityLabel="编辑账户本位币"
+              />
+            </Field>
+          </View>
+          <Switch
+            checked={active()}
+            onChange={({ checked }) => active.set(checked)}
+            accessibilityLabel="编辑账户启用状态"
+          >
+            <Text class="text-sm text-foreground">启用账户</Text>
+          </Switch>
+          <If when={error()}>
+            <FieldError>{error()}</FieldError>
+          </If>
+        </View>
+        <DialogFooter>
+          <Button variant="outline" onPress={props.onClose} accessibilityLabel="取消编辑账户">
+            <Text class="text-sm text-current">取消</Text>
+          </Button>
+          <Button onPress={submit} loading={busy()} accessibilityLabel="保存账户修改">
+            <Text class="text-sm text-current">保存修改</Text>
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -497,7 +614,11 @@ function RiskCounts(props: { report: RiskReport }) {
   );
 }
 
-function PositionRow(props: { position: PortfolioPosition }) {
+function PositionRow(props: {
+  position: PortfolioPosition;
+  onAnalyze: (symbol: string) => void;
+  analyzing: boolean;
+}) {
   const position = () => props.position;
   return (
     <TableRow>
@@ -533,6 +654,17 @@ function PositionRow(props: { position: PortfolioPosition }) {
           {position().price_available ? (position().price_stale ? "估值过期" : "已估值") : "无价格"}
         </Badge>
       </TableCell>
+      <TableCell class="w-[76px] flex-none items-start px-2">
+        <Button
+          variant="ghost"
+          size="xs"
+          loading={props.analyzing}
+          onPress={() => props.onAnalyze(position().symbol)}
+          accessibilityLabel={`分析持仓 ${position().symbol}`}
+        >
+          <Text class="text-xs text-current">分析</Text>
+        </Button>
+      </TableCell>
     </TableRow>
   );
 }
@@ -541,6 +673,10 @@ function PositionsTab(props: {
   snapshot: PortfolioSnapshotLike;
   risk: RiskReport | null;
   accounts: PortfolioAccount[];
+  analyzingSymbol: string;
+  onAnalyze: (symbol: string) => void;
+  onEditAccount: (account: PortfolioAccount) => void;
+  onDeleteAccount: (account: PortfolioAccount) => void;
 }) {
   const snapshot = () => props.snapshot;
   const positions = (): PortfolioPosition[] =>
@@ -611,11 +747,18 @@ function PositionsTab(props: {
                 <TableHead class="w-[112px] flex-none items-end px-2">浮盈</TableHead>
                 <TableHead class="w-[104px] flex-none items-end px-2">浮盈%</TableHead>
                 <TableHead class="w-[76px] flex-none items-start px-2">估值</TableHead>
+                <TableHead class="w-[76px] flex-none items-start px-2">操作</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               <Each of={positions()} key={(item) => `${item.market}-${item.symbol}-${item.currency}`}>
-                {(item) => <PositionRow position={item()} />}
+                {(item) => (
+                  <PositionRow
+                    position={item()}
+                    analyzing={props.analyzingSymbol === item().symbol}
+                    onAnalyze={props.onAnalyze}
+                  />
+                )}
               </Each>
             </TableBody>
           </Table>
@@ -629,7 +772,31 @@ function PositionsTab(props: {
             <View class="min-w-[260px] flex-1 gap-2 rounded-(--radius-md) border border-border bg-card p-3">
               <View class="flex-row flex-wrap items-center justify-between gap-2">
                 <Text class="truncate text-sm font-semibold text-foreground">{account().account_name}</Text>
-                <Badge variant="secondary">{account().base_currency}</Badge>
+                <View class="flex-row items-center gap-1">
+                  <Badge variant="secondary">{account().base_currency}</Badge>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => {
+                      const found = props.accounts.find((item) => item.id === account().account_id);
+                      if (found) props.onEditAccount(found);
+                    }}
+                    accessibilityLabel={`编辑账户 ${account().account_name}`}
+                  >
+                    <Text class="text-xs text-current">编辑</Text>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => {
+                      const found = props.accounts.find((item) => item.id === account().account_id);
+                      if (found) props.onDeleteAccount(found);
+                    }}
+                    accessibilityLabel={`删除账户 ${account().account_name}`}
+                  >
+                    <Text class="text-xs text-destructive">删除</Text>
+                  </Button>
+                </View>
               </View>
               <View class="flex-row flex-wrap gap-3">
                 <MetricCell label="总权益" value={fmtAmount(account().total_equity)} />
@@ -1164,6 +1331,15 @@ export function HoldingsPage() {
   const accountDialog = signal(false);
   const tradeDialog = signal(false);
   const lastUpdated = signal("");
+  const fxBusy = signal(false);
+  const fxResult = signal<FxRefreshResult | null>(null);
+  const fxError = signal("");
+  const analyzingSymbol = signal("");
+  const analysisResult = signal<PositionAnalysisResult | null>(null);
+  const analysisError = signal("");
+  const editingAccount = signal<PortfolioAccount | null>(null);
+  const deletingAccount = signal<PortfolioAccount | null>(null);
+  const deletingBusy = signal(false);
 
   const accounts = resource(
     () => `accounts|${refreshTick()}`,
@@ -1192,6 +1368,65 @@ export function HoldingsPage() {
     lastUpdated.set(new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }));
   };
 
+  const doRefreshFx = async () => {
+    if (fxBusy()) return;
+    fxBusy.set(true);
+    fxError.set("");
+    fxResult.set(null);
+    try {
+      const result = await refreshPortfolioFx({ account_id: accountId() ?? undefined });
+      fxResult.set(result);
+      toast("汇率刷新完成", {
+        kind: "success",
+        description: result.refresh_enabled
+          ? `更新 ${result.updated_count} 对，过期 ${result.stale_count} 对`
+          : result.disabled_reason || "汇率刷新未启用",
+      });
+      refresh();
+    } catch (err) {
+      const message = isServiceUnavailable(err) ? "汇率服务暂时不可用" : errorMessage(err);
+      fxError.set(message);
+      toast("汇率刷新失败", { kind: "error", description: message });
+    } finally {
+      fxBusy.set(false);
+    }
+  };
+
+  const doAnalyzePosition = async (symbol: string) => {
+    if (analyzingSymbol()) return;
+    analyzingSymbol.set(symbol);
+    analysisError.set("");
+    analysisResult.set(null);
+    try {
+      const result = await analyzePortfolioPosition(symbol, { account_id: accountId() ?? undefined });
+      analysisResult.set(result);
+      toast("持仓分析已提交", { kind: "success", description: result.task_id });
+    } catch (err) {
+      const message = isServiceUnavailable(err) ? "分析服务暂时不可用" : errorMessage(err);
+      analysisError.set(message);
+      toast("持仓分析提交失败", { kind: "error", description: message });
+    } finally {
+      analyzingSymbol.set("");
+    }
+  };
+
+  const doDeleteAccount = async () => {
+    const target = deletingAccount();
+    if (!target || deletingBusy()) return;
+    deletingBusy.set(true);
+    try {
+      await deletePortfolioAccount(target.id);
+      toast("账户已删除", { kind: "success", description: target.name });
+      if (accountId() === target.id) accountId.set(null);
+      deletingAccount.set(null);
+      refresh();
+    } catch (err) {
+      toast("删除账户失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      deletingBusy.set(false);
+    }
+  };
+
   const serviceError = () => {
     if (snapshot.error() && isServiceUnavailable(snapshot.error())) return snapshot.error();
     if (accounts.error() && isServiceUnavailable(accounts.error())) return accounts.error();
@@ -1213,6 +1448,15 @@ export function HoldingsPage() {
             </Button>
             <Button
               variant="outline"
+              onPress={doRefreshFx}
+              loading={fxBusy()}
+              accessibilityLabel="刷新汇率"
+            >
+              <Icon icon={RefreshCw} size={16} class="text-current" />
+              <Text class="text-sm text-current">刷新汇率</Text>
+            </Button>
+            <Button
+              variant="outline"
               onPress={refresh}
               loading={snapshot.state() === "pending" || snapshot.state() === "refreshing"}
               accessibilityLabel="刷新持仓"
@@ -1229,6 +1473,30 @@ export function HoldingsPage() {
       </If>
       <If when={accounts.error() && !isServiceUnavailable(accounts.error())}>
         <ErrorAlert title="无法加载账户" error={accounts.error()} onRetry={() => accounts.refetch()} />
+      </If>
+      <If when={fxError()}>
+        <ErrorAlert title="汇率刷新失败" error={fxError()} onRetry={doRefreshFx} />
+      </If>
+      <If when={fxResult()}>
+        <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-md) border border-border bg-card px-3 py-2">
+          <Text class="text-xs text-foreground">
+            汇率截至 {fxResult()!.as_of} · 币种对 {fxResult()!.pair_count} · 更新 {fxResult()!.updated_count} · 过期 {fxResult()!.stale_count} · 失败 {fxResult()!.error_count}
+          </Text>
+          <If when={!fxResult()!.refresh_enabled}>
+            <Badge variant="warning">未启用{fxResult()!.disabled_reason ? `：${fxResult()!.disabled_reason}` : ""}</Badge>
+          </If>
+        </View>
+      </If>
+      <If when={analysisError()}>
+        <ErrorAlert title="持仓分析提交失败" error={analysisError()} onRetry={() => analysisError.set("")} />
+      </If>
+      <If when={analysisResult()}>
+        <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-md) border border-border bg-card px-3 py-2">
+          <Badge variant="info">{analysisResult()!.status}</Badge>
+          <Text class="text-xs text-foreground">
+            持仓分析任务 {analysisResult()!.task_id} · {analysisResult()!.message || "已提交"}
+          </Text>
+        </View>
       </If>
 
       <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
@@ -1278,7 +1546,15 @@ export function HoldingsPage() {
             <LoadingCard rows={4} label="正在加载持仓" />
           </If>
           <If when={snapshot() && !snapshot.error()}>
-            <PositionsTab snapshot={snapshot()!} risk={risk() ?? null} accounts={accountList()} />
+            <PositionsTab
+              snapshot={snapshot()!}
+              risk={risk() ?? null}
+              accounts={accountList()}
+              analyzingSymbol={analyzingSymbol()}
+              onAnalyze={doAnalyzePosition}
+              onEditAccount={(account) => editingAccount.set(account)}
+              onDeleteAccount={(account) => deletingAccount.set(account)}
+            />
           </If>
           <If when={!snapshot() && !snapshot.loading() && !snapshot.error()}>
             <EmptyState
@@ -1324,6 +1600,34 @@ export function HoldingsPage() {
         onClose={() => tradeDialog.set(false)}
         onCreated={refresh}
       />
+      <If when={editingAccount()}>
+        <AccountEditDialog
+          account={editingAccount()!}
+          onClose={() => editingAccount.set(null)}
+          onSaved={refresh}
+        />
+      </If>
+      <AlertDialog
+        open={deletingAccount() !== null}
+        onOpenChange={({ open, reason }) => {
+          if (!open && reason !== "select") deletingAccount.set(null);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除账户 {deletingAccount()?.name ?? ""}？</AlertDialogTitle>
+            <AlertDialogDescription>
+              账户会被停用（软删除），其历史交易与持仓记录仍保留在后端。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消删除账户">取消</AlertDialogCancel>
+            <AlertDialogAction accessibilityLabel="确认删除账户" onPress={doDeleteAccount} loading={deletingBusy()}>
+              <Text class="text-sm text-current">确认删除</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Scroll>
   );
 }

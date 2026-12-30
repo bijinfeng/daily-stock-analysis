@@ -51,6 +51,16 @@ import {
   fetchHealth,
   fetchNotifyChannels,
   fetchPlugins,
+  fetchSchedulerStatus,
+  fetchSystemConfig,
+  fetchSystemConfigSchema,
+  fetchSystemDoctor,
+  exportSystemConfig,
+  importSystemConfig,
+  updateSystemConfig,
+  updateAuthSettings,
+  validateSystemConfig,
+  runSchedulerNow,
   changePassword,
   isServiceUnavailable,
   scanLegacyImport,
@@ -58,7 +68,14 @@ import {
   validateLegacyImport,
   type AgentModel,
   type AgentStatus,
+  type ConfigIssue,
+  type ConfigItem,
+  type ConfigSchemaField,
   type Health,
+  type SchedulerRunResult,
+  type SchedulerStatus,
+  type SystemConfigExport,
+  type SystemDoctor,
   type LegacyImportApplyResult,
   type LegacyImportItem,
   type LegacyImportScan,
@@ -78,6 +95,8 @@ import {
 type SettingsSection =
   | "overview"
   | "plugins"
+  | "system-config"
+  | "system-ops"
   | "appearance"
   | "notifications"
   | "integrations"
@@ -141,6 +160,56 @@ function OverviewPanel() {
   const confirmPassword = signal("");
   const changingPassword = signal(false);
   const passwordError = signal("");
+  const authActionPassword = signal("");
+  const authActionConfirm = signal("");
+  const authActionBusy = signal(false);
+  const authActionError = signal("");
+
+  const setAuthEnabled = async (target: boolean) => {
+    if (authActionBusy()) return;
+    const current = auth()!;
+    const secret = authActionPassword();
+    const confirm = authActionConfirm();
+    if (!target) {
+      if (!secret.trim()) {
+        authActionError.set("关闭登录保护前请输入当前密码");
+        return;
+      }
+    } else if (current.passwordSet) {
+      if (!secret.trim()) {
+        authActionError.set("开启登录保护前请输入当前密码");
+        return;
+      }
+    } else {
+      if (!secret.trim()) {
+        authActionError.set("请输入要设置的管理员密码");
+        return;
+      }
+      if (secret !== confirm) {
+        authActionError.set("两次输入的密码不一致");
+        return;
+      }
+    }
+    authActionError.set("");
+    authActionBusy.set(true);
+    try {
+      if (target && !current.passwordSet) {
+        await updateAuthSettings({ authEnabled: true, password: secret, passwordConfirm: confirm });
+      } else {
+        await updateAuthSettings({ authEnabled: target, currentPassword: secret });
+      }
+      authActionPassword.set("");
+      authActionConfirm.set("");
+      toast(target ? "登录保护已开启" : "登录保护已关闭", { kind: "success" });
+      auth.refetch();
+    } catch (err) {
+      const message = errorMessage(err);
+      authActionError.set(message);
+      toast(target ? "开启登录保护失败" : "关闭登录保护失败", { kind: "error", description: message });
+    } finally {
+      authActionBusy.set(false);
+    }
+  };
 
   const submitPasswordChange = async () => {
     if (changingPassword()) return;
@@ -333,6 +402,68 @@ function OverviewPanel() {
               </Button>
             </View>
           </If>
+          <View class="h-px bg-border" />
+          <View class="gap-3">
+            <Text class="text-sm font-medium text-foreground">登录保护开关</Text>
+            <If when={auth()!.authEnabled}>
+              <Field>
+                <FieldLabel><Text>当前密码</Text></FieldLabel>
+                <Input
+                  value={authActionPassword()}
+                  onChange={({ value }) => { authActionPassword.set(value); if (authActionError()) authActionError.set(""); }}
+                  accessibilityLabel="认证开关当前密码"
+                  masked={true}
+                  autoComplete="current-password"
+                />
+              </Field>
+              <Button variant="outline" size="sm" loading={authActionBusy()} onPress={() => setAuthEnabled(false)} accessibilityLabel="关闭登录保护" class="self-start">
+                <Text class="text-sm text-current">关闭登录保护</Text>
+              </Button>
+            </If>
+            <If when={!auth()!.authEnabled && auth()!.passwordSet}>
+              <Field>
+                <FieldLabel><Text>当前密码</Text></FieldLabel>
+                <Input
+                  value={authActionPassword()}
+                  onChange={({ value }) => { authActionPassword.set(value); if (authActionError()) authActionError.set(""); }}
+                  accessibilityLabel="认证开关当前密码"
+                  masked={true}
+                  autoComplete="current-password"
+                />
+              </Field>
+              <Button variant="outline" size="sm" loading={authActionBusy()} onPress={() => setAuthEnabled(true)} accessibilityLabel="开启登录保护" class="self-start">
+                <Text class="text-sm text-current">开启登录保护</Text>
+              </Button>
+            </If>
+            <If when={!auth()!.authEnabled && !auth()!.passwordSet}>
+              <Field>
+                <FieldLabel><Text>管理员密码</Text></FieldLabel>
+                <Input
+                  value={authActionPassword()}
+                  onChange={({ value }) => { authActionPassword.set(value); if (authActionError()) authActionError.set(""); }}
+                  accessibilityLabel="认证开关管理员密码"
+                  masked={true}
+                  autoComplete="new-password"
+                />
+              </Field>
+              <Field>
+                <FieldLabel><Text>确认密码</Text></FieldLabel>
+                <Input
+                  value={authActionConfirm()}
+                  onChange={({ value }) => { authActionConfirm.set(value); if (authActionError()) authActionError.set(""); }}
+                  accessibilityLabel="认证开关确认密码"
+                  masked={true}
+                  autoComplete="new-password"
+                />
+              </Field>
+              <Button variant="outline" size="sm" loading={authActionBusy()} onPress={() => setAuthEnabled(true)} accessibilityLabel="开启并设置密码" class="self-start">
+                <Text class="text-sm text-current">开启并设置密码</Text>
+              </Button>
+            </If>
+            <If when={authActionError()}>
+              <Text class="text-xs text-destructive">{authActionError()}</Text>
+            </If>
+          </View>
         </View>
       </If>
     </View>
@@ -567,6 +698,495 @@ function PluginsPanel() {
             </Each>
           </View>
         </If>
+      </If>
+    </View>
+  );
+}
+
+function configDisplayValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return JSON.stringify(value);
+}
+
+function schemaDescription(fields: ConfigSchemaField[], key: string): string {
+  const field = fields.find((item) => item.key === key);
+  if (!field) return "";
+  const parts: string[] = [];
+  if (field.type) parts.push(field.type);
+  if (field.required) parts.push("必填");
+  if (field.secret) parts.push("敏感");
+  if (field.default !== null && field.default !== undefined) parts.push(`默认 ${configDisplayValue(field.default)}`);
+  if (field.description) parts.push(field.description);
+  return parts.join(" · ");
+}
+
+function configFieldDescription(description: string): string {
+  const text = description.trim();
+  const map: Record<string, string> = {
+    "Preferred LLM provider id": "首选 LLM Provider 标识",
+    "Default generation model": "默认生成模型",
+    "OpenAI-compatible base URL": "OpenAI 兼容的接口地址",
+    "API key for the default LLM provider": "默认 LLM Provider 的 API Key",
+    "Agent chat backend id": "Agent 对话后端标识",
+    "Enable the in-process scheduler": "启用进程内定时调度",
+    "Scheduled analysis interval in minutes": "定时分析间隔（分钟）",
+    "Enable screening endpoints": "启用选股接口",
+    "Allow online FX rate refresh for portfolio snapshots": "允许组合快照在线刷新汇率",
+    "Days of intelligence items kept before retention cleanup": "情报条目保留天数",
+  };
+  return map[text] ?? text;
+}
+
+function errorStatus(error: unknown): number | null {
+  if (typeof error === "object" && error !== null && "status" in error) {
+    const status = (error as { status?: unknown }).status;
+    return typeof status === "number" ? status : null;
+  }
+  return null;
+}
+
+function SystemConfigPanel() {
+  const refreshTick = signal(0);
+  const config = resource(refreshTick, async (_tick, { signal: abort }) => fetchSystemConfig(abort));
+  const schema = resource(async ({ signal: abort }) => fetchSystemConfigSchema(abort));
+  const draft = signal<Record<string, string>>({});
+  const addedKey = signal("");
+  const addedValue = signal("");
+  const issues = signal<ConfigIssue[]>([]);
+  const message = signal("");
+  const busy = signal("");
+  const exportResult = signal<SystemConfigExport | null>(null);
+  const importText = signal("");
+
+  const fields = (): ConfigSchemaField[] => schema()?.fields ?? config()?.schema?.fields ?? [];
+  const items = (): ConfigItem[] => config()?.items ?? [];
+  const itemByKey = (key: string) => items().find((item) => item.key === key);
+
+  const valueText = (item: ConfigItem): string => {
+    const edits = draft();
+    return item.key in edits ? edits[item.key] : configDisplayValue(item.value);
+  };
+
+  const coerceValue = (key: string, raw: string): unknown => {
+    const field = fields().find((item) => item.key === key);
+    const original = itemByKey(key)?.value;
+    const type = field?.type ?? (typeof original === "boolean" ? "boolean" : typeof original === "number" ? "number" : "string");
+    if (type === "boolean") {
+      const lower = raw.trim().toLowerCase();
+      return lower === "true" || lower === "1" || lower === "yes";
+    }
+    if (type === "number") {
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) ? parsed : raw;
+    }
+    return raw;
+  };
+
+  const pendingItems = (): ConfigItem[] => {
+    const edits = draft();
+    const result: ConfigItem[] = Object.entries(edits).map(([key, raw]) => ({
+      key,
+      value: coerceValue(key, raw),
+    }));
+    const key = addedKey().trim();
+    if (key) result.push({ key, value: coerceValue(key, addedValue()) });
+    return result;
+  };
+
+  const validate = async () => {
+    const pending = pendingItems();
+    if (pending.length === 0) {
+      message.set("没有待校验的修改");
+      return;
+    }
+    busy.set("validate");
+    issues.set([]);
+    try {
+      const result = await validateSystemConfig(pending);
+      issues.set(result.issues ?? []);
+      message.set(result.valid ? "配置校验通过" : `发现 ${result.issues.length} 个配置问题`);
+      toast(result.valid ? "配置校验通过" : "配置校验未通过", { kind: result.valid ? "success" : "error" });
+    } catch (err) {
+      message.set(errorMessage(err));
+      toast("配置校验失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      busy.set("");
+    }
+  };
+
+  const save = async () => {
+    const pending = pendingItems();
+    if (pending.length === 0) {
+      message.set("没有待保存的修改");
+      return;
+    }
+    busy.set("save");
+    issues.set([]);
+    try {
+      const result = await updateSystemConfig({
+        config_version: config()?.config_version,
+        items: pending,
+      });
+      draft.set({});
+      addedKey.set("");
+      addedValue.set("");
+      message.set(`已保存 ${result.updated_count} 项配置`);
+      toast("配置已保存", { kind: "success", description: `更新 ${result.updated_count} 项` });
+      config.refetch();
+    } catch (err) {
+      const detail = errorStatus(err) === 409 ? "配置已被其他会话修改，请刷新后重试" : errorMessage(err);
+      message.set(detail);
+      toast("保存配置失败", { kind: "error", description: detail });
+    } finally {
+      busy.set("");
+    }
+  };
+
+  const doExport = async () => {
+    busy.set("export");
+    try {
+      const result = await exportSystemConfig();
+      exportResult.set(result);
+      toast("配置已导出", { kind: "success" });
+    } catch (err) {
+      toast("导出配置失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      busy.set("");
+    }
+  };
+
+  const doImport = async () => {
+    const content = importText();
+    if (!content.trim()) {
+      message.set("请先粘贴要导入的配置内容");
+      return;
+    }
+    busy.set("import");
+    try {
+      const result = await importSystemConfig({
+        content,
+        config_version: config()?.config_version,
+      });
+      importText.set("");
+      draft.set({});
+      message.set(`已导入 ${result.imported_count} 项配置`);
+      toast("配置已导入", { kind: "success", description: `${result.imported_count} 项` });
+      config.refetch();
+    } catch (err) {
+      const detail = errorStatus(err) === 409 ? "配置已被其他会话修改，请刷新后重试" : errorMessage(err);
+      message.set(detail);
+      toast("导入配置失败", { kind: "error", description: detail });
+    } finally {
+      busy.set("");
+    }
+  };
+
+  return (
+    <View class="gap-4">
+      <SectionHeading
+        title="系统配置"
+        description="查看并编辑系统键值配置，支持校验、保存、导出与导入。"
+        badge={<Badge variant="secondary">config</Badge>}
+      />
+
+      <If when={config.error()}>
+        <If when={isServiceUnavailable(config.error())}>
+          <DisabledAlert title="系统配置不可用" onRetry={() => config.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(config.error())}>
+          <ErrorAlert title="无法加载系统配置" error={config.error()} onRetry={() => config.refetch()} />
+        </If>
+      </If>
+      <If when={config.loading() && !config()}>
+        <LoadingCard rows={4} label="正在加载系统配置" />
+      </If>
+
+      <If when={config() && !config.error()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-medium text-foreground">配置项</Text>
+            <Badge variant="secondary">版本 {config()!.config_version}</Badge>
+          </View>
+          <If when={items().length === 0}>
+            <Text class="text-xs text-muted-foreground">当前没有已保存的系统配置，可在下方新增。</Text>
+          </If>
+          <Each of={items()} key={(item) => item.key}>
+            {(item) => (
+              <View class="gap-1 border-t border-border pt-3">
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Text class="font-mono text-xs font-medium text-foreground">{item().key}</Text>
+                  <If when={item().is_masked}>
+                    <Badge variant="warning">已脱敏</Badge>
+                  </If>
+                  <If when={draft()[item().key] !== undefined}>
+                    <Badge variant="info">已修改</Badge>
+                  </If>
+                </View>
+                <Input
+                  value={valueText(item())}
+                  onChange={({ value }) => {
+                    draft.set({ ...draft(), [item().key]: value });
+                    issues.set([]);
+                  }}
+                  accessibilityLabel={`配置值 ${item().key}`}
+                  placeholder={item().is_masked ? "输入新值以覆盖已脱敏内容" : "配置值"}
+                />
+                <If when={schemaDescription(fields(), item().key).length > 0}>
+                  <Text class="text-xs text-muted-foreground">
+                    {configFieldDescription(schemaDescription(fields(), item().key))}
+                  </Text>
+                </If>
+              </View>
+            )}
+          </Each>
+        </View>
+
+        <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
+          <Text class="text-sm font-medium text-foreground">新增配置项</Text>
+          <View class="flex-row flex-wrap gap-2">
+            <Input
+              value={addedKey()}
+              onChange={({ value }) => addedKey.set(value)}
+              placeholder="配置键，例如 llm_provider"
+              accessibilityLabel="新增配置键"
+              class="min-w-[180px] flex-1"
+            />
+            <Input
+              value={addedValue()}
+              onChange={({ value }) => addedValue.set(value)}
+              placeholder="配置值"
+              accessibilityLabel="新增配置值"
+              class="min-w-[180px] flex-1"
+            />
+          </View>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" loading={busy() === "validate"} onPress={validate} accessibilityLabel="校验系统配置">
+              <Text class="text-sm text-current">校验配置</Text>
+            </Button>
+            <Button size="sm" loading={busy() === "save"} onPress={save} accessibilityLabel="保存系统配置">
+              <Text class="text-sm text-current">保存配置</Text>
+            </Button>
+            <Button variant="outline" size="sm" loading={busy() === "export"} onPress={doExport} accessibilityLabel="导出系统配置">
+              <Text class="text-sm text-current">导出配置</Text>
+            </Button>
+            <Button variant="ghost" size="sm" onPress={() => { config.refetch(); schema.refetch(); }} accessibilityLabel="刷新系统配置">
+              <Text class="text-sm text-current">刷新</Text>
+            </Button>
+          </View>
+          <If when={message()}>
+            <Text class="text-xs text-muted-foreground">{message()}</Text>
+          </If>
+          <Each of={issues()} key={(issue) => issue.key}>
+            {(issue) => (
+              <Text class="text-xs text-destructive">{issue().key}：{issue().message}</Text>
+            )}
+          </Each>
+        </View>
+
+        <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
+          <Text class="text-sm font-medium text-foreground">导入配置</Text>
+          <Input
+            value={importText()}
+            onChange={({ value }) => importText.set(value)}
+            placeholder="粘贴 .env 格式内容，例如 LLM_PROVIDER=openai"
+            accessibilityLabel="导入配置内容"
+          />
+          <Button variant="outline" size="sm" loading={busy() === "import"} onPress={doImport} accessibilityLabel="导入系统配置" class="self-start">
+            <Text class="text-sm text-current">导入配置</Text>
+          </Button>
+          <If when={exportResult()}>
+            <View class="gap-1 border-t border-border pt-3">
+              <Text class="text-xs font-medium text-muted-foreground">
+                导出内容（版本 {exportResult()!.config_version} · {exportResult()!.exported_at}）
+              </Text>
+              <Each of={exportResult()!.content.split("\n")} key={(line, index) => `${index}-${line}`}>
+                {(line) => <Text class="select-text font-mono text-xs text-foreground">{line() || " "}</Text>}
+              </Each>
+            </View>
+          </If>
+        </View>
+
+        <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
+          <Text class="text-sm font-medium text-foreground">配置字段说明</Text>
+          <If when={fields().length === 0}>
+            <Text class="text-xs text-muted-foreground">暂无字段说明。</Text>
+          </If>
+          <Each of={fields()} key={(field) => field.key}>
+            {(field) => (
+              <View class="flex-row flex-wrap items-baseline gap-2 border-t border-border pt-2">
+                <Text class="font-mono text-xs font-medium text-foreground">{field().key}</Text>
+                <Badge variant="secondary">{field().type}</Badge>
+                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">
+                  {configFieldDescription(field().description ?? "")}
+                </Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function doctorStatusLabel(status: string): string {
+  if (status === "ok") return "正常";
+  if (status === "warn") return "警告";
+  if (status === "error") return "异常";
+  return status || "未知";
+}
+
+function doctorStatusTone(status: string): BadgeVariant {
+  if (status === "ok") return "success";
+  if (status === "warn") return "warning";
+  if (status === "error") return "destructive";
+  return "secondary";
+}
+
+function SystemOpsPanel() {
+  const refreshTick = signal(0);
+  const doctor = resource(refreshTick, async (_tick, { signal: abort }) => fetchSystemDoctor(abort));
+  const scheduler = resource(refreshTick, async (_tick, { signal: abort }) => fetchSchedulerStatus(abort));
+  const running = signal(false);
+  const runResult = signal<SchedulerRunResult | null>(null);
+  const runError = signal("");
+
+  const refresh = () => refreshTick.set(refreshTick() + 1);
+
+  const runNow = async () => {
+    if (running()) return;
+    running.set(true);
+    runError.set("");
+    runResult.set(null);
+    try {
+      const result = await runSchedulerNow();
+      runResult.set(result);
+      toast("已触发定时分析", { kind: "success", description: result.message || result.task_id || "已接受" });
+      scheduler.refetch();
+    } catch (err) {
+      const conflict = errorStatus(err) === 409;
+      const detail = conflict ? "已有分析任务正在运行，请稍后重试" : errorMessage(err);
+      runError.set(detail);
+      toast(conflict ? "调度器正忙" : "触发调度失败", { kind: conflict ? "warning" : "error", description: detail });
+    } finally {
+      running.set(false);
+    }
+  };
+
+  return (
+    <View class="gap-4">
+      <SectionHeading
+        title="系统运维"
+        description="查看自检诊断、定时调度状态，并手动触发一次分析。"
+        badge={<Badge variant="secondary">ops</Badge>}
+      />
+
+      <If when={doctor.error()}>
+        <If when={isServiceUnavailable(doctor.error())}>
+          <DisabledAlert title="运维诊断不可用" onRetry={() => doctor.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(doctor.error())}>
+          <ErrorAlert title="无法加载系统诊断" error={doctor.error()} onRetry={() => doctor.refetch()} />
+        </If>
+      </If>
+      <If when={doctor.loading() && !doctor()}>
+        <LoadingCard rows={3} label="正在加载系统诊断" />
+      </If>
+      <If when={doctor() && !doctor.error()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-medium text-foreground">系统诊断</Text>
+            <Badge variant={doctor()!.ok ? "success" : "warning"} presentation="dot">
+              {doctor()!.ok ? "整体正常" : "存在待处理项"}
+            </Badge>
+          </View>
+          <Text class="text-xs text-muted-foreground">生成时间 {fmtDateTime(doctor()!.generated_at)}</Text>
+          <Each of={doctor()!.checks ?? []} key={(check) => check.id}>
+            {(check) => (
+              <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
+                <Badge variant={doctorStatusTone(check().status)}>{doctorStatusLabel(check().status)}</Badge>
+                <Text class="w-[104px] font-mono text-xs text-foreground">{check().id}</Text>
+                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">{check().message}</Text>
+              </View>
+            )}
+          </Each>
+          <If when={doctor()!.storage}>
+            <Text class="text-xs text-muted-foreground">
+              存储：{doctor()!.storage?.path || "—"} · 已应用迁移 {doctor()!.storage?.migrations_applied ?? 0} 项 · 完整性 {doctor()!.storage?.integrity_ok ? "通过" : "异常"}
+            </Text>
+          </If>
+        </View>
+      </If>
+
+      <If when={scheduler.error()}>
+        <If when={isServiceUnavailable(scheduler.error())}>
+          <DisabledAlert title="调度器不可用" onRetry={() => scheduler.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(scheduler.error())}>
+          <ErrorAlert title="无法加载调度状态" error={scheduler.error()} onRetry={() => scheduler.refetch()} />
+        </If>
+      </If>
+      <If when={scheduler.loading() && !scheduler()}>
+        <LoadingCard rows={2} label="正在加载调度状态" />
+      </If>
+      <If when={scheduler() && !scheduler.error()}>
+        <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-medium text-foreground">定时调度</Text>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Badge variant={scheduler()!.enabled ? "success" : "secondary"} presentation="dot">
+                {scheduler()!.enabled ? "已启用" : "未启用"}
+              </Badge>
+              <Badge variant={scheduler()!.running ? "info" : "secondary"}>
+                {scheduler()!.running ? "运行中" : "空闲"}
+              </Badge>
+            </View>
+          </View>
+          <View class="flex-row flex-wrap gap-3">
+            <View class="min-w-[140px] flex-1 gap-0.5">
+              <Text class="text-xs text-muted-foreground">调度器</Text>
+              <Text class="font-mono text-sm text-foreground">{scheduler()!.scheduler || "in-process"}</Text>
+            </View>
+            <View class="min-w-[140px] flex-1 gap-0.5">
+              <Text class="text-xs text-muted-foreground">间隔</Text>
+              <Text class="font-mono text-sm text-foreground">{scheduler()!.interval_minutes ?? "—"} 分钟</Text>
+            </View>
+            <View class="min-w-[180px] flex-1 gap-0.5">
+              <Text class="text-xs text-muted-foreground">上次运行</Text>
+              <Text class="font-mono text-sm text-foreground">{scheduler()!.last_run_at ? fmtDateTime(scheduler()!.last_run_at!) : "—"}</Text>
+            </View>
+            <View class="min-w-[180px] flex-1 gap-0.5">
+              <Text class="text-xs text-muted-foreground">下次运行</Text>
+              <Text class="font-mono text-sm text-foreground">{scheduler()!.next_run_at ? fmtDateTime(scheduler()!.next_run_at!) : "—"}</Text>
+            </View>
+          </View>
+          <If when={scheduler()!.last_error}>
+            <Text class="text-xs text-destructive">上次错误：{scheduler()!.last_error}</Text>
+          </If>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button size="sm" loading={running()} onPress={runNow} accessibilityLabel="立即运行调度">
+              <Text class="text-sm text-current">立即运行调度</Text>
+            </Button>
+            <Button variant="ghost" size="sm" onPress={() => { doctor.refetch(); scheduler.refetch(); }} accessibilityLabel="刷新运维状态">
+              <Text class="text-sm text-current">刷新</Text>
+            </Button>
+          </View>
+          <If when={runError()}>
+            <Text class="text-xs text-destructive">{runError()}</Text>
+          </If>
+          <If when={runResult()}>
+            <View class="gap-1 border-t border-border pt-2">
+              <Text class="text-xs font-medium text-foreground">
+                {runResult()!.accepted === false ? "调度未接受" : "调度已执行"}：{runResult()!.message || "—"}
+              </Text>
+              <Text class="font-mono text-xs text-muted-foreground">task_id {runResult()!.task_id || "—"}</Text>
+              <If when={runResult()!.error}>
+                <Text class="text-xs text-destructive">{runResult()!.error}</Text>
+              </If>
+            </View>
+          </If>
+        </View>
       </If>
     </View>
   );
@@ -1501,6 +2121,8 @@ const SECTION_GROUPS: { title: string; items: SectionItem[] }[] = [
     items: [
       { id: "overview", label: "概览", icon: Gauge },
       { id: "plugins", label: "插件中心", icon: Plug },
+      { id: "system-config", label: "系统配置", icon: SlidersHorizontal },
+      { id: "system-ops", label: "系统运维", icon: Server },
       { id: "appearance", label: "外观与语言", icon: Palette },
     ],
   },
@@ -1533,6 +2155,12 @@ function SectionPanel(props: { section: SettingsSection }) {
       </If>
       <If when={section() === "plugins"}>
         <PluginsPanel />
+      </If>
+      <If when={section() === "system-config"}>
+        <SystemConfigPanel />
+      </If>
+      <If when={section() === "system-ops"}>
+        <SystemOpsPanel />
       </If>
       <If when={section() === "appearance"}>
         <AppearancePanel />

@@ -39,14 +39,17 @@ import {
   errorMessage,
   exportAgentSession,
   fetchAgentRun,
+  fetchAgentSkills,
   fetchAgentSessions,
   fetchAgentSessionMessages,
   fetchAgentStatus,
   fetchAgentStrategies,
   isServiceUnavailable,
   orchestrateAgent,
+  researchAgent,
   streamRun,
   type AgentChatMessage,
+  type AgentResearchResult,
   type AgentOrchestrateRound,
   type AgentStreamEvent,
   type AgentStrategy,
@@ -282,6 +285,20 @@ function isLlmNotConfigured(error: string | null | undefined): boolean {
   return text.includes("no configured llm provider") || text.includes("llm_not_configured");
 }
 
+function researchSourceText(source: unknown): string {
+  if (typeof source === "string") return source;
+  if (source && typeof source === "object") {
+    const record = source as { title?: unknown; url?: unknown; source?: unknown };
+    const parts = [record.title, record.url ?? record.source].filter((item) => typeof item === "string" && item);
+    if (parts.length > 0) return parts.join(" — ");
+  }
+  try {
+    return JSON.stringify(source);
+  } catch {
+    return String(source);
+  }
+}
+
 export function AgentPage() {
   const refreshTick = signal(0);
   const sessionsTick = signal(0);
@@ -306,9 +323,18 @@ export function AgentPage() {
   const exportFormat = signal<"markdown" | "json">("markdown");
   const exporting = signal<"markdown" | "json" | "">("");
   const exportError = signal<string | null>(null);
+  const panelMode = signal<"chat" | "research">("chat");
+  const researchQuestion = signal("");
+  const researchCode = signal("");
+  const researchBusy = signal(false);
+  const researchError = signal("");
+  const researchResult = signal<AgentResearchResult | null>(null);
 
   const strategies = resource(refreshTick, async (_tick, { signal: abort }) =>
     fetchAgentStrategies(abort),
+  );
+  const skills = resource(refreshTick, async (_tick, { signal: abort }) =>
+    fetchAgentSkills(abort),
   );
   const status = resource(refreshTick, async (_tick, { signal: abort }) =>
     fetchAgentStatus(abort),
@@ -338,6 +364,36 @@ export function AgentPage() {
     sessionsTick.set(sessionsTick() + 1);
   };
   const refreshSessions = () => sessionsTick.set(sessionsTick() + 1);
+
+  const submitResearch = async () => {
+    if (researchBusy()) return;
+    const question = researchQuestion().trim();
+    if (!question) {
+      researchError.set("请输入研究问题");
+      return;
+    }
+    researchBusy.set(true);
+    researchError.set("");
+    researchResult.set(null);
+    try {
+      const code = researchCode().trim();
+      const result = await researchAgent({ question, ...(code ? { stock_code: code } : {}) });
+      researchResult.set(result);
+      if (!result.success) {
+        const message = result.error || "深度研究未返回结果";
+        researchError.set(message);
+        toast("深度研究失败", { kind: "error", description: message });
+      } else {
+        toast("深度研究完成", { kind: "success" });
+      }
+    } catch (err) {
+      const message = isServiceUnavailable(err) ? "深度研究服务暂时不可用（HTTP 503）" : errorMessage(err);
+      researchError.set(message);
+      toast("深度研究失败", { kind: "error", description: message });
+    } finally {
+      researchBusy.set(false);
+    }
+  };
 
   const patchTurn = (id: number, patch: (current: ChatTurn) => ChatTurn) => {
     turns.set(turns().map((item) => (item.id === id ? patch(item) : item)));
@@ -883,6 +939,52 @@ export function AgentPage() {
 
             <View class="gap-2">
               <SectionHeading
+                title="可用技能"
+                meta={skills() ? `${skills()!.skills.length} 个` : undefined}
+                action={
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    iconOnly
+                    accessibilityLabel="刷新技能列表"
+                    onPress={() => skills.refetch()}
+                  >
+                    <Icon icon={RefreshCw} size={14} class="text-current" />
+                  </Button>
+                }
+              />
+              <If when={skills.error()}>
+                <ErrorAlert title="无法加载技能列表" error={skills.error()} onRetry={() => skills.refetch()} />
+              </If>
+              <If when={skills.loading() && !skills()}>
+                <LoadingCard rows={2} label="正在加载技能列表" />
+              </If>
+              <If when={skills() && skills()!.skills.length === 0}>
+                <Text class="text-xs text-muted-foreground">后端未注册任何技能。</Text>
+              </If>
+              <If when={skills() && skills()!.skills.length > 0}>
+                <View class="gap-1.5">
+                  <Each of={skills()!.skills} key={(item) => item.id}>
+                    {(item) => (
+                      <View class="gap-0.5 rounded-(--radius-sm) border border-border bg-card px-2 py-1.5">
+                        <View class="flex-row items-center gap-1.5">
+                          <Text class="text-xs font-medium text-foreground">{item().name}</Text>
+                          <If when={item().category}>
+                            <Badge variant="secondary">{item().category}</Badge>
+                          </If>
+                        </View>
+                        <If when={item().description}>
+                          <Text class="text-[11px] text-muted-foreground">{item().description}</Text>
+                        </If>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </View>
+
+            <View class="gap-2">
+              <SectionHeading
                 title="历史会话"
                 meta={sessions() ? `${sessionItems().length} 个` : undefined}
                 action={
@@ -962,6 +1064,22 @@ export function AgentPage() {
                 </Text>
               </View>
               <View class="flex-row items-center gap-1">
+                <Button
+                  variant={panelMode() === "chat" ? "default" : "outline"}
+                  size="xs"
+                  onPress={() => panelMode.set("chat")}
+                  accessibilityLabel="切换到策略对话"
+                >
+                  <Text class="text-xs text-current">策略对话</Text>
+                </Button>
+                <Button
+                  variant={panelMode() === "research" ? "default" : "outline"}
+                  size="xs"
+                  onPress={() => panelMode.set("research")}
+                  accessibilityLabel="切换到深度研究"
+                >
+                  <Text class="text-xs text-current">深度研究</Text>
+                </Button>
                 <If when={activeSession()}>
                   <Button
                     variant="outline"
@@ -1022,99 +1140,153 @@ export function AgentPage() {
               </View>
             </If>
 
+            <If when={panelMode() === "chat"}>
             <Scroll class="min-h-0 flex-1" contentClass="gap-3 p-4">
-              <If when={loadingSession()}>
-                <LoadingCard rows={2} label="正在加载会话消息" />
+                <If when={loadingSession()}>
+                  <LoadingCard rows={2} label="正在加载会话消息" />
+                </If>
+                <If when={!loadingSession() && turns().length === 0}>
+                  <EmptyState
+                    icon={Bot}
+                    title="开始新的策略对话"
+                    description={
+                      selectedStrategyInfo()
+                        ? `已选择「${selectedStrategyInfo()?.name}」，在下方输入股票代码或问题开始对话。`
+                        : "请选择左侧策略，在下方输入股票代码或问题开始对话。"
+                    }
+                  />
+                </If>
+                <If when={!loadingSession() && turns().length > 0}>
+                  <Each of={turns()} key={(item) => item.id}>
+                    {(item) => <MessageBubble turn={item()} />}
+                  </Each>
+                </If>
+                <If when={pending() || background()}>
+                  <View class="flex-row items-center gap-2">
+                    <Icon icon={Sparkles} size={14} class="text-muted-foreground" />
+                    <Text class="text-xs text-muted-foreground">
+                      {background() ? "后台任务执行中…" : "策略助手正在分析…"}
+                    </Text>
+                  </View>
+                </If>
+              </Scroll>
+  
+              <If when={chatError()}>
+                <View class="border-t border-border px-3 py-2">
+                  <View class="flex-row items-center gap-1.5 rounded-(--radius-sm) bg-destructive/10 px-2 py-1.5">
+                    <Icon icon={CircleAlert} size={14} class="text-destructive" />
+                    <Text class="min-w-0 flex-1 text-xs text-destructive">{chatError()}</Text>
+                  </View>
+                </View>
               </If>
-              <If when={!loadingSession() && turns().length === 0}>
-                <EmptyState
-                  icon={Bot}
-                  title="开始新的策略对话"
-                  description={
-                    selectedStrategyInfo()
-                      ? `已选择「${selectedStrategyInfo()?.name}」，在下方输入股票代码或问题开始对话。`
-                      : "请选择左侧策略，在下方输入股票代码或问题开始对话。"
-                  }
-                />
-              </If>
-              <If when={!loadingSession() && turns().length > 0}>
-                <Each of={turns()} key={(item) => item.id}>
-                  {(item) => <MessageBubble turn={item()} />}
-                </Each>
-              </If>
-              <If when={pending() || background()}>
+  
+              <View class="gap-1.5 border-t border-border bg-card px-3 py-3">
                 <View class="flex-row items-center gap-2">
-                  <Icon icon={Sparkles} size={14} class="text-muted-foreground" />
-                  <Text class="text-xs text-muted-foreground">
-                    {background() ? "后台任务执行中…" : "策略助手正在分析…"}
-                  </Text>
+                  <View class="min-w-0 flex-1">
+                    <Input
+                      value={draft()}
+                      onChange={({ value }) => {
+                        draft.set(value);
+                        if (formError()) formError.set("");
+                      }}
+                      onSubmit={() => send()}
+                      placeholder="输入股票代码或问题，例如：分析 600519 的均线趋势"
+                      accessibilityLabel="策略问股输入"
+                      cleanable={true}
+                    />
+                  </View>
+                  <Button
+                    onPress={() => send()}
+                    loading={pending()}
+                    disabled={pending() || background()}
+                    accessibilityLabel="发送问题"
+                  >
+                    <Icon icon={Sparkles} size={16} class="text-current" />
+                    <Text class="text-sm text-current">发送</Text>
+                  </Button>
                 </View>
-              </If>
-            </Scroll>
-
-            <If when={chatError()}>
-              <View class="border-t border-border px-3 py-2">
-                <View class="flex-row items-center gap-1.5 rounded-(--radius-sm) bg-destructive/10 px-2 py-1.5">
-                  <Icon icon={CircleAlert} size={14} class="text-destructive" />
-                  <Text class="min-w-0 flex-1 text-xs text-destructive">{chatError()}</Text>
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Switch
+                    checked={orchestrateMode()}
+                    onChange={({ checked }) => orchestrateMode.set(checked)}
+                    accessibilityLabel="多角色编排"
+                    size="sm"
+                  >
+                    <Text class="text-xs text-foreground">多角色编排</Text>
+                  </Switch>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onPress={() => runBackground()}
+                    loading={background()}
+                    disabled={pending() || background()}
+                    accessibilityLabel="后台执行"
+                  >
+                    <Text class="text-xs text-current">后台执行</Text>
+                  </Button>
                 </View>
+                <If when={formError()}>
+                  <Text class="text-xs text-destructive">{formError()}</Text>
+                </If>
+                <Text class="text-[11px] text-muted-foreground">
+                  {selectedStrategyInfo()
+                    ? `当前策略：${selectedStrategyInfo()?.name}`
+                    : "未选择策略，将由默认策略应答"}
+                </Text>
               </View>
             </If>
 
-            <View class="gap-1.5 border-t border-border bg-card px-3 py-3">
-              <View class="flex-row items-center gap-2">
-                <View class="min-w-0 flex-1">
-                  <Input
-                    value={draft()}
+            <If when={panelMode() === "research"}>
+              <Scroll class="min-h-0 flex-1" contentClass="gap-3 p-4">
+                <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+                  <Text class="text-sm font-semibold text-foreground">深度研究</Text>
+                  <Text class="text-xs text-muted-foreground">提交研究问题，可选指定股票代码；系统将调用研究型技能并返回结构化结论与来源。</Text>
+                  <Textarea
+                    value={researchQuestion()}
                     onChange={({ value }) => {
-                      draft.set(value);
-                      if (formError()) formError.set("");
+                      researchQuestion.set(value);
+                      if (researchError()) researchError.set("");
                     }}
-                    onSubmit={() => send()}
-                    placeholder="输入股票代码或问题，例如：分析 600519 的均线趋势"
-                    accessibilityLabel="策略问股输入"
-                    cleanable={true}
+                    placeholder="例如：分析 600519 当前的估值水平与主要风险"
+                    accessibilityLabel="深度研究问题"
+                    class="min-h-[96px]"
                   />
+                  <Input
+                    value={researchCode()}
+                    onChange={({ value }) => researchCode.set(value)}
+                    placeholder="可选股票代码，例如 600519"
+                    accessibilityLabel="深度研究股票代码"
+                  />
+                  <View class="flex-row items-center gap-2">
+                    <Button onPress={submitResearch} loading={researchBusy()} accessibilityLabel="开始深度研究">
+                      <Text class="text-sm text-current">开始深度研究</Text>
+                    </Button>
+                  </View>
+                  <If when={researchError()}>
+                    <Text class="text-xs text-destructive">{researchError()}</Text>
+                  </If>
                 </View>
-                <Button
-                  onPress={() => send()}
-                  loading={pending()}
-                  disabled={pending() || background()}
-                  accessibilityLabel="发送问题"
-                >
-                  <Icon icon={Sparkles} size={16} class="text-current" />
-                  <Text class="text-sm text-current">发送</Text>
-                </Button>
-              </View>
-              <View class="flex-row flex-wrap items-center gap-2">
-                <Switch
-                  checked={orchestrateMode()}
-                  onChange={({ checked }) => orchestrateMode.set(checked)}
-                  accessibilityLabel="多角色编排"
-                  size="sm"
-                >
-                  <Text class="text-xs text-foreground">多角色编排</Text>
-                </Switch>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onPress={() => runBackground()}
-                  loading={background()}
-                  disabled={pending() || background()}
-                  accessibilityLabel="后台执行"
-                >
-                  <Text class="text-xs text-current">后台执行</Text>
-                </Button>
-              </View>
-              <If when={formError()}>
-                <Text class="text-xs text-destructive">{formError()}</Text>
-              </If>
-              <Text class="text-[11px] text-muted-foreground">
-                {selectedStrategyInfo()
-                  ? `当前策略：${selectedStrategyInfo()?.name}`
-                  : "未选择策略，将由默认策略应答"}
-              </Text>
-            </View>
+                <If when={researchBusy()}>
+                  <LoadingCard rows={3} label="正在执行深度研究" />
+                </If>
+                <If when={researchResult() && researchResult()!.success}>
+                  <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+                    <Text class="text-sm font-semibold text-foreground">研究结果</Text>
+                    <Text class="select-text text-sm text-foreground">{researchResult()!.content || "（无内容）"}</Text>
+                    <If when={(researchResult()!.sources?.length ?? 0) > 0}>
+                      <Text class="text-xs font-medium text-muted-foreground">参考来源</Text>
+                      <Each of={(researchResult()!.sources ?? []).map(researchSourceText)} key={(source, index) => `${index}-${source}`}>
+                        {(source) => (
+                          <Text class="select-text text-xs text-muted-foreground">
+                            · {source()}
+                          </Text>
+                        )}
+                      </Each>
+                    </If>
+                  </View>
+                </If>
+              </Scroll>
+            </If>
           </View>
         </View>
       </If>
