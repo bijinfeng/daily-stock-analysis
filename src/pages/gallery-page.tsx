@@ -91,7 +91,7 @@ const TOKENS: { name: string; cls: string; note: string }[] = [
   { name: "accent", cls: "bg-accent", note: "悬停与选中" },
   { name: "destructive", cls: "bg-destructive", note: "删除与失败" },
   { name: "success", cls: "bg-success", note: "系统正常状态" },
-  { name: "warning", cls: "bg-warning", note: "需注意的预警" },
+  { name: "warning", cls: "bg-warning", note: "需注意的提示" },
   { name: "info", cls: "bg-info", note: "提示信息" },
   { name: "up", cls: "bg-up", note: "上涨（红）" },
   { name: "down", cls: "bg-down", note: "下跌（绿）" },
@@ -422,7 +422,7 @@ function DataFeedbackTab() {
 
       <SectionHeading title="指标与表格" meta="StatTile / MetricCell / Table" />
       <View class="flex-row flex-wrap gap-3">
-        <StatTile label="总权益" value="76.62 万" hint="现金 8.66 万" icon={Sparkles} />
+        <StatTile label="总权益" value="76.62万" hint="现金 8.66万" icon={Sparkles} />
         <StatTile label="今日涨跌" signed={1.86} percent={true} hint="相对昨收" icon={Bell} />
         <StatTile label="最大回撤" value="9.83%" hint="窗口内峰值回撤" icon={Info} tone="warning" />
         <View class="min-w-[240px] flex-1 justify-center gap-2 rounded-(--radius-md) border border-border bg-card px-3 py-3">
@@ -640,7 +640,8 @@ export function GalleryPage() {
     <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
       <PageHeader
         title="组件画廊"
-        description="nsh-ui 语义 token、控件状态与共享组合的验收页面。"
+        description="内部开发用：nsh-ui 语义 token、控件状态与共享组合的验收页面，不面向终端用户。"
+        badge={<Badge variant="secondary">开发</Badge>}
       />
       <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
         <TabsList variant="line" size="sm" accessibilityLabel="画廊视图">

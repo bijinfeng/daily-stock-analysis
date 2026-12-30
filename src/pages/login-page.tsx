@@ -1,4 +1,4 @@
-import { Scroll, Text, View, resource, signal } from "nsh";
+import { Scroll, Text, View, resource, signal, type AutoComplete } from "nsh";
 import { Icon } from "nsh-icon";
 import {
   ArrowRight,
@@ -26,6 +26,9 @@ import {
   FieldError,
   FieldLabel,
   Input,
+  InputGroup,
+  InputGroupAddon,
+  InputGroupPasswordToggle,
   Skeleton,
   toast,
 } from "nsh-ui";
@@ -40,10 +43,12 @@ import {
 } from "../api";
 import { DisabledAlert, ErrorAlert } from "../components";
 
+const PASSWORD_MIN_LENGTH = 6;
+
 const SETUP_STATE_LABEL: Record<string, string> = {
-  enabled: "登录保护已启用",
-  password_retained: "登录保护未开启，已保留密码",
-  no_password: "登录保护未开启，尚未设置密码",
+  enabled: "登录保护已开启",
+  password_retained: "登录保护未开启（已设置密码）",
+  no_password: "登录保护未开启",
 };
 
 function setupStateLabel(value: string): string {
@@ -59,7 +64,7 @@ function PanelHeader(props: { title: string; icon: string; tone?: "default" | "s
   return (
     <View class="flex-row items-center gap-2.5">
       <View class={`size-9 items-center justify-center rounded-(--radius-sm) ${toneClass()}`}>
-        <Icon icon={props.icon} size={18} class="text-current" />
+        <Icon icon={props.icon} size={20} class="text-current" />
       </View>
       <View class="min-w-0 flex-1 gap-0.5">
         <Text class="truncate text-base font-semibold text-foreground" role="header" accessibilityLevel={2}>
@@ -88,12 +93,39 @@ function LoadingPanel() {
   );
 }
 
+function PasswordInput(props: {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit?: () => void;
+  placeholder: string;
+  accessibilityLabel: string;
+  autoComplete: AutoComplete;
+}) {
+  return (
+    <InputGroup>
+      <Input
+        value={props.value}
+        onChange={({ value }) => props.onChange(value)}
+        onSubmit={props.onSubmit}
+        placeholder={props.placeholder}
+        accessibilityLabel={props.accessibilityLabel}
+        masked={true}
+        autoComplete={props.autoComplete}
+        maxLength={256}
+      />
+      <InputGroupAddon align="inlineEnd">
+        <InputGroupPasswordToggle accessibilityLabel="显示或隐藏密码" />
+      </InputGroupAddon>
+    </InputGroup>
+  );
+}
+
 function DisabledLoginPanel(props: { onEnter?: () => void }) {
   return (
     <View class="gap-4">
       <PanelHeader title="当前未开启登录保护" icon={ShieldCheck} tone="success" />
       <Text class="text-sm leading-5 text-muted-foreground">
-        服务端未启用认证，本机访问无需输入密码。你仍然可以进入工作台。
+        登录保护未开启，本机访问无需输入密码。你仍然可以进入工作台。
       </Text>
       <View class="flex-row items-center gap-2 rounded-(--radius-sm) bg-success-soft px-2.5 py-2">
         <Icon icon={ShieldCheck} size={14} class="shrink-0 text-success" />
@@ -124,7 +156,7 @@ function LoggedInPanel(props: {
     <View class="gap-4">
       <PanelHeader title="已登录" icon={ShieldCheck} tone="success" />
       <Text class="text-sm leading-5 text-muted-foreground">
-        当前会话已通过认证，可以直接进入工作台。
+        当前会话已通过登录验证，可以直接进入工作台。
       </Text>
       <If when={props.message}>
         <View class="flex-row items-start gap-1.5 rounded-(--radius-sm) bg-destructive-soft px-2.5 py-2">
@@ -163,7 +195,7 @@ function NoPasswordPanel(props: { setupState: string; onRetry: () => void }) {
           </EmptyMedia>
           <EmptyTitle>暂无可用于登录的密码</EmptyTitle>
           <EmptyDescription>
-            服务端已开启登录保护，但尚未配置管理员密码（{setupStateLabel(props.setupState)}）。
+            登录保护已开启，但尚未设置管理员密码（{setupStateLabel(props.setupState)}）。
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
@@ -182,7 +214,8 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
   const password = signal("");
   const setupPassword = signal("");
   const setupConfirm = signal("");
-  const setupValidation = signal("");
+  const setupPasswordError = signal("");
+  const setupConfirmError = signal("");
   const setupError = signal("");
   const setupSubmitting = signal(false);
   const validation = signal("");
@@ -193,6 +226,9 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
   const logoutError = signal("");
 
   const status = resource(refreshTick, async (_tick, { signal: abort }) => fetchAuthStatus(abort));
+
+  const settingPassword = () =>
+    Boolean(status()?.authEnabled && !status()?.loggedIn && !status()?.passwordSet);
 
   const dismissMessages = () => {
     loginError.set("");
@@ -239,15 +275,24 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
     if (setupSubmitting()) return;
     const value = setupPassword();
     const confirm = setupConfirm();
+    setupPasswordError.set("");
+    setupConfirmError.set("");
+    let invalid = false;
     if (!value) {
-      setupValidation.set("请输入要设置的管理员密码");
-      return;
+      setupPasswordError.set("请输入要设置的管理员密码");
+      invalid = true;
+    } else if (value.length < PASSWORD_MIN_LENGTH) {
+      setupPasswordError.set(`密码至少 ${PASSWORD_MIN_LENGTH} 位`);
+      invalid = true;
     }
-    if (value !== confirm) {
-      setupValidation.set("两次输入的密码不一致");
-      return;
+    if (!confirm) {
+      setupConfirmError.set("请再次输入管理员密码");
+      invalid = true;
+    } else if (value && value !== confirm) {
+      setupConfirmError.set("两次输入的密码不一致");
+      invalid = true;
     }
-    setupValidation.set("");
+    if (invalid) return;
     setupError.set("");
     setupSubmitting.set(true);
     try {
@@ -300,15 +345,17 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
         <View class="w-full max-w-[360px] gap-3">
           <View class="flex-row items-center gap-2.5 px-1">
             <View class="size-8 items-center justify-center rounded-(--radius-sm) bg-accent">
-              <Icon icon={LogIn} size={16} class="text-accent-foreground" />
+              <Icon icon={settingPassword() ? KeyRound : LogIn} size={16} class="text-accent-foreground" />
             </View>
             <View class="min-w-0 flex-1 gap-0.5">
               <Text class="truncate text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>
-                登录
+                {settingPassword() ? "设置管理员密码" : "登录"}
               </Text>
-              <Text class="truncate text-sm text-muted-foreground">访问股票智能分析工作台</Text>
+              <Text class="truncate text-sm text-muted-foreground">
+                {settingPassword() ? "首次使用，请先设置管理员密码" : "登录以进入工作台"}
+              </Text>
             </View>
-            <Badge variant="secondary" presentation="dot">安全认证</Badge>
+            <Badge variant="secondary" presentation="dot">登录保护</Badge>
           </View>
 
           <View class="gap-4 rounded-(--radius-md) border border-border bg-card p-4">
@@ -317,7 +364,7 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
             </If>
 
             <If when={status.error() && isServiceUnavailable(status.error())}>
-              <DisabledAlert detail="认证服务暂时不可用（HTTP 503）。请确认登录插件已启用后重试。" onRetry={retry} />
+              <DisabledAlert detail="登录服务暂不可用，请稍后重试。" onRetry={retry} />
             </If>
             <If when={status.error() && !isServiceUnavailable(status.error())}>
               <ErrorAlert title="无法获取登录状态" error={status.error()} onRetry={retry} retryLabel="重试加载登录状态" />
@@ -341,44 +388,43 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
                 <View class="gap-4">
                   <PanelHeader title="设置管理员密码" icon={KeyRound} tone="warning" />
                   <Text class="text-sm leading-5 text-muted-foreground">
-                    服务端已开启登录保护但尚未设置管理员密码。请先设置密码并完成登录。
+                    登录保护已开启但尚未设置管理员密码。请先设置密码并完成登录。
                   </Text>
-                  <Field invalid={setupValidation().length > 0}>
+                  <Field invalid={setupPasswordError().length > 0}>
                     <FieldLabel><Text>管理员密码</Text></FieldLabel>
-                    <Input
+                    <PasswordInput
                       value={setupPassword()}
-                      onChange={({ value }) => {
+                      onChange={(value) => {
                         setupPassword.set(value);
-                        if (setupValidation()) setupValidation.set("");
+                        if (setupPasswordError()) setupPasswordError.set("");
+                        if (setupConfirmError()) setupConfirmError.set("");
                         if (setupError()) setupError.set("");
                       }}
-                      placeholder="请输入要设置的管理员密码"
+                      placeholder="至少 6 位"
                       accessibilityLabel="管理员密码"
-                      masked={true}
                       autoComplete="new-password"
-                      maxLength={256}
                     />
-                    <FieldError>{setupValidation()}</FieldError>
+                    <FieldDescription>密码至少 6 位。</FieldDescription>
+                    <FieldError>{setupPasswordError()}</FieldError>
                   </Field>
-                  <Field invalid={setupValidation().length > 0}>
+                  <Field invalid={setupConfirmError().length > 0}>
                     <FieldLabel><Text>确认密码</Text></FieldLabel>
-                    <Input
+                    <PasswordInput
                       value={setupConfirm()}
-                      onChange={({ value }) => {
+                      onChange={(value) => {
                         setupConfirm.set(value);
-                        if (setupValidation()) setupValidation.set("");
+                        if (setupConfirmError()) setupConfirmError.set("");
                         if (setupError()) setupError.set("");
                       }}
                       onSubmit={submitSetup}
                       placeholder="请再次输入管理员密码"
                       accessibilityLabel="确认密码"
-                      masked={true}
                       autoComplete="new-password"
-                      maxLength={256}
                     />
+                    <FieldError>{setupConfirmError()}</FieldError>
                   </Field>
                   <If when={setupError()}>
-                    <Alert variant="destructive" icon="triangle-alert">
+                    <Alert variant="destructive" icon="triangle-alert" role="alert">
                       <AlertTitle>设置管理员密码失败</AlertTitle>
                       <AlertDescription>{setupError()}</AlertDescription>
                     </Alert>
@@ -407,9 +453,9 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
                     <FieldLabel>
                       <Text>管理员密码</Text>
                     </FieldLabel>
-                    <Input
+                    <PasswordInput
                       value={password()}
-                      onChange={({ value }) => {
+                      onChange={(value) => {
                         password.set(value);
                         if (validation()) validation.set("");
                         if (loginError()) loginError.set("");
@@ -417,9 +463,7 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
                       onSubmit={submit}
                       placeholder="请输入管理员密码"
                       accessibilityLabel="管理员密码"
-                      masked={true}
                       autoComplete="password"
-                      maxLength={256}
                     />
                     <FieldDescription>
                       密码仅用于本次登录校验，不会保存在本地。
@@ -428,8 +472,12 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
                   </Field>
 
                   <If when={loginError()}>
-                    <Alert variant={loginDisabled() ? "warning" : "destructive"} icon={loginDisabled() ? "info" : "triangle-alert"}>
-                      <AlertTitle>{loginDisabled() ? "该功能插件已禁用" : "登录失败"}</AlertTitle>
+                    <Alert
+                      variant={loginDisabled() ? "warning" : "destructive"}
+                      icon={loginDisabled() ? "info" : "triangle-alert"}
+                      role="alert"
+                    >
+                      <AlertTitle>{loginDisabled() ? "登录服务暂不可用" : "登录失败"}</AlertTitle>
                       <AlertDescription>{loginError()}</AlertDescription>
                     </Alert>
                   </If>
@@ -444,9 +492,6 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
                     <Icon icon={LogIn} size={16} class="text-current" />
                     <Text class="text-sm text-current">登录</Text>
                   </Button>
-                  <If when={!password()}>
-                    <Text class="text-xs text-muted-foreground">请输入管理员密码后登录。</Text>
-                  </If>
                 </View>
               </If>
             </If>

@@ -28,7 +28,7 @@ export function ErrorAlert(props: {
   retryLabel?: string;
 }) {
   return (
-    <Alert variant="destructive" icon="triangle-alert">
+    <Alert variant="destructive" icon="triangle-alert" role="alert">
       <AlertTitle>{props.title}</AlertTitle>
       <AlertDescription>{errorMessage(props.error)}</AlertDescription>
       <AlertAction>
@@ -47,7 +47,7 @@ export function ErrorAlert(props: {
 }
 
 /**
- * Degraded state for a disabled plugin: the API answers 503 + `service_unavailable`.
+ * Degraded state for a disabled feature: the API answers 503 + `service_unavailable`.
  * Pages must show this instead of an empty table or a crash.
  */
 export function DisabledAlert(props: {
@@ -57,9 +57,9 @@ export function DisabledAlert(props: {
 }) {
   return (
     <Alert variant="warning" icon="info">
-      <AlertTitle>{props.title ? `${props.title} · 该功能插件已禁用` : "该功能插件已禁用"}</AlertTitle>
+      <AlertTitle>{props.title ? `${props.title} · 暂不可用` : "该功能暂不可用"}</AlertTitle>
       <AlertDescription>
-        {props.detail ?? "服务端返回 503，当前功能插件未启用。启用后重新加载即可恢复。"}
+        {props.detail ?? "该功能当前未启用，请联系管理员或检查系统配置后重试。"}
       </AlertDescription>
       <If when={props.onRetry}>
         <AlertAction>

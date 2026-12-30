@@ -461,8 +461,8 @@ test("shows the disabled-plugin state when alerts answer 503", async () => {
     }),
   });
   await app.press("label:提醒");
-  await app.waitFor("提醒中心不可用 · 该功能插件已禁用");
-  expect(app.texts()).toContain("服务端返回 503，当前功能插件未启用。启用后重新加载即可恢复。");
+  await app.waitFor("提醒中心不可用 · 暂不可用");
+  expect(app.texts().join(" ")).toContain("该功能当前未启用，请联系管理员或检查系统配置后重试。");
 });
 
 test("toggles an alert rule enablement", async () => {
@@ -618,7 +618,7 @@ test("shows the disabled-plugin state when decision signals answer 503", async (
     }),
   });
   await app.press("label:决策信号");
-  await app.waitFor("决策信号不可用 · 该功能插件已禁用");
+  await app.waitFor("决策信号不可用 · 暂不可用");
 });
 
 test("opens signal detail with outcome and saves useful feedback", async () => {
@@ -950,7 +950,7 @@ test("shows the disabled-plugin state when screening answers 503", async () => {
     }),
   });
   await app.press("label:智能选股");
-  await app.waitFor("智能选股不可用 · 该功能插件已禁用");
+  await app.waitFor("智能选股不可用 · 暂不可用");
 });
 
 test("opens a persisted screening run from history", async () => {
@@ -1391,7 +1391,7 @@ test("shows the disabled-plugin state when portfolio answers 503", async () => {
     }),
   });
   await app.press("label:真实持仓");
-  await app.waitFor("组合不可用 · 该功能插件已禁用");
+  await app.waitFor("组合不可用 · 暂不可用");
 });
 
 // ---------------------------------------------------------------------------
@@ -1603,7 +1603,7 @@ test("shows the disabled-plugin state when backtest answers 503", async () => {
     }),
   });
   await app.press("label:历史回测");
-  await app.waitFor("回测不可用 · 该功能插件已禁用");
+  await app.waitFor("回测不可用 · 暂不可用");
 });
 
 test("shows archived evaluation performance and expands a result", async () => {
@@ -1871,7 +1871,7 @@ test("shows the unavailable alert and error when the agent stream answers 503", 
   await app.type("label:策略问股输入", "分析 600519");
   await app.press("label:发送问题");
   await app.waitFor("尚未配置 LLM Provider");
-  expect(app.texts().join(" ")).not.toContain("策略问股不可用 · 该功能插件已禁用");
+  expect(app.texts().join(" ")).not.toContain("策略问股不可用 · 暂不可用");
 });
 
 test("opens an existing agent chat session and restores its messages", async () => {
@@ -1948,7 +1948,7 @@ test("shows the disabled-plugin state when agent answers 503", async () => {
     }),
   });
   await app.press("label:策略问股");
-  await app.waitFor("策略问股不可用 · 该功能插件已禁用");
+  await app.waitFor("策略问股不可用 · 暂不可用");
 });
 
 test("shows empty states when agent has no strategies or sessions", async () => {
@@ -2127,54 +2127,14 @@ test("orchestrates multiple agent roles and shows rounds plus synthesis", async 
 });
 
 // ---------------------------------------------------------------------------
-// 组件画廊（设计系统验收页）
+// 组件画廊（内部开发页，已从主导航移除）
 // ---------------------------------------------------------------------------
 
-test("renders the component gallery tabs and semantic tokens", async () => {
+test("keeps the internal component gallery out of the main navigation", async () => {
   const app = await open("./App.tsx", { width: 1440, height: 900 });
-  await app.press("label:组件画廊");
-  await app.waitFor("语义 token");
-  const text = app.texts().join(" ").replace(/\s+/g, " ");
-  expect(text).toContain("红涨绿跌 + 符号");
-  expect(text).toContain("primary");
-  expect(text).toContain("主要操作");
-  await app.press("role:tab[表单]");
-  await app.waitFor("输入控件");
-  await app.press("role:tab[数据与反馈]");
-  await app.waitFor("提示条");
-  await app.press("role:tab[弹层]");
-  await app.waitFor("浮层与菜单");
-});
-
-test("operates gallery dialog and sheet with keyboard-reachable controls", async () => {
-  const app = await open("./App.tsx", { width: 1440, height: 900 });
-  await app.press("label:组件画廊");
-  await app.waitFor("语义 token");
-  await app.press("role:tab[弹层]");
-  await app.waitFor("打开对话框");
-  await app.press("label:打开左侧面板");
-  await app.waitFor("面板内容");
-  await app.press("关闭面板");
-  await app.waitFor("打开左侧面板");
-  await app.press("label:打开对话框");
-  await app.waitFor("对话框示例");
-  await app.type("label:对话框备注", "验收备注");
-  await app.press("label:确认对话框");
-  await app.waitFor("对话框已确认");
-});
-
-test("triggers gallery menu and toast feedback", async () => {
-  const app = await open("./App.tsx", { width: 1440, height: 900 });
-  await app.press("label:组件画廊");
-  await app.waitFor("语义 token");
-  await app.press("role:tab[弹层]");
-  await app.waitFor("打开操作菜单");
-  await app.press("label:打开操作菜单");
-  await app.waitFor("组合操作");
-  await app.press("刷新估值");
-  await app.waitFor("已选择：刷新估值");
-  await app.press("label:触发轻提示");
-  await app.waitFor("示例提示已送达");
+  await app.waitFor("今日概览");
+  const text = app.texts().join(" ");
+  expect(text).not.toContain("组件画廊");
 });
 
 // ---------------------------------------------------------------------------
@@ -2244,9 +2204,12 @@ test("loads usage summary, models and recent calls from the API", async () => {
   expect(text).toContain("2,000");
   expect(text).toContain("1,200");
   expect(text).toContain("800");
-  expect(text).toContain("1 个模型");
-  expect(text).toContain("analysis");
-  expect(text).toContain("480 Tokens");
+  expect(text).toContain("共 1 个");
+  expect(text).toContain("个股分析");
+  expect(text).toContain("OpenAI");
+  expect(text).toContain("480 Token");
+  expect(text).not.toContain("analysis");
+  expect(text).not.toContain("Tokens");
   expect(text).toContain("420 ms");
   expect(text).toContain("2026-12-30 10:15:00");
   expect(text).toContain("600519");
@@ -2290,8 +2253,8 @@ test("shows the disabled state when usage answers 503", async () => {
     }),
   });
   await app.press("label:Token 用量");
-  await app.waitFor("Token 用量不可用 · 该功能插件已禁用");
-  expect(app.texts().join(" ")).toContain("请确认用量统计功能已启用后重试");
+  await app.waitFor("Token 用量不可用 · 暂不可用");
+  expect(app.texts().join(" ")).toContain("用量统计暂不可用，请稍后重试");
 });
 
 // ---------------------------------------------------------------------------
@@ -2361,11 +2324,12 @@ test("lists notify channels and sends a test notification", async () => {
   expect(listText).toContain("未配置");
   expect(listText).toContain("邮件");
   await app.press("label:发送测试 企业微信机器人");
-  await app.waitFor("wecom · 测试通知已投递");
-  expect(app.texts().join(" ")).toContain("wecom · 已投递");
+  await app.waitFor("企业微信机器人 · 测试通知已投递");
+  expect(app.texts().join(" ")).toContain("已投递");
   const body = posted as Record<string, unknown> | null;
   expect(body?.channel).toBe("wecom");
   expect(typeof body?.title).toBe("string");
+  expect(body?.content).toBe("这是一条来自股票智能分析的测试通知。");
 });
 
 test("shows the disabled notify state on 503", async () => {
@@ -2381,7 +2345,7 @@ test("shows the disabled notify state on 503", async () => {
   });
   await app.press("label:系统设置");
   await app.press("role:tab[通知渠道]");
-  await app.waitFor("通知渠道不可用 · 该功能插件已禁用");
+  await app.waitFor("通知渠道不可用 · 暂不可用");
 });
 
 test("shows LLM models, agent status and market plugin states", async () => {
@@ -2448,15 +2412,16 @@ test("shows LLM models, agent status and market plugin states", async () => {
   await app.press("role:tab[LLM 与数据源]");
   await app.waitFor("gpt-4o-mini");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
-  expect(text).toContain("llm-core");
+  expect(text).toContain("LLM 服务");
   expect(text).toContain("可用");
-  expect(text).toContain("1 provider(s) ready");
+  expect(text).toContain("1 个 LLM 服务可用");
   expect(text).toContain("主模型");
-  expect(text).toContain("openai:gpt-4o-mini");
+  expect(text).toContain("服务商：OpenAI");
   expect(text).toContain("腾讯行情");
   expect(text).toContain("运行中");
-  expect(text).toContain("quote");
+  expect(text).toContain("实时行情");
   expect(text).not.toContain("LLM Core");
+  expect(text).not.toContain("openai:gpt-4o-mini");
 });
 
 test("runs the legacy import wizard: scan, validate, apply", async () => {
@@ -2771,7 +2736,7 @@ test("explains missing LLM provider instead of claiming the agent plugin is disa
   await app.type("label:策略问股输入", "分析 600519");
   await app.press("label:发送问题");
   await app.waitFor("尚未配置 LLM Provider");
-  expect(app.texts().join(" ")).not.toContain("策略问股不可用 · 该功能插件已禁用");
+  expect(app.texts().join(" ")).not.toContain("策略问股不可用 · 暂不可用");
 });
 
 test("shows a clear Chinese message when a saved screening view name conflicts", async () => {
@@ -2839,7 +2804,7 @@ test("localizes legacy import details, issues and skipped items", async () => {
   let text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("策略：当前版本未接入自定义策略仓库");
   expect(text).toContain("自选股票");
-  expect(text).toContain("LLM Provider");
+  expect(text).toContain("LLM 服务商");
   expect(text).toContain("openai");
   expect(text).not.toContain("no custom strategy store");
   expect(text).not.toContain("watchlist");
@@ -2986,14 +2951,17 @@ test("Round B: shows doctor, scheduler busy conflict and successful run", async 
   await app.waitFor("系统诊断");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("整体正常");
-  expect(text).toContain("SQLite 完整性检查通过");
-  expect(text).toContain("2 个 LLM 提供商已就绪");
-  expect(text).toContain("0 只自选股票");
-  expect(text).toContain("/data/dsa.db");
-  expect(text).toContain("in-process");
-  await app.press("label:立即运行调度");
+  expect(text).toContain("数据库完整性检查通过");
+  expect(text).toContain("2 个 LLM 服务可用");
+  expect(text).toContain("暂无自选股票");
+  expect(text).toContain("无数据");
+  expect(text).not.toContain("/data/dsa.db");
+  await app.press("label:展开存储详情");
+  expect(app.texts().join(" ")).toContain("/data/dsa.db");
+  expect(text).toContain("进程内");
+  await app.press("label:立即运行一次");
   await app.waitFor("已有分析任务正在运行，请稍后重试");
-  await app.press("label:立即运行调度");
+  await app.press("label:立即运行一次");
   await app.waitFor("调度已执行：analysis completed");
   expect(app.texts().join(" ")).toContain("task-run-1");
 });
@@ -3476,8 +3444,10 @@ test("Round B: toggles auth protection off and on from settings overview", async
   });
   await app.press("label:系统设置");
   await app.waitFor("登录保护设置");
-  await app.type("label:认证开关当前密码", "old-secret");
+  await app.type("label:登录保护当前密码", "old-secret");
   await app.press("label:关闭登录保护");
+  await app.waitFor("关闭登录保护？");
+  await app.press("确认关闭");
   await app.waitFor("登录保护已关闭");
   expect(bodies.length).toBe(1);
   expect(bodies[0]?.authEnabled).toBe(false);
@@ -3683,6 +3653,107 @@ test("Round C: agent send failure shows the real llm-not-configured message", as
   await app.press("label:发送问题");
   await app.waitFor("尚未配置 LLM Provider");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
-  expect(text).not.toContain("策略问股不可用 · 该功能插件已禁用");
+  expect(text).not.toContain("策略问股不可用 · 暂不可用");
   expect(text).toContain("未配置可用的 LLM provider");
+});
+
+// ---------------------------------------------------------------------------
+// UI 深修 C：设置/登录/用量/文案
+// ---------------------------------------------------------------------------
+
+test("overview shows a single login-protection state without capability badges", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes(),
+  });
+  await app.press("label:系统设置");
+  await app.waitFor("服务状态");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("正常");
+  expect(text).toContain("未开启");
+  expect(text).toContain("登录保护未开启");
+  expect(text).not.toContain("已登录");
+  expect(text).not.toContain("支持改密");
+  expect(text).not.toContain("认证未开启");
+  expect(text).not.toContain("/api/health");
+});
+
+test("login setup validates password length and reports mismatch on the confirm field", async () => {
+  let called = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/v1/auth/status`]: {
+        body: {
+          authEnabled: true,
+          loggedIn: false,
+          passwordSet: false,
+          passwordChangeable: true,
+          setupState: "enabled",
+        },
+      },
+      [`GET ${API}/api/auth/status`]: {
+        body: {
+          authEnabled: true,
+          loggedIn: false,
+          passwordSet: false,
+          passwordChangeable: true,
+          setupState: "enabled",
+        },
+      },
+      [`POST ${API}/api/v1/auth/settings`]: () => {
+        called += 1;
+        return { body: { authEnabled: true, loggedIn: false, passwordSet: true, passwordChangeable: true, setupState: "enabled" } };
+      },
+    }),
+  });
+  await app.waitFor("设置管理员密码");
+  await app.type("label:管理员密码", "abc");
+  await app.type("label:确认密码", "abcdef");
+  await app.press("label:设置管理员密码");
+  await app.waitFor("密码至少 6 位");
+  expect(called).toBe(0);
+  await app.clear("label:管理员密码");
+  await app.type("label:管理员密码", "abcdef");
+  await app.type("label:确认密码", "abcdeg");
+  await app.press("label:设置管理员密码");
+  await app.waitFor("两次输入的密码不一致");
+  expect(called).toBe(0);
+});
+
+test("narrow settings switch sections through a dropdown instead of clipped tabs", async () => {
+  const app = await open("./App.tsx", {
+    width: 960,
+    height: 720,
+    network: settingsBaseRoutes(),
+  });
+  await app.press("label:打开导航");
+  await app.press("label:系统设置");
+  await app.waitFor("服务状态");
+  await app.press("label:设置分组");
+  await app.press("关于");
+  await app.waitFor("开源许可");
+  expect(app.texts().join(" ")).toContain("Daily Stock Analysis");
+});
+
+test("notifications guide configuration when no channel is configured", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/notify/channels`]: {
+        body: {
+          channels: [{ id: "email", display_name: "Email", configured: false }],
+        },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[通知渠道]");
+  await app.waitFor("尚未配置任何通知渠道");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("邮件");
+  expect(text).toContain("需在服务端配置该渠道凭据后可用。");
 });
