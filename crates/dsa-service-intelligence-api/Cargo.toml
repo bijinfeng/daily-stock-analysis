@@ -12,6 +12,7 @@ dsa-service-api = { path = "../dsa-service-api" }
 dsa-service-http = { path = "../dsa-service-http" }
 dsa-service-llm-api = { path = "../dsa-service-llm-api" }
 dsa-service-storage = { path = "../dsa-service-storage" }
+search-core = { path = "../../plugins/search-core" }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

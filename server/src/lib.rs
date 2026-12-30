@@ -2,6 +2,7 @@
 
 pub mod llm;
 pub mod notify;
+pub mod search;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -27,6 +28,7 @@ pub struct BuiltinRuntime {
     pub notify: Option<notify_core::service::NotifyService>,
     pub screening: Option<screening_core::ScreeningService>,
     pub llm: llm_core::LlmRegistry,
+    pub search: search_core::SearchRegistry,
     pub usage: Option<usage_core::UsageService>,
     #[cfg(feature = "agent-core")]
     pub agent: Option<agent_core::AgentService>,
@@ -363,6 +365,7 @@ pub fn register_builtin_plugins_with(
     let usage_sink: Arc<dyn llm_core::UsageSink> = Arc::new(usage_service.clone());
     let llm_registry = llm::register_llm_plugins(host, transport.clone(), Some(usage_sink));
     let llm_registry_for_runtime = llm_registry.clone();
+    let search_registry = search::register_search_plugins(host, transport.clone());
     #[cfg(feature = "agent-core")]
     let agent_service = {
         let agent = agent_core::AgentService::new(database.clone());
@@ -387,6 +390,7 @@ pub fn register_builtin_plugins_with(
         notify: notify_service,
         screening: Some(screening_service),
         llm: llm_registry_for_runtime,
+        search: search_registry,
         usage: Some(usage_service),
         #[cfg(feature = "agent-core")]
         agent: agent_service,
@@ -451,6 +455,7 @@ fn api_state(
     screening: Option<screening_core::ScreeningService>,
     llm: Option<llm_core::LlmRegistry>,
     usage: Option<usage_core::UsageService>,
+    search: Option<search_core::SearchRegistry>,
     transport: Option<Arc<dyn HttpClient>>,
 ) -> Arc<ApiState> {
     let state = ApiState::new(host, ui, Arc::new(auth), Arc::new(desktop));
@@ -495,6 +500,9 @@ fn api_state(
     if let Some(registry) = llm {
         state.extensions.insert(registry);
     }
+    if let Some(registry) = search {
+        state.extensions.insert(registry);
+    }
     if let Some(transport) = transport {
         state
             .extensions
@@ -537,6 +545,7 @@ pub fn build_router_with_domains(
 ) -> Router {
     build_router_full(
         host, ui, auth, market, backtest, alerts, portfolio, None, None, None, None, None, None,
+        None,
     )
 }
 
@@ -556,6 +565,7 @@ pub fn build_router_full(
     screening: Option<screening_core::ScreeningService>,
     llm: Option<llm_core::LlmRegistry>,
     usage: Option<usage_core::UsageService>,
+    search: Option<search_core::SearchRegistry>,
 ) -> Router {
     let probe_transport: Arc<dyn HttpClient> =
         Arc::new(LiveHttpClient::new(egress_policy()));
@@ -574,6 +584,7 @@ pub fn build_router_full(
         screening,
         llm,
         usage,
+        search,
         Some(probe_transport),
     );
     router_with(state, domain_routes())
@@ -665,6 +676,7 @@ pub async fn bind_local_full(
         decision_signals,
         notify,
         screening,
+        None,
         None,
         None,
         None,
@@ -894,6 +906,7 @@ mod tests {
             runtime.screening,
             None,
             None,
+            None,
         );
         let response = app
             .oneshot(
@@ -976,6 +989,82 @@ mod tests {
         assert!(runtime.llm.is_enabled("openai"));
     }
 
+    #[test]
+    fn builtin_registration_exposes_search_core_and_providers() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let statuses = host.report().statuses;
+        assert!(statuses.iter().any(|status| status.id == "search-core"));
+        for plugin_id in [
+            "search.bocha",
+            "search.tavily",
+            "search.brave",
+            "search.serpapi",
+            "search.minimax",
+            "search.searxng",
+            "search.sentiment",
+        ] {
+            assert!(
+                statuses.iter().any(|status| status.id == plugin_id),
+                "missing search plugin {plugin_id}"
+            );
+        }
+        assert_eq!(
+            runtime.search.ids(),
+            vec![
+                "bocha",
+                "tavily",
+                "brave",
+                "serpapi",
+                "minimax",
+                "searxng",
+                "sentiment",
+            ]
+        );
+    }
+
+    #[test]
+    fn host_toggle_is_synced_to_search_registry() {
+        let host = PluginHost::new();
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        host.set_enabled("search.bocha", false).unwrap();
+        let descriptor = runtime
+            .search
+            .descriptors()
+            .into_iter()
+            .find(|item| item.id == "bocha")
+            .expect("bocha provider registered");
+        assert!(!descriptor.enabled);
+        assert!(!descriptor.configured);
+        host.set_enabled("search.bocha", true).unwrap();
+        assert!(runtime.search.is_enabled("bocha"));
+    }
+
+    #[test]
+    fn api_state_exposes_search_registry_extension() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let state = api_state(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            DesktopProof::disabled(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(runtime.search),
+            Some(Arc::new(FixtureTransport::default())),
+        );
+        assert!(state.extension::<search_core::SearchRegistry>().is_some());
+    }
+
     #[tokio::test]
     async fn llm_routes_are_mounted_and_return_models_and_status() {
         let host = Arc::new(PluginHost::new());
@@ -993,6 +1082,7 @@ mod tests {
             runtime.notify,
             runtime.screening,
             Some(runtime.llm),
+            None,
             None,
         );
         let response = app
@@ -1047,6 +1137,7 @@ mod tests {
             runtime.screening,
             Some(runtime.llm),
             None,
+            None,
         );
         let response = app
             .oneshot(
@@ -1077,6 +1168,7 @@ mod tests {
             runtime.notify,
             runtime.screening,
             Some(runtime.llm),
+            None,
             None,
         );
         let response = app
@@ -1139,6 +1231,7 @@ mod tests {
             runtime.screening,
             Some(runtime.llm),
             runtime.usage,
+            None,
         );
         let response = app
             .clone()
@@ -1193,6 +1286,7 @@ mod tests {
             runtime.screening,
             Some(runtime.llm),
             runtime.usage,
+            None,
         );
         let response = app
             .oneshot(

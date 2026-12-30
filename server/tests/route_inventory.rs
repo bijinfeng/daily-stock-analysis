@@ -140,6 +140,7 @@ fn router(runtime: &BuiltinRuntime, host: Arc<PluginHost>) -> axum::Router {
         runtime.screening.clone(),
         Some(runtime.llm.clone()),
         runtime.usage.clone(),
+        Some(runtime.search.clone()),
     )
 }
 
