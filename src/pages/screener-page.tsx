@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
 } from "nsh-icon-lucide";
 import {
   Accordion,
@@ -49,10 +50,13 @@ import {
 } from "nsh-ui";
 import {
   checkScreeningHardFilters,
+  createScreeningView,
+  deleteScreeningView,
   errorMessage,
   fetchScreeningHistory,
   fetchScreeningRun,
   fetchScreeningStrategies,
+  fetchScreeningViews,
   isServiceUnavailable,
   runScreening,
   type ScreeningCheckItem,
@@ -60,6 +64,7 @@ import {
   type ScreeningPick,
   type ScreeningResult,
   type ScreeningRunSummary,
+  type ScreeningSavedView,
   type ScreeningStrategyInfo,
 } from "../api";
 import {
@@ -1261,6 +1266,148 @@ function HistoryTab(props: {
 }
 
 // ---------------------------------------------------------------------------
+// Saved views panel
+// ---------------------------------------------------------------------------
+
+function SavedViewsPanel(props: {
+  views: ScreeningSavedView[];
+  loading: boolean;
+  error: unknown;
+  onRefresh: () => void;
+  onSave: (name: string) => Promise<void>;
+  onLoad: (view: ScreeningSavedView) => void;
+  onDelete: (view: ScreeningSavedView) => Promise<void>;
+  strategyLabel: (name: string) => string;
+}) {
+  const name = signal("");
+  const error = signal("");
+  const saving = signal(false);
+  const deleting = signal("");
+
+  const save = async () => {
+    const trimmed = name().trim();
+    if (!trimmed) {
+      error.set("请输入视图名称");
+      return;
+    }
+    if (saving()) return;
+    error.set("");
+    saving.set(true);
+    try {
+      await props.onSave(trimmed);
+      name.set("");
+    } catch (err) {
+      error.set(errorMessage(err));
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  const remove = async (view: ScreeningSavedView) => {
+    if (deleting()) return;
+    error.set("");
+    deleting.set(String(view.id));
+    try {
+      await props.onDelete(view);
+    } catch (err) {
+      error.set(errorMessage(err));
+    } finally {
+      deleting.set("");
+    }
+  };
+
+  return (
+    <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
+      <SectionHeading
+        title="保存的视图"
+        meta={props.views.length > 0 ? `${props.views.length} 个` : undefined}
+        action={
+          <Button
+            variant="ghost"
+            size="xs"
+            iconOnly
+            onPress={props.onRefresh}
+            loading={props.loading}
+            accessibilityLabel="刷新保存视图"
+          >
+            <Icon icon={RefreshCw} size={14} class="text-current" />
+          </Button>
+        }
+      />
+      <View class="flex-row flex-wrap items-end gap-2">
+        <Field class="min-w-[220px] flex-1">
+          <FieldLabel>
+            <Text>视图名称</Text>
+          </FieldLabel>
+          <Input
+            value={name()}
+            onChange={({ value }) => {
+              name.set(value);
+              if (error()) error.set("");
+            }}
+            placeholder="例如：A 股双低稳健"
+            accessibilityLabel="视图名称"
+          />
+        </Field>
+        <Button onPress={save} loading={saving()} accessibilityLabel="保存当前视图">
+          <Icon icon={Bookmark} size={16} class="text-current" />
+          <Text class="text-sm text-current">保存当前视图</Text>
+        </Button>
+      </View>
+      <If when={props.error}>
+        <Text class="text-xs text-destructive">保存视图加载失败：{errorMessage(props.error)}</Text>
+      </If>
+      <If when={error()}>
+        <FieldError>{error()}</FieldError>
+      </If>
+      <If when={props.loading && props.views.length === 0}>
+        <LoadingCard rows={2} label="正在加载保存视图" />
+      </If>
+      <If when={!props.loading && !props.error && props.views.length === 0}>
+        <Text class="text-xs text-muted-foreground">
+          暂无保存视图。设置策略、市场与参数后，在上方输入名称保存。
+        </Text>
+      </If>
+      <If when={props.views.length > 0}>
+        <View class="flex-row flex-wrap gap-2">
+          <Each of={props.views} key={(view) => String(view.id)}>
+            {(view) => (
+              <View class="min-w-[240px] flex-1 flex-row items-center gap-2 rounded-(--radius-md) border border-border bg-background px-3 py-2">
+                <View class="min-w-0 flex-1 gap-1">
+                  <Text class="truncate text-sm font-medium text-foreground">{view().name}</Text>
+                  <View class="flex-row flex-wrap items-center gap-1">
+                    <Badge variant="info">{props.strategyLabel(view().strategy)}</Badge>
+                    <Badge variant="secondary">{MARKET_LABEL[view().market] ?? view().market}</Badge>
+                  </View>
+                </View>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onPress={() => props.onLoad(view())}
+                  accessibilityLabel={`载入视图 ${view().name}`}
+                >
+                  <Text class="text-xs text-current">载入</Text>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  iconOnly
+                  onPress={() => remove(view())}
+                  loading={deleting() === String(view().id)}
+                  accessibilityLabel={`删除视图 ${view().name}`}
+                >
+                  <Icon icon={Trash2} size={14} class="text-destructive" />
+                </Button>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Page
 // ---------------------------------------------------------------------------
 
@@ -1278,6 +1425,7 @@ export function ScreenerPage() {
   const lastResult = signal<ScreeningResult | null>(null);
 
   const catalog = resource(async ({ signal: abort }) => fetchScreeningStrategies(abort));
+  const savedViews = resource(async ({ signal: abort }) => fetchScreeningViews(abort));
   const history = resource(
     () => `${historyTick()}|${selectedStrategy()}|${market()}`,
     async (_key, { signal: abort }) => fetchScreeningHistory({ limit: 20 }, abort),
@@ -1285,6 +1433,7 @@ export function ScreenerPage() {
 
   const strategies = (): ScreeningStrategyInfo[] => catalog()?.strategies ?? [];
   const runs = (): ScreeningRunSummary[] => history()?.runs ?? [];
+  const views = (): ScreeningSavedView[] => savedViews()?.views ?? [];
   /** Effective strategy: the explicit pick, or the market's built-in default. */
   const activeStrategy = (): string => selectedStrategy() || defaultStrategy(strategies(), market());
 
@@ -1303,6 +1452,53 @@ export function ScreenerPage() {
 
   const refreshHistory = () => historyTick.set(historyTick() + 1);
 
+  const saveCurrentView = async (name: string) => {
+    await createScreeningView({
+      name,
+      strategy: activeStrategy(),
+      market: market(),
+      params: {
+        max_results: maxResults(),
+        risk_enabled: riskEnabled(),
+        portfolio_diversity_enabled: portfolioEnabled(),
+      },
+    });
+    savedViews.refetch();
+    toast("视图已保存", { kind: "success", description: name });
+  };
+
+  const loadSavedView = (view: ScreeningSavedView) => {
+    const nextMarket = view.market || market();
+    if (view.market) market.set(view.market);
+    const available = strategiesForMarket(strategies(), nextMarket);
+    if (view.strategy && available.some((item) => item.name === view.strategy)) {
+      selectedStrategy.set(view.strategy);
+    } else {
+      selectedStrategy.set("");
+    }
+    const params = view.params ?? {};
+    if (typeof params.max_results === "number") maxResults.set(params.max_results);
+    if (typeof params.risk_enabled === "boolean") riskEnabled.set(params.risk_enabled);
+    if (typeof params.portfolio_diversity_enabled === "boolean") {
+      portfolioEnabled.set(params.portfolio_diversity_enabled);
+    }
+    selectedRunId.set("");
+    lastResult.set(null);
+    toast(`已载入视图：${view.name}`, { kind: "success" });
+  };
+
+  const removeSavedView = async (view: ScreeningSavedView) => {
+    await deleteScreeningView(view.id);
+    savedViews.refetch();
+    toast("视图已删除", { kind: "success", description: view.name });
+  };
+
+  const refreshAll = () => {
+    catalog.refetch();
+    savedViews.refetch();
+    refreshHistory();
+  };
+
   const currentDisplay = () => {
     const list = strategies();
     if (list.length === 0) return "screening-core";
@@ -1318,10 +1514,7 @@ export function ScreenerPage() {
         action={
           <Button
             variant="outline"
-            onPress={() => {
-              catalog.refetch();
-              refreshHistory();
-            }}
+            onPress={refreshAll}
             loading={catalog.state() === "pending" || catalog.state() === "refreshing"}
             accessibilityLabel="刷新选股数据"
           >
@@ -1371,6 +1564,17 @@ export function ScreenerPage() {
             loading={history.loading() && !history()}
           />
         </View>
+
+        <SavedViewsPanel
+          views={views()}
+          loading={savedViews.loading() && !savedViews()}
+          error={savedViews.error()}
+          onRefresh={() => savedViews.refetch()}
+          onSave={saveCurrentView}
+          onLoad={loadSavedView}
+          onDelete={removeSavedView}
+          strategyLabel={(name) => strategyName(strategies(), name)}
+        />
 
         <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
           <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
