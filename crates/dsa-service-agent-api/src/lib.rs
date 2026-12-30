@@ -4,12 +4,12 @@
 use std::sync::Arc;
 
 use agent_core::agui::sse_frame;
-use agent_core::{AgentService, StreamRequest};
+use agent_core::{AgentError, AgentService, OrchestrateRole, StreamRequest};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
-use axum::response::Response;
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dsa_service_api::{ApiError, ApiState};
@@ -27,6 +27,24 @@ fn strategy_packs(state: &ApiState) -> Vec<agent_core::StrategyPack> {
         .extension::<AgentService>()
         .map(|service| service.strategies().to_vec())
         .unwrap_or_else(agent_core::strategy_packs)
+}
+
+fn strategy_catalog(state: &ApiState) -> Vec<(agent_core::StrategyPack, &'static str)> {
+    if let Some(service) = state.extension::<AgentService>() {
+        return service.strategy_catalog();
+    }
+    let mut catalog: Vec<(agent_core::StrategyPack, &'static str)> = agent_core::strategy_packs()
+        .into_iter()
+        .map(|pack| (pack, "builtin"))
+        .collect();
+    if let Some(db) = state.extension::<Database>() {
+        for custom in agent_core::custom_strategies(&db) {
+            if !catalog.iter().any(|(pack, _)| pack.name == custom.name) {
+                catalog.push((custom, "custom"));
+            }
+        }
+    }
+    catalog
 }
 
 fn default_skill_id(packs: &[agent_core::StrategyPack]) -> String {
@@ -79,20 +97,113 @@ async fn skills(State(state): State<Arc<ApiState>>) -> Json<Value> {
 }
 
 async fn strategies(State(state): State<Arc<ApiState>>) -> Json<Value> {
-    let packs = strategy_packs(&state);
+    let catalog = strategy_catalog(&state);
+    let packs: Vec<agent_core::StrategyPack> = catalog.iter().map(|(pack, _)| pack.clone()).collect();
     let default = default_skill_id(&packs);
-    let items: Vec<Value> = packs
+    let items: Vec<Value> = catalog
         .iter()
-        .map(|pack| {
+        .map(|(pack, source)| {
             json!({
                 "id": pack.name,
                 "name": if pack.display_name.is_empty() { &pack.name } else { &pack.display_name },
                 "description": pack.description,
                 "category": pack.category,
+                "source": source,
             })
         })
         .collect();
     Json(json!({ "strategies": items, "default_strategy_id": default }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct CreateStrategyBody {
+    name: String,
+    yaml: Option<String>,
+    content: Option<String>,
+}
+
+fn strategy_item(pack: &agent_core::StrategyPack, source: &str) -> Value {
+    json!({
+        "id": pack.name,
+        "name": if pack.display_name.is_empty() { &pack.name } else { &pack.display_name },
+        "description": pack.description,
+        "category": pack.category,
+        "source": source,
+    })
+}
+
+async fn create_strategy(
+    State(state): State<Arc<ApiState>>,
+    Json(body): Json<CreateStrategyBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let name = body.name.trim().to_owned();
+    if name.is_empty() {
+        return Err(ApiError::bad_request_code("validation_error", "name is required"));
+    }
+    let yaml = body
+        .yaml
+        .or(body.content)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request_code("validation_error", "yaml is required"))?;
+    let pack = agent_core::validate_custom_strategy(&name, &yaml)
+        .map_err(|message| ApiError::bad_request_code("validation_error", message))?;
+    if agent_core::strategy_packs().iter().any(|builtin| builtin.name == name) {
+        return Err(ApiError::conflict(format!(
+            "strategy name clashes with a builtin strategy: {name}"
+        )));
+    }
+    let db = database(&state)?;
+    {
+        let conn = db.connection().map_err(storage_error)?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT name FROM agent_custom_strategies WHERE name = ?1",
+                [&name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if exists.is_some() {
+            return Err(ApiError::conflict(format!(
+                "custom strategy already exists: {name}"
+            )));
+        }
+        conn.execute(
+            "INSERT INTO agent_custom_strategies(name, yaml, created_at) VALUES (?1, ?2, ?3)",
+            params![name, yaml, Utc::now().to_rfc3339()],
+        )
+        .map_err(storage_error)?;
+    }
+    Ok((StatusCode::CREATED, Json(strategy_item(&pack, "custom"))))
+}
+
+async fn delete_strategy(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if agent_core::strategy_packs().iter().any(|builtin| builtin.name == name) {
+        return Err(ApiError::bad_request_code(
+            "builtin_strategy",
+            format!("builtin strategy cannot be deleted: {name}"),
+        ));
+    }
+    let db = database(&state)?;
+    let deleted = {
+        let conn = db.connection().map_err(storage_error)?;
+        conn.execute(
+            "DELETE FROM agent_custom_strategies WHERE name = ?1",
+            [&name],
+        )
+        .map_err(storage_error)?
+    };
+    if deleted == 0 {
+        return Err(ApiError::not_found(format!(
+            "custom strategy not found: {name}"
+        )));
+    }
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -477,12 +588,22 @@ fn load_history(db: &Database, session_id: &str) -> Result<Vec<Message>, ApiErro
 }
 
 fn persist_assistant(db: &Database, session_id: &str, content: &str) -> Result<(), ApiError> {
+    persist_assistant_with_metadata(db, session_id, content, None)
+}
+
+fn persist_assistant_with_metadata(
+    db: &Database,
+    session_id: &str,
+    content: &str,
+    metadata: Option<&Value>,
+) -> Result<(), ApiError> {
     let conn = db.connection().map_err(storage_error)?;
     let completed_at = Utc::now().to_rfc3339();
+    let metadata_json = metadata.map(|value| value.to_string());
     conn.execute(
-        "INSERT INTO conversation_messages(session_id, role, content, created_at) \
-         VALUES (?1, 'assistant', ?2, ?3)",
-        params![session_id, content, completed_at],
+        "INSERT INTO conversation_messages(session_id, role, content, metadata_json, created_at) \
+         VALUES (?1, 'assistant', ?2, ?3, ?4)",
+        params![session_id, content, metadata_json, completed_at],
     )
     .map_err(storage_error)?;
     conn.execute(
@@ -701,10 +822,358 @@ async fn research(
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ExportQuery {
+    format: Option<String>,
+}
+
+async fn export_session(
+    State(state): State<Arc<ApiState>>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let format = query
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("markdown")
+        .to_ascii_lowercase();
+    if format != "markdown" && format != "json" {
+        return Err(ApiError::bad_request_code(
+            "validation_error",
+            "format must be markdown or json",
+        ));
+    }
+    let db = database(&state)?;
+    let conn = db.connection().map_err(storage_error)?;
+    let title: Option<Option<String>> = conn
+        .query_row(
+            "SELECT title FROM conversation_sessions WHERE id = ?1",
+            [&session_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let Some(title) = title else {
+        return Err(ApiError::not_found(format!(
+            "chat session not found: {session_id}"
+        )));
+    };
+    let title = title.unwrap_or_default();
+    let mut stmt = conn
+        .prepare(
+            "SELECT role, content, created_at FROM conversation_messages \
+             WHERE session_id = ?1 ORDER BY id ASC LIMIT 1000",
+        )
+        .map_err(storage_error)?;
+    let messages: Vec<(String, String, Option<String>)> = stmt
+        .query_map([&session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(storage_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage_error)?;
+    if format == "json" {
+        let items: Vec<Value> = messages
+            .iter()
+            .map(|(role, content, created_at)| {
+                json!({"role": role, "content": content, "created_at": created_at})
+            })
+            .collect();
+        return Ok(Json(json!({
+            "session_id": session_id,
+            "title": title,
+            "messages": items,
+        }))
+        .into_response());
+    }
+    let mut markdown = format!("# {}\n\n", if title.trim().is_empty() { session_id.as_str() } else { title.trim() });
+    for (role, content, created_at) in &messages {
+        markdown.push_str(&format!("## {role}"));
+        if let Some(timestamp) = created_at.as_deref().filter(|value| !value.is_empty()) {
+            markdown.push_str(&format!(" ({timestamp})"));
+        }
+        markdown.push_str(&format!("\n\n{content}\n\n"));
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"session-{session_id}.md\""),
+        )
+        .body(Body::from(markdown))
+        .map_err(|error| ApiError::internal_error(error.to_string()))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct RunCreateBody {
+    message: Option<String>,
+    session_id: Option<String>,
+    #[serde(alias = "strategies")]
+    skills: Option<Vec<String>>,
+    session_generation: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct RunsQuery {
+    session_id: Option<String>,
+    limit: Option<i64>,
+}
+
+fn run_row_json(
+    run_id: String,
+    session_id: String,
+    status: String,
+    content: Option<String>,
+    error: Option<String>,
+    created_at: String,
+    finished_at: Option<String>,
+) -> Value {
+    json!({
+        "run_id": run_id,
+        "session_id": session_id,
+        "status": status,
+        "content": content,
+        "error": error,
+        "created_at": created_at,
+        "finished_at": finished_at,
+    })
+}
+
+async fn create_run(
+    State(state): State<Arc<ApiState>>,
+    Json(body): Json<RunCreateBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let service = agent_service(&state)?;
+    let db = database(&state)?;
+    let chat_body = ChatBody {
+        message: body.message,
+        session_id: body.session_id,
+        skills: body.skills,
+        session_generation: body.session_generation,
+        ..Default::default()
+    };
+    let prepared = prepare_chat(&db, &chat_body)?;
+    let run_id = Uuid::new_v4().to_string();
+    let started_at = Utc::now().to_rfc3339();
+    {
+        let conn = db.connection().map_err(storage_error)?;
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) \
+             VALUES (?1, ?2, 'running', ?3, ?4)",
+            params![run_id, prepared.session_id, prepared.session_id, started_at],
+        )
+        .map_err(storage_error)?;
+    }
+    let mut stream_request =
+        StreamRequest::new(prepared.session_id.clone(), prepared.message.clone());
+    stream_request.run_id = run_id.clone();
+    stream_request.history = prepared.history;
+    stream_request.skills = prepared.skills.clone();
+    let mut core_rx = match service.stream(stream_request) {
+        Ok(rx) => rx,
+        Err(error) => {
+            let message = error.to_string();
+            let conn = db.connection().map_err(storage_error)?;
+            conn.execute(
+                "UPDATE agent_runs SET status = 'failed', error = ?1, finished_at = ?2 WHERE run_id = ?3",
+                params![message, Utc::now().to_rfc3339(), run_id],
+            )
+            .map_err(storage_error)?;
+            return Err(ApiError::service_unavailable(message));
+        }
+    };
+    let session_id = prepared.session_id.clone();
+    let run_id_for_task = run_id.clone();
+    tokio::spawn(async move {
+        let mut content = String::new();
+        let mut error: Option<String> = None;
+        while let Some(event) = core_rx.recv().await {
+            match event["type"].as_str().unwrap_or_default() {
+                "TEXT_MESSAGE_CONTENT" => {
+                    if let Some(delta) = event["delta"].as_str() {
+                        content.push_str(delta);
+                    }
+                }
+                "RUN_FINISHED" => break,
+                "RUN_ERROR" => {
+                    error = Some(
+                        event["message"]
+                            .as_str()
+                            .unwrap_or("agent run failed")
+                            .to_owned(),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let finished_at = Utc::now().to_rfc3339();
+        if error.is_none() {
+            let _ = persist_assistant(&db, &session_id, &content);
+            if let Ok(conn) = db.connection() {
+                let _ = conn.execute(
+                    "UPDATE agent_runs SET status = 'succeeded', content = ?1, finished_at = ?2 WHERE run_id = ?3",
+                    params![content, finished_at, run_id_for_task],
+                );
+            }
+        } else {
+            let message = error.unwrap_or_else(|| "agent stream ended without a terminal event".into());
+            if let Ok(conn) = db.connection() {
+                let _ = conn.execute(
+                    "UPDATE agent_runs SET status = 'failed', content = ?1, error = ?2, finished_at = ?3 WHERE run_id = ?4",
+                    params![content, message, finished_at, run_id_for_task],
+                );
+            }
+        }
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "run_id": run_id,
+            "session_id": prepared.session_id,
+            "status": "running",
+        })),
+    ))
+}
+
+async fn get_run(
+    State(state): State<Arc<ApiState>>,
+    Path(run_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let conn = db.connection().map_err(storage_error)?;
+    let row = conn
+        .query_row(
+            "SELECT run_id, session_id, status, content, error, started_at, finished_at \
+             FROM agent_runs WHERE run_id = ?1",
+            [&run_id],
+            |row| {
+                Ok(run_row_json(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage_error)?;
+    match row {
+        Some(value) => Ok(Json(value)),
+        None => Err(ApiError::not_found(format!("agent run not found: {run_id}"))),
+    }
+}
+
+async fn list_runs(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let session_filter = query
+        .session_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let conn = db.connection().map_err(storage_error)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT run_id, session_id, status, content, error, started_at, finished_at \
+             FROM agent_runs WHERE (?1 IS NULL OR session_id = ?1) \
+             ORDER BY started_at DESC, rowid DESC LIMIT ?2",
+        )
+        .map_err(storage_error)?;
+    let runs = stmt
+        .query_map(params![session_filter, limit], |row| {
+            Ok(run_row_json(
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .map_err(storage_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage_error)?;
+    Ok(Json(json!({ "runs": runs })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct OrchestrateBody {
+    message: Option<String>,
+    session_id: Option<String>,
+    #[serde(alias = "strategies")]
+    skills: Option<Vec<String>>,
+    session_generation: Option<String>,
+    roles: Option<Vec<OrchestrateRole>>,
+}
+
+async fn orchestrate(
+    State(state): State<Arc<ApiState>>,
+    Json(body): Json<OrchestrateBody>,
+) -> Result<Json<Value>, ApiError> {
+    let service = agent_service(&state)?;
+    let db = database(&state)?;
+    let message = body
+        .message
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if message.is_empty() {
+        return Err(ApiError::bad_request_code(
+            "validation_error",
+            "message is required",
+        ));
+    }
+    let chat_body = ChatBody {
+        message: Some(message.clone()),
+        session_id: body.session_id,
+        skills: body.skills,
+        session_generation: body.session_generation,
+        ..Default::default()
+    };
+    let prepared = prepare_chat(&db, &chat_body)?;
+    let roles = body
+        .roles
+        .filter(|roles| !roles.is_empty())
+        .unwrap_or_else(agent_core::default_orchestrate_roles);
+    let roles: Vec<OrchestrateRole> = roles.into_iter().take(8).collect();
+    let outcome = service
+        .orchestrate(&prepared.message, &prepared.skills, &roles, prepared.history)
+        .await
+        .map_err(|error| match error {
+            AgentError::Unavailable(message) => ApiError::service_unavailable(message),
+            other => ApiError::bad_gateway(format!("orchestration failed: {other}")),
+        })?;
+    let metadata = json!({
+        "kind": "orchestration",
+        "rounds": outcome.rounds,
+        "session_state_version": prepared.state_version,
+    });
+    persist_assistant_with_metadata(&db, &prepared.session_id, &outcome.synthesis, Some(&metadata))?;
+    Ok(Json(json!({
+        "synthesis": outcome.synthesis,
+        "rounds": outcome.rounds,
+        "session_id": prepared.session_id,
+    })))
+}
+
 pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
         .route("/api/v1/agent/skills", get(skills))
-        .route("/api/v1/agent/strategies", get(strategies))
+        .route("/api/v1/agent/strategies", get(strategies).post(create_strategy))
+        .route("/api/v1/agent/strategies/{name}", delete(delete_strategy))
         .route("/api/v1/agent/chat", post(chat))
         .route("/api/v1/agent/chat/stream", post(chat_stream))
         .route("/api/v1/agent/chat/send", post(chat_send))
@@ -713,6 +1182,13 @@ pub fn routes() -> Router<Arc<ApiState>> {
             "/api/v1/agent/chat/sessions/{session_id}",
             get(get_session).delete(delete_session),
         )
+        .route(
+            "/api/v1/agent/chat/sessions/{session_id}/export",
+            get(export_session),
+        )
+        .route("/api/v1/agent/runs", get(list_runs).post(create_run))
+        .route("/api/v1/agent/runs/{run_id}", get(get_run))
+        .route("/api/v1/agent/orchestrate", post(orchestrate))
         .route("/api/v1/agent/research", post(research))
 }
 
@@ -943,5 +1419,345 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response["success"], false);
         assert_eq!(response["error"], "no_channels");
+    }
+
+    async fn call_raw(
+        state: Arc<ApiState>,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, String, String) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let body = if let Some(body) = body {
+            builder = builder.header("content-type", "application/json");
+            Body::from(body.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = router_with(state, routes())
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, content_type, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    #[tokio::test]
+    async fn custom_strategy_crud_and_validation() {
+        let state = state();
+        let (status, body) = call(state.clone(), "GET", "/api/v1/agent/strategies", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["strategies"].as_array().unwrap();
+        assert_eq!(items.len(), 20);
+        assert!(items.iter().all(|item| item["source"] == "builtin"));
+
+        let yaml = "name: my_custom\ndescription: Custom momentum\nanalysis_prompt: Focus on volume";
+        let (status, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/strategies",
+            Some(json!({"name": "my_custom", "yaml": yaml})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["id"], "my_custom");
+        assert_eq!(created["source"], "custom");
+
+        let (status, body) = call(state.clone(), "GET", "/api/v1/agent/strategies", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["strategies"].as_array().unwrap();
+        assert_eq!(items.len(), 21);
+        let custom = items.iter().find(|item| item["id"] == "my_custom").unwrap();
+        assert_eq!(custom["source"], "custom");
+
+        // content alias accepted
+        let (status, _) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/strategies",
+            Some(json!({"name": "alias_one", "content": "name: alias_one\ndescription: Alias"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, conflict) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/strategies",
+            Some(json!({"name": "my_custom", "yaml": yaml})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+
+        let (status, _) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/strategies",
+            Some(json!({"name": "bull_trend", "yaml": "name: bull_trend\ndescription: clash"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, invalid) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/strategies",
+            Some(json!({"name": "bad", "yaml": "name: other\ndescription: mismatch"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        let (status, invalid) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/strategies",
+            Some(json!({"name": "bad", "yaml": "name: bad"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+
+        let (status, builtin) = call(
+            state.clone(),
+            "DELETE",
+            "/api/v1/agent/strategies/bull_trend",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{builtin}");
+
+        let (status, missing) = call(
+            state.clone(),
+            "DELETE",
+            "/api/v1/agent/strategies/nope",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+
+        let (status, deleted) = call(
+            state.clone(),
+            "DELETE",
+            "/api/v1/agent/strategies/my_custom",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["deleted"], 1);
+        let (status, body) = call(state, "GET", "/api/v1/agent/strategies", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["strategies"].as_array().unwrap().len(), 21);
+    }
+
+    #[tokio::test]
+    async fn session_export_markdown_and_json() {
+        let (_, db) = base_state();
+        let model = MockCompletionModel::from_turns([MockTurn::text("hello answer")]);
+        let state = state_with_model(db, model);
+        let (status, _) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/chat",
+            Some(json!({"message": "hello", "session_id": "sess-export"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, content_type, markdown) = call_raw(
+            state.clone(),
+            "GET",
+            "/api/v1/agent/chat/sessions/sess-export/export",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(content_type.starts_with("text/markdown"), "{content_type}");
+        assert!(markdown.contains("# hello"), "{markdown}");
+        assert!(markdown.contains("## user"), "{markdown}");
+        assert!(markdown.contains("hello answer"), "{markdown}");
+
+        let (status, body) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/agent/chat/sessions/sess-export/export?format=json",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["session_id"], "sess-export");
+        assert_eq!(body["title"], "hello");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["content"], "hello answer");
+        assert!(messages[1]["created_at"].is_string());
+
+        let (status, _) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/agent/chat/sessions/missing/export",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            state,
+            "GET",
+            "/api/v1/agent/chat/sessions/sess-export/export?format=pdf",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn background_run_lifecycle_persists_messages_and_state() {
+        let (_, db) = base_state();
+        let model = MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("run "),
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response_with_total_tokens(12),
+        ]]);
+        let state = state_with_model(db, model);
+        let (status, accepted) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/runs",
+            Some(json!({"message": "analyze 600519", "session_id": "sess-run", "skills": ["bull_trend"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        assert_eq!(accepted["status"], "running");
+        assert_eq!(accepted["session_id"], "sess-run");
+        let run_id = accepted["run_id"].as_str().unwrap().to_owned();
+
+        let mut final_run = Value::Null;
+        for _ in 0..100 {
+            let (status, run) = call(
+                state.clone(),
+                "GET",
+                &format!("/api/v1/agent/runs/{run_id}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            if run["status"] != "running" && run["status"] != "queued" {
+                final_run = run;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(final_run["status"], "succeeded", "{final_run}");
+        assert_eq!(final_run["content"], "run done");
+        assert_eq!(final_run["session_id"], "sess-run");
+        assert!(final_run["created_at"].is_string());
+        assert!(final_run["finished_at"].is_string());
+
+        let (status, detail) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/agent/chat/sessions/sess-run",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let messages = detail["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["content"], "run done");
+
+        let (status, listed) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/agent/runs?session_id=sess-run",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let runs = listed["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["run_id"], run_id);
+
+        let (status, _) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/agent/runs/missing",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = call(
+            state,
+            "POST",
+            "/api/v1/agent/runs",
+            Some(json!({"message": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn orchestrate_runs_roles_and_persists_synthesis() {
+        let (_, db) = base_state();
+        let model = MockCompletionModel::from_turns([
+            MockTurn::text("bull case"),
+            MockTurn::text("bear case"),
+            MockTurn::text("judge view"),
+            MockTurn::text("final synthesis"),
+        ]);
+        let state = state_with_model(db, model);
+        let (status, body) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/orchestrate",
+            Some(json!({"message": "analyze 600519", "session_id": "sess-orch"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["synthesis"], "final synthesis");
+        assert_eq!(body["session_id"], "sess-orch");
+        let rounds = body["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 3);
+        assert_eq!(rounds[0]["role"], "bull");
+        assert_eq!(rounds[0]["content"], "bull case");
+        assert_eq!(rounds[2]["role"], "judge");
+        assert!(rounds.iter().all(|round| round.get("error").is_none()));
+
+        let (status, detail) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/agent/chat/sessions/sess-orch",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let messages = detail["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["content"], "final synthesis");
+
+        let (status, _) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/agent/orchestrate",
+            Some(json!({"message": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let state_without_agent = base_state().0;
+        let (status, _) = call(
+            state_without_agent,
+            "POST",
+            "/api/v1/agent/orchestrate",
+            Some(json!({"message": "hi"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

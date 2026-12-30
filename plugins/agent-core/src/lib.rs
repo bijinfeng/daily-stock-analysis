@@ -8,6 +8,7 @@
 
 pub mod a2ui;
 pub mod agui;
+pub mod mcp;
 
 #[cfg(feature = "test-utils")]
 pub use rig_core::test_utils;
@@ -86,6 +87,108 @@ pub fn strategy_packs() -> Vec<StrategyPack> {
         .collect();
     packs.sort_by(|a, b| a.name.cmp(&b.name));
     packs
+}
+
+/// Parses and validates a custom strategy YAML. The `name` field must match
+/// the requested strategy id and at least one of `description` or
+/// `analysis_prompt` must be present.
+pub fn validate_custom_strategy(expected_name: &str, yaml: &str) -> Result<StrategyPack, String> {
+    let name = expected_name.trim();
+    if name.is_empty() {
+        return Err("name is required".into());
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err("name must not contain whitespace".into());
+    }
+    let mut pack: StrategyPack = serde_yaml::from_str(yaml).map_err(|error| format!("invalid YAML: {error}"))?;
+    if pack.name.trim() != name {
+        return Err(format!(
+            "strategy name '{}' does not match requested name '{name}'",
+            pack.name.trim()
+        ));
+    }
+    if pack.description.trim().is_empty() && pack.analysis_prompt.trim().is_empty() {
+        return Err("strategy must define description or analysis_prompt".into());
+    }
+    if pack.display_name.trim().is_empty() {
+        pack.display_name = name.to_owned();
+    }
+    pack.name = name.to_owned();
+    Ok(pack)
+}
+
+/// Loads persisted custom strategies from `agent_custom_strategies`.
+pub fn custom_strategies(db: &Database) -> Vec<StrategyPack> {
+    let Ok(conn) = db.connection() else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare("SELECT name, yaml FROM agent_custom_strategies ORDER BY name")
+    else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)));
+    let Ok(rows) = rows else {
+        return Vec::new();
+    };
+    let mut packs = Vec::new();
+    for row in rows.flatten() {
+        if let Ok(pack) = validate_custom_strategy(&row.0, &row.1) {
+            packs.push(pack);
+        }
+    }
+    packs.sort_by(|a, b| a.name.cmp(&b.name));
+    packs
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct OrchestrateRole {
+    pub name: String,
+    pub instruction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleRound {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestrationOutcome {
+    pub synthesis: String,
+    pub rounds: Vec<RoleRound>,
+}
+
+pub fn default_role_instruction(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "bull" => "Argue the bullish case: growth drivers, catalysts, entry timing and upside targets.".to_owned(),
+        "bear" => "Argue the bearish case: risks, invalidation levels, downside scenarios and red flags.".to_owned(),
+        "judge" => "Weigh the bull and bear arguments, state a verdict and list conditions that would change it.".to_owned(),
+        _ => format!("Contribute a concise, evidence-based {name} perspective."),
+    }
+}
+
+/// Default orchestration roles: bull / bear / judge, or a comma-separated
+/// role list from `AGENT_ORCHESTRATOR_MODE`.
+pub fn default_orchestrate_roles() -> Vec<OrchestrateRole> {
+    let mode = env_nonempty("AGENT_ORCHESTRATOR_MODE");
+    let names: Vec<String> = match mode {
+        Some(value) if !value.eq_ignore_ascii_case("default") => value
+            .split(',')
+            .map(|part| part.trim().to_owned())
+            .filter(|part| !part.is_empty())
+            .collect(),
+        _ => vec!["bull".into(), "bear".into(), "judge".into()],
+    };
+    names
+        .into_iter()
+        .map(|name| OrchestrateRole {
+            instruction: default_role_instruction(&name),
+            name,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -537,6 +640,7 @@ pub struct AgentService {
     db: Arc<Database>,
     config: AgentConfig,
     packs: Arc<Vec<StrategyPack>>,
+    mcp: Arc<mcp::McpRegistry>,
     #[cfg(feature = "test-utils")]
     test_model: Option<(DynModel<Completion>, &'static str, String)>,
 }
@@ -557,6 +661,7 @@ impl AgentService {
             db,
             config,
             packs: Arc::new(strategy_packs()),
+            mcp: Arc::new(mcp::McpRegistry::from_env()),
             #[cfg(feature = "test-utils")]
             test_model: None,
         }
@@ -578,19 +683,51 @@ impl AgentService {
         &self.packs
     }
 
+    pub fn custom_packs(&self) -> Vec<StrategyPack> {
+        custom_strategies(&self.db)
+    }
+
+    /// Built-in packs followed by persisted custom packs.
+    pub fn all_packs(&self) -> Vec<StrategyPack> {
+        let mut packs = self.packs.as_ref().clone();
+        for custom in self.custom_packs() {
+            if !packs.iter().any(|pack| pack.name == custom.name) {
+                packs.push(custom);
+            }
+        }
+        packs
+    }
+
+    /// Catalog with `source` = `builtin` | `custom`.
+    pub fn strategy_catalog(&self) -> Vec<(StrategyPack, &'static str)> {
+        let mut out: Vec<(StrategyPack, &'static str)> = self
+            .packs
+            .iter()
+            .cloned()
+            .map(|pack| (pack, "builtin"))
+            .collect();
+        for custom in self.custom_packs() {
+            if !out.iter().any(|(pack, _)| pack.name == custom.name) {
+                out.push((custom, "custom"));
+            }
+        }
+        out
+    }
+
     pub fn database(&self) -> &Arc<Database> {
         &self.db
     }
 
     fn selected_packs(&self, skills: &[String]) -> Vec<StrategyPack> {
+        let packs = self.all_packs();
         let mut selected: Vec<StrategyPack> = skills
             .iter()
-            .filter_map(|id| self.packs.iter().find(|pack| &pack.name == id).cloned())
+            .filter_map(|id| packs.iter().find(|pack| &pack.name == id).cloned())
             .collect();
         if selected.is_empty() {
-            if let Some(default) = self.packs.iter().find(|pack| pack.name == "bull_trend") {
+            if let Some(default) = packs.iter().find(|pack| pack.name == "bull_trend") {
                 selected.push(default.clone());
-            } else if let Some(first) = self.packs.first() {
+            } else if let Some(first) = packs.first() {
                 selected.push(first.clone());
             }
         }
@@ -702,17 +839,22 @@ impl AgentService {
         M: Into<DynModel<Completion>>,
     {
         let budget = RunBudget::new(token_budget, 16);
+        let packs = Arc::new(self.all_packs());
         let agent = AgentBuilder::new(model)
             .name("dsa-agent")
             .preamble(preamble)
             .tool(ListStrategiesTool {
-                packs: self.packs.clone(),
+                packs: packs.clone(),
             })
-            .tool(LookupStrategyTool {
-                packs: self.packs.clone(),
-            })
+            .tool(LookupStrategyTool { packs })
             .tool(CachedQuoteTool {
                 db: self.db.clone(),
+            })
+            .tool(mcp::McpListToolsTool {
+                registry: self.mcp.clone(),
+            })
+            .tool(mcp::McpCallToolTool {
+                registry: self.mcp.clone(),
             })
             .temperature(0.3)
             .max_tokens(1200)
@@ -773,6 +915,109 @@ impl AgentService {
                 }
             }
         }
+    }
+
+    /// Runs a sequential multi-role analysis (bull/bear/judge by default),
+    /// then a synthesis pass. Each round is bounded by a share of the token
+    /// budget; failed rounds are recorded and do not abort the run.
+    pub async fn orchestrate(
+        &self,
+        message: &str,
+        skills: &[String],
+        roles: &[OrchestrateRole],
+        history: Vec<rig_core::message::Message>,
+    ) -> Result<OrchestrationOutcome, AgentError> {
+        let resolved = self.resolve_model()?;
+        self.orchestrate_with_model(resolved.inner, message, skills, roles, history)
+            .await
+    }
+
+    pub async fn orchestrate_with_model<M>(
+        &self,
+        model: M,
+        message: &str,
+        skills: &[String],
+        roles: &[OrchestrateRole],
+        history: Vec<rig_core::message::Message>,
+    ) -> Result<OrchestrationOutcome, AgentError>
+    where
+        M: Into<DynModel<Completion>>,
+    {
+        let model: DynModel<Completion> = model.into();
+        let base_preamble = self.preamble(skills);
+        let roles = if roles.is_empty() {
+            default_orchestrate_roles()
+        } else {
+            roles.to_vec()
+        };
+        let per_round_budget = (self.config.token_budget / (roles.len() as u64 + 1)).max(500);
+        let mut rounds = Vec::new();
+        let mut transcript = String::new();
+        for role in &roles {
+            let name = role.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let instruction = if role.instruction.trim().is_empty() {
+                default_role_instruction(name)
+            } else {
+                role.instruction.trim().to_owned()
+            };
+            let preamble = format!(
+                "{base_preamble}\n\nYou are participating in a multi-role analysis as '{name}'. {instruction}\nRespond concisely from the {name} perspective only."
+            );
+            let request = StreamRequest {
+                preamble_override: Some(preamble),
+                max_turns: Some(2),
+                token_budget: Some(per_round_budget),
+                skills: skills.to_vec(),
+                history: history.clone(),
+                ..StreamRequest::new(Uuid::new_v4().to_string(), message.to_owned())
+            };
+            match self.run_with_model(model.clone(), request).await {
+                Ok(outcome) => {
+                    transcript.push_str(&format!("## {name}\n{}\n\n", outcome.content));
+                    rounds.push(RoleRound {
+                        role: name.to_owned(),
+                        content: outcome.content,
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    let message_text = error.to_string();
+                    transcript.push_str(&format!("## {name}\n(error: {message_text})\n\n"));
+                    rounds.push(RoleRound {
+                        role: name.to_owned(),
+                        content: String::new(),
+                        error: Some(message_text),
+                    });
+                }
+            }
+        }
+        let synthesis_preamble = format!(
+            "{base_preamble}\n\nYou are the final judge synthesizing a multi-role analysis. Produce one clear synthesis with conclusion, key evidence, risks and invalidation."
+        );
+        let synthesis_request = StreamRequest {
+            preamble_override: Some(synthesis_preamble),
+            max_turns: Some(2),
+            token_budget: Some(per_round_budget),
+            skills: skills.to_vec(),
+            history: Vec::new(),
+            ..StreamRequest::new(
+                Uuid::new_v4().to_string(),
+                format!(
+                    "Original question:\n{message}\n\nRole analyses:\n{transcript}\nSynthesize the final answer."
+                ),
+            )
+        };
+        let synthesis = self
+            .run_with_model(model, synthesis_request)
+            .await?
+            .content;
+        Ok(OrchestrationOutcome {
+            synthesis,
+            rounds,
+        })
     }
 
     /// Resolve a provider and start a streaming run. Returns a receiver of
@@ -1137,5 +1382,76 @@ mod tests {
         ] {
             assert!(types.contains(&expected), "missing {expected} in {types:?}");
         }
+    }
+
+    #[test]
+    fn custom_strategy_validates_and_enters_preamble() {
+        assert!(validate_custom_strategy("x", "name: y\ndescription: d").is_err());
+        assert!(validate_custom_strategy("x", "name: x\ncategory: c").is_err());
+        assert!(validate_custom_strategy("x", "not: [valid").is_err());
+        let pack = validate_custom_strategy(
+            "my_strat",
+            "name: my_strat\ndescription: Custom desc\nanalysis_prompt: Watch volume spikes",
+        )
+        .unwrap();
+        assert_eq!(pack.display_name, "my_strat");
+
+        let service = service();
+        service
+            .database()
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO agent_custom_strategies(name, yaml, created_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    "my_strat",
+                    "name: my_strat\ndescription: Custom desc\nanalysis_prompt: Watch volume spikes",
+                    "2026-01-01T00:00:00Z"
+                ],
+            )
+            .unwrap();
+        let preamble = service.preamble(&["my_strat".into()]);
+        assert!(preamble.contains("Custom desc"), "{preamble}");
+        assert!(preamble.contains("Watch volume spikes"), "{preamble}");
+        let catalog = service.strategy_catalog();
+        assert_eq!(catalog.iter().filter(|(_, source)| *source == "builtin").count(), 20);
+        assert!(catalog
+            .iter()
+            .any(|(pack, source)| pack.name == "my_strat" && *source == "custom"));
+        assert_eq!(service.all_packs().len(), 21);
+    }
+
+    #[tokio::test]
+    async fn orchestrate_runs_roles_then_synthesis() {
+        let service = service();
+        let model = MockCompletionModel::from_turns([
+            MockTurn::text("bull case"),
+            MockTurn::text("bear case"),
+            MockTurn::text("judge view"),
+            MockTurn::text("final synthesis"),
+        ]);
+        let roles = vec![
+            OrchestrateRole { name: "bull".into(), instruction: String::new() },
+            OrchestrateRole { name: "bear".into(), instruction: String::new() },
+            OrchestrateRole { name: "judge".into(), instruction: String::new() },
+        ];
+        let outcome = service
+            .orchestrate_with_model(
+                model,
+                "analyze 600519",
+                &["bull_trend".into()],
+                &roles,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.rounds.len(), 3);
+        let names: Vec<&str> = outcome.rounds.iter().map(|round| round.role.as_str()).collect();
+        assert_eq!(names, vec!["bull", "bear", "judge"]);
+        assert_eq!(outcome.rounds[0].content, "bull case");
+        assert_eq!(outcome.rounds[1].content, "bear case");
+        assert_eq!(outcome.rounds[2].content, "judge view");
+        assert!(outcome.rounds.iter().all(|round| round.error.is_none()));
+        assert_eq!(outcome.synthesis, "final synthesis");
     }
 }

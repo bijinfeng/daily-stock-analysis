@@ -63,6 +63,7 @@ DSA_DATABASE_PATH=/path/to/app.sqlite cargo run -p dsa-server -- --restore-db /p
 - `LOG_DIR`（设置后除 stdout 外写入该目录的按天滚动文件 `dsa-server.log.<YYYY-MM-DD>`；目录不可写时回退 stdout 并告警）
 - `DSA_DATABASE_BACKUP_DIR`（待执行迁移前的在线备份目录，默认 `<DSA_DATABASE_PATH 所在目录>/backups`，文件名 `pre-migrate-<时间戳>.sqlite`；迁移失败自动从该备份恢复并退出）
 - `DSA_DESKTOP_TOKEN`（桌面壳启动令牌：`/api/health` 的 HMAC 证明使用它，并作为 `dsa_desktop_session` cookie 值授权受保护接口）
+- `AGENT_ORCHESTRATOR_MODE`（多角色编排默认角色，逗号分隔；默认 `bull,bear,judge`）、`MCP_SERVERS`（只读 MCP stdio 服务器 JSON 列表，暴露 `tools/list`/`tools/call`）
 - `DSA_MARKET_PROVIDER_ORDER`（逗号分隔 provider 顺序）、`DSA_MARKET_QUOTE_TTL_SECONDS`、`DSA_MARKET_HISTORY_TTL_SECONDS`
 - 各源 Key：`TUSHARE_TOKEN`、`TICKPLUS_API_KEY`、`TICKFLOW_API_KEY`、`FINNHUB_API_KEY`、`ALPHAVANTAGE_API_KEY`、`HITHINK_FINANCE_API_KEY`、`MX_APIKEY`、`LONGBRIDGE_APP_KEY/SECRET/ACCESS_TOKEN`
 - 前端：`DSA_API_BASE`（或 `host.params.apiBase`），默认 `http://127.0.0.1:8000`

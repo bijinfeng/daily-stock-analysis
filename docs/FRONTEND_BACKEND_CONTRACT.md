@@ -196,6 +196,22 @@ data_timestamp,triggered_at,status,diagnostics`。
 - `apply` 先备份当前数据库与系统配置到 `<当前 DB 所在目录>/backups/legacy-import-<时间戳>/`（`database.sqlite` + `system_config.json`；内存库落系统临时目录），再导入：env 键（`DSA_` 前缀去除并小写，按 schema 转换布尔/数字）写入系统配置；SQLite 对公共表按公共列 `INSERT OR IGNORE` 合并；OAuth token 存 `legacy_oauth_tokens`（配置接口脱敏）；当前无自定义策略存储，策略 YAML 在 `skipped` 中明确说明且源文件不动。
 - 错误形状：`{error,message}`；缺失路径 404 `legacy_import_path_not_found`，路径非目录 400 `invalid_legacy_import_path`，未知 kind 400 `invalid_import_kind`，`confirm` 缺失或校验失败 422 `unprocessable`。
 
+## Agent 策略问股（`agent-core` + `dsa-service-agent-api`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/agent/strategies` | `{strategies:[{id,name,description,category,source:"builtin"\|"custom"}],default_strategy_id}`，含自定义策略 |
+| POST | `/api/v1/agent/strategies` | body `{name,yaml}`（也接受 `content`）；校验 YAML、`name` 必须一致、需有 `description` 或 `analysis_prompt`；与内置/已有自定义重名 409；成功 201 `{id,name,description,category,source:"custom"}` |
+| DELETE | `/api/v1/agent/strategies/{name}` | 自定义策略删除 200 `{deleted:1}`；内置策略 400 `builtin_strategy`；不存在 404 |
+| GET | `/api/v1/agent/chat/sessions/{session_id}/export?format=markdown\|json` | 默认 markdown（`text/markdown`，含标题与各条消息）；json 返回 `{session_id,title,messages:[{role,content,created_at}]}`；会话不存在 404；非法 format 400 |
+| POST | `/api/v1/agent/runs` | body `{message,session_id?,skills?}` → 202 `{run_id,session_id,status:"running"}`；后台 tokio 任务消费 AG-UI 流并持久化消息与 `agent_runs` 状态；无 provider 503 |
+| GET | `/api/v1/agent/runs/{run_id}` | `{run_id,session_id,status:queued\|running\|succeeded\|failed,content,error,created_at,finished_at}`；不存在 404 |
+| GET | `/api/v1/agent/runs?session_id=&limit=` | `{runs:[...]}` 按开始时间倒序 |
+| POST | `/api/v1/agent/orchestrate` | body `{message,session_id?,skills?,roles?:[{name,instruction?}]}`；默认 bull/bear/judge（可用 `AGENT_ORCHESTRATOR_MODE` 逗号角色列表覆盖），顺序执行各角色再综合；返回 `{synthesis,rounds:[{role,content,error?}],session_id}` 并持久化到会话消息；无 provider 503 |
+
+- 自定义策略 YAML 结构同内置策略（`name/display_name/description/analysis_prompt/category/version`），选中该 id 时 preamble 使用自定义内容。
+- 只读 MCP：环境变量 `MCP_SERVERS` 为 JSON 数组（`{name?,command|cmd,args?,env?}` / `["cmd","arg"...]` / 命令字符串）；agent 仅暴露 `mcp_list_tools`（tools/list）与 `mcp_call_tool`（tools/call）两个只读工具。
+
 ## 阶段 4/5 接口状态
 
 `/api/v1/llm/*`、`/api/v1/agent/*`、`/api/v1/usage/*`、`/api/v1/system/*`、`/api/v1/intelligence/*`、`/api/v1/data/*` 与认证改密/设置路由均已接入 server；字段以各 API crate 的序列化结果和 `docs/baseline/api-routes.json` 为准。

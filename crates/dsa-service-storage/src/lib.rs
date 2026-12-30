@@ -591,6 +591,16 @@ pub const MIGRATIONS: &[Migration] = &[
               CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_candidate ON skill_opinion_outcomes(engine_version, eval_status, updated_at);\n\
               CREATE INDEX IF NOT EXISTS ix_skill_opinion_outcome_horizon_status ON skill_opinion_outcomes(engine_version, horizon, eval_status);",
     },
+    Migration {
+        version: 11,
+        name: "agent_custom_strategies_and_run_content",
+        sql: "CREATE TABLE IF NOT EXISTS agent_custom_strategies (\n\
+              name TEXT PRIMARY KEY,\n\
+              yaml TEXT NOT NULL,\n\
+              created_at TEXT NOT NULL\n\
+              );\n\
+              ALTER TABLE agent_runs ADD COLUMN content TEXT;",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
