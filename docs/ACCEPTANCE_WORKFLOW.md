@@ -94,17 +94,15 @@ fetcher/策略/Bot 文件名），不包含任何手工清单。
 ## 7. 当前已知缺口（由门禁自动列出，勿手工维护）
 
 以 `docs/acceptance/report.json` 与 `just test-contracts` 的失败输出为准。
-截至本次整理，硬门禁暴露的缺口类别：
+截至阶段 3-6 交付（2026-12-30 刷新）：
 
-- 路由：56 条未挂载（agent/chat、intelligence、system config、screening 任务、
-  watchlist、market-sentiment 部分等）；
-- 表：9 张未建（agent_provider_turns、conversation_session_states/summaries、
-  database_instance_meta、fundamental_snapshot、news_intel、
-  skill_opinion_*、stock_daily_close_gap）；
-- 目录：通知缺 `wecom_aibot`；Agent 策略 20 个均未落盘；Bot 4 个插件未建；
-- 行情源：`standard` 只有 15 个，`baostock/futu/longbridge/pytdx` 仅在 `full`；
-  `catalog_inventory` 在默认 feature 下把"缺这 4 个"视为 feature 裁剪而非缺口，
-  `just test-rust-full`（带 `full`）则要求 16 个全部注册。
+- 路由：143/148；剩余 5 条均为 Web 静态包路由（`/`、`/assets/{}` GET/HEAD、
+  `/stocks.index.json` HEAD、`/{}`），`route_inventory` 中 `WEB_ONLY` 显式豁免；
+- 表：36/36 上游表全部存在，迁移 ledger 幂等（`table_inventory`）；
+- 目录：Agent 策略 20/20、行情源 16/16（`standard` 默认 15 个，`full` 含全部 19 个）、
+  筛选策略 12/12、通知渠道 15/15（别名 `custom -> custom_webhook`）、Bot 4/4，
+  由 `catalog_inventory` 校验；
+- 配置字段：91/202 命中（大小写不敏感源码扫描，仅提示，非门禁）。
 
 ## 8. 与旧流程的差异
 
