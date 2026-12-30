@@ -442,6 +442,13 @@ fn api_state(
     transport: Option<Arc<dyn HttpClient>>,
 ) -> Arc<ApiState> {
     let state = ApiState::new(host, ui, Arc::new(auth), Arc::new(desktop));
+    let database = portfolio
+        .as_ref()
+        .map(|service| service.db.clone())
+        .or_else(|| screening.as_ref().map(|service| service.database.clone()));
+    if let Some(database) = database {
+        state.extensions.insert_arc(database);
+    }
     if let Some(registry) = market {
         state.extensions.insert_arc(registry);
     }

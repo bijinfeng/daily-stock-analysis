@@ -3,14 +3,21 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use chrono::Utc;
 use dsa_plugin_api::PluginError;
 use dsa_service_api::{ApiError, ApiState};
+use dsa_service_config::{
+    load_watchlist, save_watchlist, validate_watchlist_code, watchlist_match_key,
+};
+use dsa_service_storage::Database;
 use market_core::{DailyBar, MarketRegistry, Quote};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Deserialize)]
 struct HistoryQuery {
@@ -59,6 +66,476 @@ async fn history(
     }
     let bars = lookup_history(&registry, &code, query.days as usize).await?;
     Ok(Json(history_response(&code, &query.period, &bars)))
+}
+
+async fn data_overview(State(state): State<Arc<ApiState>>) -> Json<Value> {
+    let registry = state.extension::<MarketRegistry>();
+    let providers: Vec<Value> = registry
+        .as_ref()
+        .map(|registry| {
+            registry
+                .health_snapshot()
+                .into_iter()
+                .map(|health| {
+                    json!({
+                        "id": health.id,
+                        "enabled": registry.is_enabled(&health.id),
+                        "healthy": health.healthy,
+                        "latency_ms": health.latency_ms,
+                        "last_error": health.last_error,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let provider_order = registry
+        .as_ref()
+        .map(|registry| registry.default_order())
+        .unwrap_or_default();
+    let cache = registry
+        .as_ref()
+        .map(|registry| {
+            let (hits, misses) = registry.cache_stats();
+            json!({"hits": hits, "misses": misses})
+        })
+        .unwrap_or_else(|| json!({"hits": 0, "misses": 0}));
+    let datasets = state
+        .extension::<Database>()
+        .map(|db| dataset_stats(&db))
+        .unwrap_or_default();
+    Json(json!({
+        "generated_at": Utc::now().to_rfc3339(),
+        "providers": providers,
+        "provider_order": provider_order,
+        "cache": cache,
+        "datasets": datasets,
+        "capabilities": {
+            "realtime_quote": true,
+            "daily_history": true,
+            "intraday": false,
+            "fundamentals": false,
+            "news": false,
+            "portfolio": true,
+            "screening": true,
+            "backtest": true,
+        }
+    }))
+}
+
+fn dataset_stats(db: &Database) -> Vec<Value> {
+    let Ok(connection) = db.connection() else {
+        return Vec::new();
+    };
+    let count = |sql: &str| -> i64 {
+        connection
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0)
+    };
+    let stock_stats = connection
+        .query_row(
+            "SELECT COUNT(*), MIN(date), MAX(date) FROM stock_daily",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?)),
+        )
+        .unwrap_or((0, None, None));
+    vec![
+        json!({
+            "name": "stock_daily",
+            "rows": stock_stats.0,
+            "from_date": stock_stats.1,
+            "to_date": stock_stats.2,
+        }),
+        json!({"name": "analysis_history", "rows": count("SELECT COUNT(*) FROM analysis_history")}),
+        json!({"name": "backtest_results", "rows": count("SELECT COUNT(*) FROM backtest_results")}),
+        json!({"name": "screening_runs", "rows": count("SELECT COUNT(*) FROM screening_runs")}),
+        json!({"name": "intelligence_items", "rows": count("SELECT COUNT(*) FROM intelligence_items")}),
+        json!({"name": "news_intel", "rows": count("SELECT COUNT(*) FROM news_intel")}),
+        json!({"name": "portfolio_trades", "rows": count("SELECT COUNT(*) FROM portfolio_trades")}),
+    ]
+}
+
+fn database(state: &ApiState) -> Result<Arc<Database>, ApiError> {
+    state
+        .extension::<Database>()
+        .ok_or_else(|| ApiError::service_unavailable("storage service is not attached"))
+}
+
+fn watchlist_response(codes: Vec<String>, message: impl Into<String>) -> Json<Value> {
+    Json(json!({
+        "stock_codes": codes,
+        "message": message.into(),
+    }))
+}
+
+async fn get_watchlist(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let codes = load_watchlist(&db);
+    let message = format!("当前自选 {} 只股票", codes.len());
+    Ok(watchlist_response(codes, message))
+}
+
+#[derive(Debug, Deserialize)]
+struct WatchlistRequest {
+    #[serde(alias = "code")]
+    stock_code: String,
+}
+
+async fn add_to_watchlist(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<WatchlistRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let code = validate_watchlist_code(&request.stock_code)
+        .map_err(|message| ApiError::bad_request_code("invalid_stock_code", message))?;
+    let mut codes = load_watchlist(&db);
+    let key = watchlist_match_key(&code);
+    if !codes
+        .iter()
+        .any(|existing| watchlist_match_key(existing) == key)
+    {
+        codes.push(code.clone());
+        save_watchlist(&db, &codes)
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    }
+    Ok(watchlist_response(codes, format!("已加入 {code}")))
+}
+
+async fn remove_from_watchlist(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<WatchlistRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let code = validate_watchlist_code(&request.stock_code)
+        .map_err(|message| ApiError::bad_request_code("invalid_stock_code", message))?;
+    let key = watchlist_match_key(&code);
+    let mut codes = load_watchlist(&db);
+    codes.retain(|existing| watchlist_match_key(existing) != key);
+    save_watchlist(&db, &codes)
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    Ok(watchlist_response(codes, format!("已移除 {code}")))
+}
+
+#[derive(Debug, Deserialize)]
+struct ParseImportJson {
+    text: String,
+}
+
+fn parse_stock_codes(text: &str) -> Vec<Value> {
+    const STOP_WORDS: &[&str] = &[
+        "CODE", "NAME", "SYMBOL", "PRICE", "DATE", "CSV", "TEXT", "STOCK", "BUY", "SELL",
+        "USD", "CNY", "HKD", "QTY", "FEE", "TAX", "OPEN", "HIGH", "LOW", "CLOSE",
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut items = Vec::new();
+    for token in text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.')) {
+        let candidate = token.trim_matches('.').to_ascii_uppercase();
+        if candidate.len() < 2 || candidate.len() > 12 || STOP_WORDS.contains(&candidate.as_str()) {
+            continue;
+        }
+        let cn = candidate.len() == 6 && candidate.chars().all(|ch| ch.is_ascii_digit());
+        let hk = candidate.len() == 5 && candidate.chars().all(|ch| ch.is_ascii_digit());
+        let us = candidate.len() <= 5 && candidate.chars().all(|ch| ch.is_ascii_alphabetic());
+        if (cn || hk || us) && seen.insert(candidate.clone()) {
+            items.push(json!({
+                "code": candidate,
+                "name": Value::Null,
+                "confidence": 1.0,
+            }));
+        }
+    }
+    items
+}
+
+async fn parse_import(request: Request) -> Result<Json<Value>, ApiError> {
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let text = if content_type.contains("application/json") {
+        let Json(body) = Json::<ParseImportJson>::from_request(request, &())
+            .await
+            .map_err(|error| ApiError::bad_request(format!("invalid JSON body: {error}")))?;
+        body.text
+    } else if content_type.contains("multipart/form-data") {
+        let mut multipart = Multipart::from_request(request, &())
+            .await
+            .map_err(|error| ApiError::bad_request(format!("invalid multipart form: {error}")))?;
+        let mut content = None;
+        while let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(|error| ApiError::bad_request(format!("invalid multipart form: {error}")))?
+        {
+            if field.name() == Some("file") {
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                if bytes.len() > 2 * 1024 * 1024 {
+                    return Err(ApiError::bad_request_code(
+                        "file_too_large",
+                        "file exceeds 2MB limit",
+                    ));
+                }
+                content = Some(String::from_utf8_lossy(&bytes).into_owned());
+                break;
+            }
+        }
+        content.ok_or_else(|| ApiError::bad_request_code("bad_request", "file field is required"))?
+    } else {
+        return Err(ApiError::bad_request(
+            "use application/json {\"text\":\"...\"} or multipart/form-data file",
+        ));
+    };
+    let items = parse_stock_codes(&text);
+    let codes: Vec<String> = items
+        .iter()
+        .filter_map(|item| item["code"].as_str().map(str::to_owned))
+        .collect();
+    Ok(Json(json!({
+        "codes": codes,
+        "items": items,
+        "raw_text": Value::Null,
+    })))
+}
+
+async fn extract_from_image(mut multipart: Multipart) -> Result<Response, ApiError> {
+    const ALLOWED: &[&str] = &["image/jpeg", "image/png", "image/webp", "image/gif"];
+    let mut found = false;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| ApiError::bad_request(format!("invalid multipart form: {error}")))?
+    {
+        if field.name() != Some("file") {
+            let _ = field.bytes().await;
+            continue;
+        }
+        found = true;
+        let content_type = field
+            .content_type()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !ALLOWED.contains(&content_type.as_str()) {
+            return Err(ApiError::bad_request_code(
+                "unsupported_type",
+                format!("unsupported image type: {content_type}"),
+            ));
+        }
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        if bytes.len() > 5 * 1024 * 1024 {
+            return Err(ApiError::bad_request_code(
+                "file_too_large",
+                "image exceeds 5MB limit",
+            ));
+        }
+        break;
+    }
+    if !found {
+        return Err(ApiError::bad_request_code(
+            "bad_request",
+            "file field is required",
+        ));
+    }
+    Err(ApiError::service_unavailable(
+        "image stock extraction requires a vision-capable LLM provider",
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileQuery {
+    #[serde(default = "default_history_days")]
+    history_days: i64,
+}
+
+fn default_history_days() -> i64 {
+    60
+}
+
+async fn profile(
+    State(state): State<Arc<ApiState>>,
+    Path(stock_code): Path<String>,
+    Query(query): Query<ProfileQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let code = validate_code(&stock_code)?;
+    if !(1..=365).contains(&query.history_days) {
+        return Err(ApiError::unprocessable("history_days must be between 1 and 365"));
+    }
+    let generated_at = Utc::now().to_rfc3339();
+    let Some(db) = state.extension::<Database>() else {
+        return Ok(Json(json!({
+            "stock_code": code,
+            "stock_name": Value::Null,
+            "generated_at": generated_at,
+            "history_days": query.history_days,
+            "quote": {"status": "unavailable"},
+            "history": {"status": "unavailable", "bar_count": 0},
+            "analysis": {"status": "unavailable", "record_count": 0},
+            "news": {"status": "unavailable", "item_count": 0, "items": []},
+            "portfolio": {"status": "unavailable", "position_count": 0, "quantity": 0.0},
+            "alerts": {"status": "unavailable", "rule_count": 0},
+            "data_quality": "unavailable",
+        })));
+    };
+    let connection = db
+        .connection()
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let upper = code.to_ascii_uppercase();
+    let history_stats = connection
+        .query_row(
+            "SELECT COUNT(*), MIN(date), MAX(date) FROM stock_daily WHERE code = ?1",
+            [&upper],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap_or((0, None, None));
+    let latest_bar = connection
+        .query_row(
+            "SELECT date, open, high, low, close, volume, amount, pct_chg, data_source\n\
+             FROM stock_daily WHERE code = ?1 ORDER BY date DESC LIMIT 1",
+            [&upper],
+            |row| {
+                Ok(json!({
+                    "date": row.get::<_, String>(0)?,
+                    "open": row.get::<_, Option<f64>>(1)?,
+                    "high": row.get::<_, Option<f64>>(2)?,
+                    "low": row.get::<_, Option<f64>>(3)?,
+                    "close": row.get::<_, Option<f64>>(4)?,
+                    "volume": row.get::<_, Option<f64>>(5)?,
+                    "amount": row.get::<_, Option<f64>>(6)?,
+                    "change_percent": row.get::<_, Option<f64>>(7)?,
+                    "data_source": row.get::<_, Option<String>>(8)?,
+                }))
+            },
+        )
+        .ok();
+    let analysis_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_history WHERE code = ?1",
+            [&upper],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let latest_analysis = connection
+        .query_row(
+            "SELECT id, report_type, sentiment_score, operation_advice, trend_prediction, created_at\n\
+             FROM analysis_history WHERE code = ?1 ORDER BY id DESC LIMIT 1",
+            [&upper],
+            |row| {
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "report_type": row.get::<_, Option<String>>(1)?,
+                    "sentiment_score": row.get::<_, Option<i64>>(2)?,
+                    "operation_advice": row.get::<_, Option<String>>(3)?,
+                    "trend_prediction": row.get::<_, Option<String>>(4)?,
+                    "created_at": row.get::<_, Option<String>>(5)?,
+                }))
+            },
+        )
+        .ok();
+    let news_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM news_intel WHERE code = ?1",
+            [&upper],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let news_items: Vec<Value> = connection
+        .prepare(
+            "SELECT id, title, url, source, published_date, snippet FROM news_intel\n\
+             WHERE code = ?1 ORDER BY COALESCE(published_date, fetched_at) DESC, id DESC LIMIT 5",
+        )
+        .ok()
+        .and_then(|mut statement| {
+            statement
+                .query_map([&upper], |row| {
+                    Ok(json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "title": row.get::<_, String>(1)?,
+                        "url": row.get::<_, String>(2)?,
+                        "source": row.get::<_, Option<String>>(3)?,
+                        "published_date": row.get::<_, Option<String>>(4)?,
+                        "snippet": row.get::<_, Option<String>>(5)?,
+                    }))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
+    let portfolio = connection
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(quantity), 0.0) FROM portfolio_positions WHERE UPPER(symbol) = ?1",
+            [&upper],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
+        )
+        .unwrap_or((0, 0.0));
+    let alert_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM alert_rules WHERE UPPER(target) = ?1",
+            [&upper],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    drop(connection);
+    let has_history = history_stats.0 > 0;
+    let has_analysis = analysis_count > 0;
+    let data_quality = if has_history && has_analysis {
+        "ok"
+    } else if has_history || has_analysis || news_count > 0 {
+        "partial"
+    } else {
+        "missing"
+    };
+    Ok(Json(json!({
+        "stock_code": upper,
+        "stock_name": Value::Null,
+        "generated_at": generated_at,
+        "history_days": query.history_days,
+        "quote": {
+            "status": if latest_bar.is_some() { "history_close" } else { "missing" },
+            "latest_bar": latest_bar,
+        },
+        "history": {
+            "status": if has_history { "ok" } else { "missing" },
+            "bar_count": history_stats.0,
+            "from_date": history_stats.1,
+            "to_date": history_stats.2,
+        },
+        "analysis": {
+            "status": if has_analysis { "ok" } else { "missing" },
+            "record_count": analysis_count,
+            "latest": latest_analysis,
+        },
+        "news": {
+            "status": if news_count > 0 { "ok" } else { "missing" },
+            "item_count": news_count,
+            "items": news_items,
+        },
+        "portfolio": {
+            "status": if portfolio.0 > 0 { "held" } else { "not_held" },
+            "position_count": portfolio.0,
+            "quantity": portfolio.1,
+        },
+        "alerts": {
+            "status": if alert_count > 0 { "ok" } else { "none" },
+            "rule_count": alert_count,
+        },
+        "data_quality": data_quality,
+    })))
 }
 
 fn registry(state: &ApiState) -> Result<Arc<MarketRegistry>, ApiError> {
@@ -127,6 +604,14 @@ fn history_response(code: &str, period: &str, bars: &[DailyBar]) -> Value {
 /// Router fragment mounted under the protected API surface.
 pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
+        .route("/api/v1/data/overview", get(data_overview))
+        .route("/api/v1/data/capabilities", get(data_overview))
+        .route("/api/v1/stocks/extract-from-image", axum::routing::post(extract_from_image))
+        .route("/api/v1/stocks/parse-import", axum::routing::post(parse_import))
+        .route("/api/v1/stocks/watchlist", get(get_watchlist))
+        .route("/api/v1/stocks/watchlist/add", axum::routing::post(add_to_watchlist))
+        .route("/api/v1/stocks/watchlist/remove", axum::routing::post(remove_from_watchlist))
+        .route("/api/v1/stocks/{stock_code}/profile", get(profile))
         .route("/api/v1/stocks/{stock_code}/quote", get(quote))
         .route("/api/v1/stocks/{stock_code}/history", get(history))
 }

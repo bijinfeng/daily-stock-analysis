@@ -6,7 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+chrono.workspace = true
 dsa-plugin-api = { path = "../dsa-plugin-api" }
+dsa-service-storage = { path = "../dsa-service-storage" }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

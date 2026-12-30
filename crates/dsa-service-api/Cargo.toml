@@ -12,7 +12,9 @@ hmac.workspace = true
 dsa-plugin-api = { path = "../dsa-plugin-api" }
 dsa-plugin-host = { path = "../dsa-plugin-host" }
 dsa-service-security = { path = "../dsa-service-security" }
+dsa-service-storage = { path = "../dsa-service-storage" }
 dsa-ui-api = { path = "../dsa-ui-api" }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
