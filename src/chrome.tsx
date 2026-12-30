@@ -31,10 +31,6 @@ import {
   Badge,
   Button,
   Input,
-  Sheet,
-  SheetClose,
-  SheetContent,
-  SheetFooter,
   ToggleGroup,
   ToggleGroupItem,
   Tooltip,
@@ -259,20 +255,29 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
   return (
     <View class="h-12 shrink-0 flex-row items-center gap-3 border-b border-border bg-background px-3 md:px-4">
       <If when={compact()}>
-        <Sheet
-          open={mobileNavOpen()}
-          onOpenChange={({ open }) => setMobileNavOpen(open)}
-          trigger={<Button variant="ghost" iconOnly accessibilityLabel="打开导航"><Icon icon={Menu} size={16} /></Button>}
-        >
-          <SheetContent side="left" class="w-72 bg-sidebar p-0 text-sidebar-foreground" closeButton={true}>
-            <View class="flex-1">
-              <SidebarNav />
+        <Button variant="ghost" iconOnly accessibilityLabel="打开导航" onPress={() => setMobileNavOpen(true)}>
+          <Icon icon={Menu} size={16} />
+        </Button>
+        {/* A plain overlay drawer, not a modal Sheet: NSH's modal layers push
+            history entries of their own and unwind them with history.go on
+            close, which races with the router's pushState on navigation. */}
+        <If when={mobileNavOpen()}>
+          <View class="fixed inset-0 z-50">
+            <View class="absolute inset-0 bg-black/50" onPress={() => setMobileNavOpen(false)} />
+            <View
+              class="absolute inset-y-0 left-0 w-72 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground shadow-lg"
+              role="dialog"
+              accessibilityLabel="主导航"
+            >
+              <View class="min-h-0 flex-1">
+                <SidebarNav />
+              </View>
+              <View class="p-3">
+                <Button variant="outline" class="w-full" onPress={() => setMobileNavOpen(false)}>关闭</Button>
+              </View>
             </View>
-            <SheetFooter class="p-3">
-              <SheetClose class="w-full">关闭</SheetClose>
-            </SheetFooter>
-          </SheetContent>
-        </Sheet>
+          </View>
+        </If>
       </If>
 
       <View class="min-w-0 flex-row items-baseline gap-2">
