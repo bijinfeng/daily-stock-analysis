@@ -106,6 +106,22 @@ just docker-up                      # docker compose up --build
 构建镜像需要网络拉取基础镜像与 crates.io 依赖（仓库未 vendoring）。
 `full` 档已在 builder 中预装 `protoc`，无需额外挂载。
 
+### GHCR 发布镜像
+
+`.github/workflows/release.yml` 在推送 `v*` tag（或手动触发并勾选 push）时构建并推送标准镜像：
+
+```sh
+docker pull ghcr.io/bijinfeng/daily-stock-analysis:latest
+docker run --rm -p 8000:8000 -v dsa-data:/data \
+  -e DSA_ADMIN_AUTH_ENABLED=true \
+  ghcr.io/bijinfeng/daily-stock-analysis:latest
+# GET http://127.0.0.1:8000/api/health
+```
+
+镜像 tag：`latest`、semver 版本（如 `1.0.0`）、git sha 短 tag。默认 `DSA_FEATURES=standard`、`linux/amd64`。
+当前 workflow 未发布 `lite` / `full` 变体镜像与独立 web/nginx 镜像；本地仍可用 `just docker-build lite|full` 构建。
+私有 GHCR 镜像需要 `docker login ghcr.io`（用户名 + PAT）；首次发布后需在仓库 Packages 设置中确认包可见性/权限。
+
 ## 5. 验证记录与限制
 
 - `cargo check` 三档（`lite` / `standard` / `full`）均通过；`just build-server-lite`

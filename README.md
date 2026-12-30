@@ -80,6 +80,8 @@ nsh run App.tsx --target web
 - [功能对照矩阵](./docs/FEATURE_MATRIX.md)
 - [阶段 1 验收报告](./docs/PHASE_1_ACCEPTANCE.md)
 - [阶段 2 验收报告](./docs/PHASE_2_ACCEPTANCE.md)
+- [发布与自动更新（GitHub Releases / GHCR / 差分更新）](./docs/RELEASE.md)
+- [部署与裁剪发行（Docker / 镜像）](./docs/DEPLOY.md)
 - [插件架构](./docs/PLUGIN_ARCHITECTURE.md)
 - [Rust 迁移调研](./docs/RUST_MIGRATION_RESEARCH.md)
 
