@@ -70,6 +70,16 @@ SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数�
 | GET | `/api/v1/analysis/tasks/{task_id}/flow` | 任务流程步骤 |
 | GET | `/api/v1/analysis/tasks/stream` | 任务列表 SSE 快照（`data: {"type":"tasks",...}`） |
 | GET | `/api/v1/market-sentiment/tasks/{task_id}` | 市场复盘/情绪任务状态 |
+| GET | `/api/v1/history/{record_id}/flow` | 从已存储历史记录/诊断重建运行步骤 `{record_id,id,stock_code,status,steps:[{name,step,status,detail}],diagnostics}`；缺记录 404 |
+| POST | `/api/v1/market-sentiment/snapshots` | 未提供 `closed`/`breadth` 输入时从 SQLite `stock_daily` 最新 session 推导广度计数（无数据 422） |
+| POST | `/api/v1/market-sentiment/narratives` | 有启用且已配置的 LLM provider 时生成叙事；否则从字段/文本或已存快照生成确定性叙事，不返回 503 |
+
+## 资讯 / 搜索 / 舆情（`search-core` + `dsa-service-intelligence-api`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/intelligence/search?q=&limit=` | 通过 SearchRegistry 搜索，返回 `{query,provider,count,results:[{title,url,snippet,source,published_at,provider}]}`；空 `q` 400，未挂载 registry 503 |
+| GET | `/api/v1/intelligence/sentiment/{stock_code}` | 优先经 `sentiment` provider 查询个股舆情，返回 `{stock_code,provider,count,score,items:[...]}`；未挂载 registry 503 |
 
 ## 决策信号（`decision-signals-core`）
 
