@@ -570,6 +570,9 @@ fn domain_routes() -> Router<Arc<ApiState>> {
         .merge(dsa_service_notify_api::routes())
         .merge(dsa_service_screening_api::routes())
         .merge(dsa_service_llm_api::routes())
+        .merge(dsa_service_agent_api::routes())
+        .merge(dsa_service_intelligence_api::routes())
+        .merge(dsa_service_system_api::routes())
         .merge(dsa_service_usage_api::routes())
 }
 

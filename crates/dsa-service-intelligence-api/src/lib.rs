@@ -1,0 +1,1275 @@
+//! Intelligence source and item API backed by `intelligence_sources` /
+//! `intelligence_items` and the shared HTTP transport.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use dsa_service_api::{ApiError, ApiState};
+use dsa_service_http::HttpClient;
+use dsa_service_llm_api::LlmProbe;
+use dsa_service_storage::Database;
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const NULL_SCOPE_SENTINEL: &str = "__dsa_null_scope_value__";
+const RETENTION_DAYS: i64 = 30;
+
+const SOURCE_TYPES: &[&str] = &["rss", "atom", "newsnow"];
+const SCOPE_TYPES: &[&str] = &["symbol", "market", "sector"];
+const MARKETS: &[&str] = &["cn", "hk", "us", "jp", "kr", "tw", "au", "global"];
+
+#[derive(Debug, Clone)]
+struct SourceTemplate {
+    template_id: &'static str,
+    name: &'static str,
+    source_type: &'static str,
+    url: &'static str,
+    scope_type: &'static str,
+    market: &'static str,
+    description: &'static str,
+}
+
+const BUILTIN_TEMPLATES: &[SourceTemplate] = &[
+    SourceTemplate {
+        template_id: "sec-company-news",
+        name: "SEC Latest Filings",
+        source_type: "rss",
+        url: "https://www.sec.gov/news/pressreleases.rss",
+        scope_type: "market",
+        market: "us",
+        description: "SEC official press release RSS feed for US market evidence.",
+    },
+    SourceTemplate {
+        template_id: "hkex-news",
+        name: "HKEX Market News",
+        source_type: "rss",
+        url: "https://www.hkex.com.hk/Services/RSS-Feeds/News-Releases?sc_lang=en",
+        scope_type: "market",
+        market: "hk",
+        description: "HKEX public news entry for Hong Kong market evidence. Test before enabling.",
+    },
+    SourceTemplate {
+        template_id: "global-marketwatch",
+        name: "MarketWatch Top Stories",
+        source_type: "rss",
+        url: "https://feeds.content.dowjones.io/public/rss/mw_topstories",
+        scope_type: "market",
+        market: "global",
+        description: "Public market news RSS for global market context. Test before enabling.",
+    },
+    SourceTemplate {
+        template_id: "newsnow-cls-hot",
+        name: "NewsNow 财联社热门",
+        source_type: "newsnow",
+        url: "https://newsnow.busiyi.world/api/s?id=cls-hot",
+        scope_type: "market",
+        market: "cn",
+        description: "NewsNow 财联社热门财经资讯，适合 A 股大盘和题材热点。",
+    },
+    SourceTemplate {
+        template_id: "newsnow-xueqiu-hotstock",
+        name: "NewsNow 雪球热门股票",
+        source_type: "newsnow",
+        url: "https://newsnow.busiyi.world/api/s?id=xueqiu-hotstock",
+        scope_type: "market",
+        market: "cn",
+        description: "NewsNow 雪球热门股票，适合捕捉 A 股和港美股散户关注度。",
+    },
+    SourceTemplate {
+        template_id: "newsnow-wallstreetcn-quick",
+        name: "NewsNow 华尔街见闻快讯",
+        source_type: "newsnow",
+        url: "https://newsnow.busiyi.world/api/s?id=wallstreetcn-quick",
+        scope_type: "market",
+        market: "cn",
+        description: "NewsNow 华尔街见闻快讯，适合宏观、商品和市场事件上下文。",
+    },
+    SourceTemplate {
+        template_id: "newsnow-jin10",
+        name: "NewsNow 金十数据",
+        source_type: "newsnow",
+        url: "https://newsnow.busiyi.world/api/s?id=jin10",
+        scope_type: "market",
+        market: "global",
+        description: "NewsNow 金十数据实时财经消息，适合全球宏观和外盘事件。",
+    },
+    SourceTemplate {
+        template_id: "newsnow-gelonghui",
+        name: "NewsNow 格隆汇事件",
+        source_type: "newsnow",
+        url: "https://newsnow.busiyi.world/api/s?id=gelonghui",
+        scope_type: "market",
+        market: "hk",
+        description: "NewsNow 格隆汇事件资讯，适合港股和中概股市场上下文。",
+    },
+];
+
+#[derive(Debug, Clone, Serialize)]
+struct Source {
+    id: i64,
+    name: String,
+    source_type: String,
+    url: String,
+    enabled: bool,
+    scope_type: String,
+    scope_value: Option<String>,
+    market: String,
+    description: Option<String>,
+    last_status: Option<String>,
+    last_error: Option<String>,
+    last_fetched_at: Option<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+const SOURCE_COLUMNS: &str = "id, name, source_type, url, enabled, scope_type, scope_value, \
+    market, description, last_status, last_error, last_fetched_at, created_at, updated_at";
+
+fn source_from_row(row: &Row<'_>) -> rusqlite::Result<Source> {
+    Ok(Source {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        source_type: row.get(2)?,
+        url: row.get(3)?,
+        enabled: row.get::<_, i64>(4)? != 0,
+        scope_type: row.get(5)?,
+        scope_value: row.get(6)?,
+        market: row.get(7)?,
+        description: row.get(8)?,
+        last_status: row.get(9)?,
+        last_error: row.get(10)?,
+        last_fetched_at: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct SourceInput {
+    name: String,
+    url: String,
+    source_type: String,
+    enabled: bool,
+    scope_type: String,
+    scope_value: Option<String>,
+    market: String,
+    description: Option<String>,
+}
+
+impl Default for SourceInput {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            source_type: "rss".into(),
+            enabled: true,
+            scope_type: "market".into(),
+            scope_value: None,
+            market: "cn".into(),
+            description: None,
+        }
+    }
+}
+
+fn validation_error(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request_code("validation_error", message)
+}
+
+fn normalize_source(mut input: SourceInput) -> Result<SourceInput, ApiError> {
+    input.name = input.name.trim().to_owned();
+    input.url = input.url.trim().to_owned();
+    input.source_type = input.source_type.trim().to_ascii_lowercase();
+    input.scope_type = input.scope_type.trim().to_ascii_lowercase();
+    input.market = input.market.trim().to_ascii_lowercase();
+    input.scope_value = input
+        .scope_value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if input.source_type.is_empty() {
+        input.source_type = "rss".into();
+    }
+    if input.scope_type.is_empty() {
+        input.scope_type = "market".into();
+    }
+    if input.market.is_empty() {
+        input.market = "cn".into();
+    }
+    if input.name.is_empty() || input.name.chars().count() > 100 {
+        return Err(validation_error(
+            "source name must be between 1 and 100 characters",
+        ));
+    }
+    if input.url.is_empty() || input.url.chars().count() > 1000 {
+        return Err(validation_error(
+            "source url must be between 1 and 1000 characters",
+        ));
+    }
+    if !(input.url.starts_with("http://") || input.url.starts_with("https://")) {
+        return Err(validation_error("source url must use http or https"));
+    }
+    if !SOURCE_TYPES.contains(&input.source_type.as_str()) {
+        return Err(validation_error(format!(
+            "unsupported source_type: {}",
+            input.source_type
+        )));
+    }
+    if !SCOPE_TYPES.contains(&input.scope_type.as_str()) {
+        return Err(validation_error(format!(
+            "unsupported scope_type: {}",
+            input.scope_type
+        )));
+    }
+    if !MARKETS.contains(&input.market.as_str()) {
+        return Err(validation_error(format!(
+            "unsupported market: {}",
+            input.market
+        )));
+    }
+    if input.scope_value.as_ref().is_some_and(|value| value.chars().count() > 64) {
+        return Err(validation_error("scope_value must be at most 64 characters"));
+    }
+    input.description = input
+        .description
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    Ok(input)
+}
+
+fn database(state: &ApiState) -> Result<Arc<Database>, ApiError> {
+    state
+        .extension::<Database>()
+        .ok_or_else(|| ApiError::service_unavailable("database is not attached"))
+}
+
+fn transport(state: &ApiState) -> Result<Arc<dyn HttpClient>, ApiError> {
+    state
+        .extension::<LlmProbe>()
+        .map(|probe| probe.transport.clone())
+        .ok_or_else(|| ApiError::service_unavailable("http transport is not attached"))
+}
+
+fn storage_error(error: impl std::fmt::Display) -> ApiError {
+    ApiError::internal_error(format!("storage: {error}"))
+}
+
+fn source_exists(conn: &Connection, name: &str) -> Result<bool, ApiError> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM intelligence_sources WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    Ok(existing.is_some())
+}
+
+fn insert_source(conn: &Connection, input: &SourceInput) -> Result<Source, ApiError> {
+    if source_exists(conn, &input.name)? {
+        return Err(validation_error(format!(
+            "intelligence source already exists: {}",
+            input.name
+        )));
+    }
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO intelligence_sources(name, source_type, url, enabled, scope_type, \
+         scope_value, market, description, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+        params![
+            input.name,
+            input.source_type,
+            input.url,
+            if input.enabled { 1 } else { 0 },
+            input.scope_type,
+            input.scope_value,
+            input.market,
+            input.description,
+            now
+        ],
+    )
+    .map_err(storage_error)?;
+    let id = conn.last_insert_rowid();
+    let source = conn
+        .query_row(
+            &format!("SELECT {SOURCE_COLUMNS} FROM intelligence_sources WHERE id = ?1"),
+            [id],
+            source_from_row,
+        )
+        .map_err(storage_error)?;
+    Ok(source)
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct SourceListQuery {
+    enabled: Option<bool>,
+    source_type: Option<String>,
+    scope_type: Option<String>,
+    market: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+fn paging(page: Option<i64>, page_size: Option<i64>) -> (i64, i64) {
+    let page = page.unwrap_or(1).max(1);
+    let page_size = page_size.unwrap_or(50).clamp(1, 100);
+    (page, page_size)
+}
+
+async fn list_sources(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<SourceListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let (page, page_size) = paging(query.page, query.page_size);
+    let mut filter_sql = String::from(" WHERE 1=1");
+    let mut args: Vec<SqlValue> = Vec::new();
+    if let Some(enabled) = query.enabled {
+        filter_sql.push_str(" AND enabled = ?");
+        args.push(SqlValue::Integer(if enabled { 1 } else { 0 }));
+    }
+    if let Some(source_type) = query
+        .source_type
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+    {
+        filter_sql.push_str(" AND source_type = ?");
+        args.push(SqlValue::Text(source_type));
+    }
+    if let Some(scope_type) = query
+        .scope_type
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+    {
+        filter_sql.push_str(" AND scope_type = ?");
+        args.push(SqlValue::Text(scope_type));
+    }
+    if let Some(market) = query
+        .market
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+    {
+        filter_sql.push_str(" AND market = ?");
+        args.push(SqlValue::Text(market));
+    }
+    let conn = db.connection().map_err(storage_error)?;
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM intelligence_sources{filter_sql}"),
+            params_from_iter(args.iter()),
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    let mut page_args = args.clone();
+    page_args.push(SqlValue::Integer(page_size));
+    page_args.push(SqlValue::Integer((page - 1) * page_size));
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {SOURCE_COLUMNS} FROM intelligence_sources{filter_sql} \
+             ORDER BY id ASC LIMIT ? OFFSET ?"
+        ))
+        .map_err(storage_error)?;
+    let items = stmt
+        .query_map(params_from_iter(page_args.iter()), source_from_row)
+        .map_err(storage_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage_error)?;
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })))
+}
+
+async fn create_source(
+    State(state): State<Arc<ApiState>>,
+    Json(input): Json<SourceInput>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let normalized = normalize_source(input)?;
+    let conn = db.connection().map_err(storage_error)?;
+    let source = insert_source(&conn, &normalized)?;
+    Ok(Json(serde_json::to_value(source).unwrap_or(Value::Null)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TemplateQuery {
+    source_type: Option<String>,
+    market: Option<String>,
+}
+
+fn template_json(template: &SourceTemplate) -> Value {
+    json!({
+        "template_id": template.template_id,
+        "name": template.name,
+        "source_type": template.source_type,
+        "url": template.url,
+        "scope_type": template.scope_type,
+        "scope_value": null,
+        "market": template.market,
+        "description": template.description,
+    })
+}
+
+async fn list_templates(Query(query): Query<TemplateQuery>) -> Json<Value> {
+    let market = query
+        .market
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let source_type = query
+        .source_type
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let items: Vec<Value> = BUILTIN_TEMPLATES
+        .iter()
+        .filter(|template| {
+            market.as_deref().is_none_or(|m| template.market == m)
+                && source_type
+                    .as_deref()
+                    .is_none_or(|t| template.source_type == t)
+        })
+        .map(template_json)
+        .collect();
+    Json(json!({ "total": items.len(), "items": items }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TemplateOverrides {
+    name: Option<String>,
+    enabled: Option<bool>,
+    scope_type: Option<String>,
+    scope_value: Option<String>,
+    market: Option<String>,
+    description: Option<String>,
+}
+
+fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| validation_error(format!("invalid JSON body: {error}")))
+}
+
+async fn create_from_template(
+    State(state): State<Arc<ApiState>>,
+    Path(template_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let Some(template) = BUILTIN_TEMPLATES
+        .iter()
+        .find(|template| template.template_id == template_id)
+    else {
+        return Err(ApiError::not_found(format!(
+            "intelligence source template not found: {template_id}"
+        )));
+    };
+    let overrides: TemplateOverrides = parse_optional_json(&body)?;
+    let input = SourceInput {
+        name: overrides
+            .name
+            .unwrap_or_else(|| template.name.to_owned()),
+        url: template.url.to_owned(),
+        source_type: template.source_type.to_owned(),
+        enabled: overrides.enabled.unwrap_or(true),
+        scope_type: overrides
+            .scope_type
+            .unwrap_or_else(|| template.scope_type.to_owned()),
+        scope_value: overrides.scope_value,
+        market: overrides
+            .market
+            .unwrap_or_else(|| template.market.to_owned()),
+        description: overrides
+            .description
+            .or_else(|| Some(template.description.to_owned())),
+    };
+    let normalized = normalize_source(input)?;
+    let db = database(&state)?;
+    let conn = db.connection().map_err(storage_error)?;
+    let source = insert_source(&conn, &normalized)?;
+    Ok(Json(serde_json::to_value(source).unwrap_or(Value::Null)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct DefaultsBody {
+    enabled: Option<bool>,
+}
+
+async fn create_defaults(
+    State(state): State<Arc<ApiState>>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let request: DefaultsBody = parse_optional_json(&body)?;
+    let enabled = request.enabled.unwrap_or(false);
+    let db = database(&state)?;
+    let conn = db.connection().map_err(storage_error)?;
+    let mut items = Vec::new();
+    let mut created_count = 0;
+    for template in BUILTIN_TEMPLATES {
+        if let Some(existing) = conn
+            .query_row(
+                &format!("SELECT {SOURCE_COLUMNS} FROM intelligence_sources WHERE name = ?1"),
+                [template.name],
+                source_from_row,
+            )
+            .optional()
+            .map_err(storage_error)?
+        {
+            items.push(json!({ "created": false, "source": existing }));
+            continue;
+        }
+        let input = SourceInput {
+            name: template.name.to_owned(),
+            url: template.url.to_owned(),
+            source_type: template.source_type.to_owned(),
+            enabled,
+            scope_type: template.scope_type.to_owned(),
+            scope_value: None,
+            market: template.market.to_owned(),
+            description: Some(template.description.to_owned()),
+        };
+        match insert_source(&conn, &normalize_source(input)?) {
+            Ok(source) => {
+                created_count += 1;
+                items.push(json!({ "created": true, "source": source }));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let total = items.len();
+    Ok(Json(json!({
+        "items": items,
+        "created_count": created_count,
+        "total": total,
+    })))
+}
+
+#[derive(Debug, Clone)]
+struct FeedEntry {
+    title: String,
+    summary: Option<String>,
+    url: String,
+    source: Option<String>,
+    published_at: Option<String>,
+}
+
+impl FeedEntry {
+    fn to_sample_json(&self) -> Value {
+        json!({
+            "title": self.title,
+            "summary": self.summary,
+            "url": self.url,
+            "source": self.source,
+            "published_at": self.published_at,
+        })
+    }
+}
+
+fn strip_cdata(value: &str) -> String {
+    let mut out = value.trim().to_owned();
+    if let Some(start) = out.find("<![CDATA[") {
+        if let Some(end) = out[start..].find("]]>") {
+            out = out[start + 9..start + end].to_owned();
+        }
+    }
+    out
+}
+
+fn decode_entities(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_tags(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut in_tag = false;
+    for ch in value.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_entities(&out).trim().to_owned()
+}
+
+fn tag_text(block: &str, tags: &[&str]) -> Option<String> {
+    for tag in tags {
+        let open = format!("<{tag}");
+        let Some(start) = block.find(&open) else {
+            continue;
+        };
+        let after = &block[start + open.len()..];
+        let Some(gt) = after.find('>') else {
+            continue;
+        };
+        let rest = &after[gt + 1..];
+        let close = format!("</{tag}>");
+        let Some(end) = rest.find(&close) else {
+            continue;
+        };
+        let raw = strip_cdata(&rest[..end]);
+        let text = strip_tags(&raw);
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn atom_link(block: &str) -> Option<String> {
+    let start = block.find("<link")?;
+    let after = &block[start..];
+    let gt = after.find('>')?;
+    let head = &after[..gt];
+    if let Some(href_start) = head.find("href=") {
+        let value = &head[href_start + 5..];
+        let quote = value.chars().next()?;
+        if quote == '"' || quote == '\'' {
+            let rest = &value[1..];
+            let end = rest.find(quote)?;
+            return Some(decode_entities(&rest[..end]));
+        }
+    }
+    tag_text(block, &["link"])
+}
+
+fn blocks<'a>(xml: &'a str, open: &str, close: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(open) {
+        let after = &rest[start..];
+        let Some(end) = after.find(close) else {
+            break;
+        };
+        out.push(&after[..end + close.len()]);
+        rest = &after[end + close.len()..];
+    }
+    out
+}
+
+fn parse_xml_feed(body: &str) -> Vec<FeedEntry> {
+    let mut raw_blocks = blocks(body, "<item", "</item>");
+    if raw_blocks.is_empty() {
+        raw_blocks = blocks(body, "<entry", "</entry>");
+    }
+    raw_blocks
+        .into_iter()
+        .filter_map(|block| {
+            let title = tag_text(block, &["title"]).unwrap_or_default();
+            let url = tag_text(block, &["link"])
+                .or_else(|| atom_link(block))
+                .unwrap_or_default();
+            if title.is_empty() && url.is_empty() {
+                return None;
+            }
+            let summary = tag_text(block, &["description", "summary", "content"]);
+            let published_at = tag_text(block, &["pubDate", "published", "updated"]);
+            let source = tag_text(block, &["source"]);
+            Some(FeedEntry {
+                title,
+                summary,
+                url,
+                source,
+                published_at,
+            })
+        })
+        .collect()
+}
+
+fn parse_newsnow(body: &str) -> Vec<FeedEntry> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let items = value
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let url = ["url", "link", "mobileUrl"]
+                .iter()
+                .find_map(|key| item.get(*key).and_then(Value::as_str))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if title.is_empty() && url.is_empty() {
+                return None;
+            }
+            let summary = ["summary", "content", "snippet", "description"]
+                .iter()
+                .find_map(|key| item.get(*key).and_then(Value::as_str))
+                .map(|text| text.trim().to_owned());
+            let source = item
+                .get("source")
+                .or_else(|| item.get("sourceName"))
+                .and_then(Value::as_str)
+                .map(|text| text.trim().to_owned());
+            let published_at = ["publishedAt", "pubDate", "time", "timestamp"]
+                .iter()
+                .find_map(|key| item.get(*key))
+                .and_then(|value| match value {
+                    Value::String(text) => Some(text.clone()),
+                    Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                });
+            Some(FeedEntry {
+                title,
+                summary,
+                url,
+                source,
+                published_at,
+            })
+        })
+        .collect()
+}
+
+fn fetch_entries(
+    transport: &Arc<dyn HttpClient>,
+    source_type: &str,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<FeedEntry>, String> {
+    let response = transport.send("GET", url, None)?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("upstream HTTP {}", response.status));
+    }
+    let mut entries = if source_type == "newsnow" {
+        parse_newsnow(&response.body)
+    } else {
+        parse_xml_feed(&response.body)
+    };
+    entries.truncate(limit);
+    Ok(entries)
+}
+
+async fn test_source(
+    State(state): State<Arc<ApiState>>,
+    Json(input): Json<SourceInput>,
+) -> Result<Json<Value>, ApiError> {
+    let normalized = normalize_source(input)?;
+    let transport = transport(&state)?;
+    let source_type = normalized.source_type.clone();
+    let url = normalized.url.clone();
+    let entries = tokio::task::spawn_blocking(move || fetch_entries(&transport, &source_type, &url, 5))
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?
+        .map_err(|error| ApiError::bad_gateway(format!("source fetch failed: {error}")))?;
+    let sample_items: Vec<Value> = entries.iter().map(FeedEntry::to_sample_json).collect();
+    Ok(Json(json!({
+        "ok": true,
+        "source": {
+            "name": normalized.name,
+            "source_type": normalized.source_type,
+            "url": normalized.url,
+            "enabled": normalized.enabled,
+            "scope_type": normalized.scope_type,
+            "scope_value": normalized.scope_value,
+            "market": normalized.market,
+            "description": normalized.description,
+        },
+        "fetched_count": entries.len(),
+        "sample_items": sample_items,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct FetchQuery {
+    dry_run: bool,
+}
+
+fn upsert_items(
+    conn: &Connection,
+    source: &Source,
+    entries: &[FeedEntry],
+    fetched_at: &str,
+) -> Result<usize, ApiError> {
+    let mut saved = 0;
+    let scope_value = source
+        .scope_value
+        .clone()
+        .unwrap_or_else(|| NULL_SCOPE_SENTINEL.to_owned());
+    for entry in entries {
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO intelligence_items(source_id, source_name, source_type, \
+                 title, summary, url, source, published_at, fetched_at, scope_type, scope_value, \
+                 market) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    source.id,
+                    source.name,
+                    source.source_type,
+                    entry.title,
+                    entry.summary,
+                    entry.url,
+                    entry.source,
+                    entry.published_at,
+                    fetched_at,
+                    source.scope_type,
+                    scope_value,
+                    source.market,
+                ],
+            )
+            .map_err(storage_error)?;
+        saved += changed;
+    }
+    Ok(saved)
+}
+
+fn apply_retention(conn: &Connection) -> Result<usize, ApiError> {
+    let cutoff = (Utc::now() - Duration::days(RETENTION_DAYS)).to_rfc3339();
+    conn.execute(
+        "DELETE FROM intelligence_items WHERE fetched_at IS NOT NULL AND fetched_at < ?1",
+        [cutoff],
+    )
+    .map_err(storage_error)
+}
+
+async fn fetch_source(
+    State(state): State<Arc<ApiState>>,
+    Path(source_id): Path<i64>,
+    Query(query): Query<FetchQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let transport = transport(&state)?;
+    let source = {
+        let conn = db.connection().map_err(storage_error)?;
+        conn.query_row(
+            &format!("SELECT {SOURCE_COLUMNS} FROM intelligence_sources WHERE id = ?1"),
+            [source_id],
+            source_from_row,
+        )
+        .optional()
+        .map_err(storage_error)?
+        .ok_or_else(|| ApiError::not_found(format!("intelligence source not found: {source_id}")))?
+    };
+    if !source.enabled {
+        return Err(validation_error(format!(
+            "intelligence source is disabled: {source_id}"
+        )));
+    }
+    let source_type = source.source_type.clone();
+    let url = source.url.clone();
+    let fetched = tokio::task::spawn_blocking(move || fetch_entries(&transport, &source_type, &url, 100))
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let now = Utc::now().to_rfc3339();
+    let conn = db.connection().map_err(storage_error)?;
+    match fetched {
+        Ok(entries) => {
+            let saved = if query.dry_run {
+                0
+            } else {
+                upsert_items(&conn, &source, &entries, &now)?
+            };
+            let deleted = if query.dry_run {
+                0
+            } else {
+                apply_retention(&conn)?
+            };
+            if !query.dry_run {
+                conn.execute(
+                    "UPDATE intelligence_sources SET last_status = 'success', last_error = NULL, \
+                     last_fetched_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![now, source.id],
+                )
+                .map_err(storage_error)?;
+            }
+            let sample_items: Vec<Value> =
+                entries.iter().take(5).map(FeedEntry::to_sample_json).collect();
+            Ok(Json(json!({
+                "ok": true,
+                "source_id": source.id,
+                "fetched_count": entries.len(),
+                "saved_count": saved,
+                "retention_deleted": deleted,
+                "dry_run": query.dry_run,
+                "sample_items": sample_items,
+            })))
+        }
+        Err(error) => {
+            if !query.dry_run {
+                let _ = conn.execute(
+                    "UPDATE intelligence_sources SET last_status = 'failed', last_error = ?1, \
+                     updated_at = ?2 WHERE id = ?3",
+                    params![error, now, source.id],
+                );
+            }
+            Err(ApiError::bad_gateway(format!(
+                "source fetch failed: {error}"
+            )))
+        }
+    }
+}
+
+async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let transport = transport(&state)?;
+    let sources = {
+        let conn = db.connection().map_err(storage_error)?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {SOURCE_COLUMNS} FROM intelligence_sources WHERE enabled = 1 ORDER BY id"
+            ))
+            .map_err(storage_error)?;
+        stmt.query_map([], source_from_row)
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)?
+    };
+    let mut results = Vec::new();
+    let mut saved_total = 0usize;
+    for source in &sources {
+        let source_type = source.source_type.clone();
+        let url = source.url.clone();
+        let transport_for_fetch = transport.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            fetch_entries(&transport_for_fetch, &source_type, &url, 100)
+        })
+        .await
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        let now = Utc::now().to_rfc3339();
+        let conn = db.connection().map_err(storage_error)?;
+        match fetched {
+            Ok(entries) => {
+                let saved = upsert_items(&conn, source, &entries, &now)?;
+                saved_total += saved;
+                let _ = apply_retention(&conn);
+                let _ = conn.execute(
+                    "UPDATE intelligence_sources SET last_status = 'success', last_error = NULL, \
+                     last_fetched_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![now, source.id],
+                );
+                results.push(json!({
+                    "ok": true,
+                    "source_id": source.id,
+                    "fetched_count": entries.len(),
+                    "saved_count": saved,
+                }));
+            }
+            Err(error) => {
+                let _ = conn.execute(
+                    "UPDATE intelligence_sources SET last_status = 'failed', last_error = ?1, \
+                     updated_at = ?2 WHERE id = ?3",
+                    params![error, now, source.id],
+                );
+                results.push(json!({
+                    "ok": false,
+                    "source_id": source.id,
+                    "error": error,
+                }));
+            }
+        }
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "source_count": sources.len(),
+        "results": results,
+        "saved_count": saved_total,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ItemListQuery {
+    scope_type: Option<String>,
+    scope_value: Option<String>,
+    market: Option<String>,
+    query: Option<String>,
+    days: Option<i64>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let scope_value: Option<String> = row.get(9)?;
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "source_id": row.get::<_, Option<i64>>(1)?,
+        "source_name": row.get::<_, Option<String>>(2)?,
+        "source_type": row.get::<_, String>(3)?,
+        "title": row.get::<_, String>(4)?,
+        "summary": row.get::<_, Option<String>>(5)?,
+        "url": row.get::<_, String>(6)?,
+        "source": row.get::<_, Option<String>>(7)?,
+        "published_at": row.get::<_, Option<String>>(8)?,
+        "scope_value": scope_value.filter(|value| value != NULL_SCOPE_SENTINEL),
+        "scope_type": row.get::<_, String>(10)?,
+        "fetched_at": row.get::<_, Option<String>>(11)?,
+        "market": row.get::<_, String>(12)?,
+    }))
+}
+
+async fn list_items(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<ItemListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let (page, page_size) = paging(query.page, query.page_size);
+    let mut filter_sql = String::from(" WHERE 1=1");
+    let mut args: Vec<SqlValue> = Vec::new();
+    if let Some(scope_type) = query
+        .scope_type
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+    {
+        filter_sql.push_str(" AND scope_type = ?");
+        args.push(SqlValue::Text(scope_type));
+    }
+    if let Some(scope_value) = query
+        .scope_value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        filter_sql.push_str(" AND scope_value = ?");
+        args.push(SqlValue::Text(scope_value));
+    }
+    if let Some(market) = query
+        .market
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+    {
+        filter_sql.push_str(" AND market = ?");
+        args.push(SqlValue::Text(market));
+    }
+    if let Some(search) = query
+        .query
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        filter_sql.push_str(" AND (title LIKE ? OR COALESCE(summary, '') LIKE ?)");
+        let pattern = format!("%{search}%");
+        args.push(SqlValue::Text(pattern.clone()));
+        args.push(SqlValue::Text(pattern));
+    }
+    if let Some(days) = query.days.filter(|days| *days >= 1) {
+        let cutoff = (Utc::now() - Duration::days(days)).to_rfc3339();
+        filter_sql.push_str(" AND COALESCE(published_at, fetched_at, '') >= ?");
+        args.push(SqlValue::Text(cutoff));
+    }
+    let conn = db.connection().map_err(storage_error)?;
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM intelligence_items{filter_sql}"),
+            params_from_iter(args.iter()),
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    let mut page_args = args.clone();
+    page_args.push(SqlValue::Integer(page_size));
+    page_args.push(SqlValue::Integer((page - 1) * page_size));
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT id, source_id, source_name, source_type, title, summary, url, source, \
+             published_at, scope_value, scope_type, fetched_at, market \
+             FROM intelligence_items{filter_sql} \
+             ORDER BY COALESCE(published_at, fetched_at) DESC, id DESC LIMIT ? OFFSET ?"
+        ))
+        .map_err(storage_error)?;
+    let items = stmt
+        .query_map(params_from_iter(page_args.iter()), item_from_row)
+        .map_err(storage_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage_error)?;
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })))
+}
+
+pub fn routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route(
+            "/api/v1/intelligence/sources",
+            get(list_sources).post(create_source),
+        )
+        .route(
+            "/api/v1/intelligence/sources/templates",
+            get(list_templates),
+        )
+        .route(
+            "/api/v1/intelligence/sources/templates/{template_id}",
+            post(create_from_template),
+        )
+        .route(
+            "/api/v1/intelligence/sources/defaults",
+            post(create_defaults),
+        )
+        .route("/api/v1/intelligence/sources/test", post(test_source))
+        .route(
+            "/api/v1/intelligence/sources/fetch-enabled",
+            post(fetch_enabled),
+        )
+        .route(
+            "/api/v1/intelligence/sources/{source_id}/fetch",
+            post(fetch_source),
+        )
+        .route("/api/v1/intelligence/items", get(list_items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use dsa_plugin_host::PluginHost;
+    use dsa_service_api::{router_with, AuthState, DesktopProof};
+    use dsa_service_http::{FixtureResponse, FixtureTransport};
+    use dsa_ui_api::UiRegistry;
+    use http_body_util::BodyExt;
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use tower::ServiceExt;
+
+    fn state() -> (Arc<ApiState>, Arc<FixtureTransport>) {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let transport = Arc::new(FixtureTransport::default());
+        let state = ApiState::new(
+            Arc::new(PluginHost::new()),
+            Arc::new(RwLock::new(UiRegistry::default())),
+            Arc::new(AuthState::disabled()),
+            Arc::new(DesktopProof::disabled()),
+        );
+        state.extensions.insert_arc(db);
+        state
+            .extensions
+            .insert(LlmProbe::new(transport.clone()));
+        (Arc::new(state), transport)
+    }
+
+    async fn call(
+        state: Arc<ApiState>,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let body = if let Some(body) = body {
+            builder = builder.header("content-type", "application/json");
+            Body::from(body.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = router_with(state, routes())
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn templates_and_defaults_are_available() {
+        let (state, _) = state();
+        let (status, templates) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/intelligence/sources/templates",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(templates["total"], 8);
+        let (status, defaults) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/defaults",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{defaults}");
+        assert_eq!(defaults["created_count"], 8);
+        let (_, defaults_again) = call(
+            state,
+            "POST",
+            "/api/v1/intelligence/sources/defaults",
+            None,
+        )
+        .await;
+        assert_eq!(defaults_again["created_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn source_create_fetch_and_list_items() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/feed.xml",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: "<rss><channel><item><title>Hello &amp; world</title>\
+                       <link>https://example.com/a</link><description>Body</description>\
+                       <pubDate>2026-12-30T00:00:00Z</pubDate></item></channel></rss>"
+                    .into(),
+            },
+        );
+        let (status, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Example",
+                "url": "https://example.com/feed.xml",
+                "source_type": "rss",
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_i64().unwrap();
+        let (status, fetched) = call(
+            state.clone(),
+            "POST",
+            &format!("/api/v1/intelligence/sources/{id}/fetch"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fetched}");
+        assert_eq!(fetched["fetched_count"], 1);
+        assert_eq!(fetched["saved_count"], 1);
+        let (status, items) = call(
+            state,
+            "GET",
+            "/api/v1/intelligence/items?query=Hello",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(items["total"], 1);
+        assert_eq!(items["items"][0]["title"], "Hello & world");
+    }
+}

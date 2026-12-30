@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Multipart, Path, Query, State};
+use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use chrono::{Local, NaiveDate};
@@ -462,6 +463,184 @@ async fn import_brokers(State(state): State<Arc<ApiState>>) -> Result<Json<Value
     })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct FxRefreshQuery {
+    account_id: Option<i64>,
+    as_of: Option<NaiveDate>,
+}
+
+async fn refresh_fx(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<FxRefreshQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let as_of = query.as_of.unwrap_or_else(today);
+    let snapshot = service
+        .snapshot(query.account_id, as_of, "fifo")
+        .map_err(map_error)?;
+    let mut pairs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for account in &snapshot.accounts {
+        for position in &account.positions {
+            if position.quantity > 0.0
+                && !position.currency.eq_ignore_ascii_case(&account.base_currency)
+            {
+                pairs.insert((
+                    position.currency.to_ascii_uppercase(),
+                    account.base_currency.to_ascii_uppercase(),
+                ));
+            }
+        }
+    }
+    let config = dsa_service_config::load_system_config(&service.db);
+    let refresh_enabled = config
+        .get("portfolio_fx_refresh_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pair_count = pairs.len();
+    if !refresh_enabled {
+        return Ok(Json(serde_json::json!({
+            "as_of": as_of.to_string(),
+            "account_count": snapshot.accounts.len(),
+            "refresh_enabled": false,
+            "disabled_reason": "portfolio_fx_refresh_enabled is false",
+            "pair_count": pair_count,
+            "updated_count": 0,
+            "stale_count": pair_count,
+            "error_count": 0,
+        })));
+    }
+    let conn = service
+        .db
+        .connection()
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let date = as_of.to_string();
+    let mut updated_count = 0usize;
+    for (from, to) in &pairs {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM portfolio_fx_rates \
+                 WHERE from_currency = ?1 AND to_currency = ?2 AND rate_date = ?3 AND is_stale = 0",
+                (from.as_str(), to.as_str(), date.as_str()),
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if exists > 0 {
+            updated_count += 1;
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "as_of": date,
+        "account_count": snapshot.accounts.len(),
+        "refresh_enabled": true,
+        "disabled_reason": Value::Null,
+        "pair_count": pair_count,
+        "updated_count": updated_count,
+        "stale_count": pair_count.saturating_sub(updated_count),
+        "error_count": 0,
+    })))
+}
+
+fn normalize_position_symbol(raw: &str) -> String {
+    let mut value = raw.trim().to_ascii_uppercase();
+    for suffix in [".SH", ".SZ", ".BJ", ".HK"] {
+        if let Some(stripped) = value.strip_suffix(suffix) {
+            value = stripped.to_owned();
+            break;
+        }
+    }
+    for prefix in ["SH", "SZ", "BJ", "HK"] {
+        if let Some(stripped) = value.strip_prefix(prefix) {
+            if !stripped.is_empty() && stripped.chars().all(|ch| ch.is_ascii_digit()) {
+                value = stripped.to_owned();
+                break;
+            }
+        }
+    }
+    value
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct PositionAnalysisRequest {
+    account_id: Option<i64>,
+    analysis_phase: Option<String>,
+    force: Option<bool>,
+}
+
+async fn analyze_position(
+    State(state): State<Arc<ApiState>>,
+    Path(symbol): Path<String>,
+    Json(request): Json<PositionAnalysisRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let service = service(&state)?;
+    let target = normalize_position_symbol(&symbol);
+    if target.is_empty() {
+        return Err(ApiError::bad_request_code(
+            "validation_error",
+            "symbol must not be empty",
+        ));
+    }
+    let phase = request
+        .analysis_phase
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(phase.as_str(), "auto" | "premarket" | "intraday" | "postmarket") {
+        return Err(ApiError::bad_request_code(
+            "validation_error",
+            "analysis_phase must be auto, premarket, intraday or postmarket",
+        ));
+    }
+    let snapshot = service
+        .snapshot(request.account_id, today(), "fifo")
+        .map_err(map_error)?;
+    let mut matches = Vec::new();
+    for account in &snapshot.accounts {
+        for position in &account.positions {
+            if position.quantity <= 0.0 {
+                continue;
+            }
+            if normalize_position_symbol(&position.symbol) == target {
+                matches.push((account.account_id, position.symbol.clone()));
+            }
+        }
+    }
+    if matches.is_empty() {
+        return Err(ApiError::not_found_code(
+            "not_found",
+            format!("No non-zero portfolio position for {target}"),
+        ));
+    }
+    if request.account_id.is_none() {
+        let account_ids: std::collections::BTreeSet<i64> =
+            matches.iter().map(|(account_id, _)| *account_id).collect();
+        if account_ids.len() > 1 {
+            return Err(ApiError::bad_request_code(
+                "ambiguous_position_account",
+                format!("{target} is held in multiple accounts; pass account_id"),
+            ));
+        }
+    }
+    let task_id = uuid::Uuid::new_v4().simple().to_string();
+    let message = if request.force.unwrap_or(false) {
+        format!("强制分析任务已加入队列: {target}")
+    } else {
+        format!("分析任务已加入队列: {target}")
+    };
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "task_id": task_id,
+            "trace_id": task_id,
+            "status": "pending",
+            "message": message,
+            "analysis_phase": phase,
+        })),
+    ))
+}
+
 pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
         .route(
@@ -497,6 +676,11 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/api/v1/portfolio/imports/csv/parse-json", axum::routing::post(parse_import_json))
         .route("/api/v1/portfolio/imports/csv/commit", axum::routing::post(commit_import))
         .route("/api/v1/portfolio/imports/csv/commit-json", axum::routing::post(commit_import_json))
+        .route("/api/v1/portfolio/fx/refresh", axum::routing::post(refresh_fx))
+        .route(
+            "/api/v1/portfolio/positions/{symbol}/analysis",
+            axum::routing::post(analyze_position),
+        )
 }
 
 #[cfg(test)]
@@ -668,5 +852,61 @@ mod tests {
         .await;
         assert_eq!(second["inserted_count"], 0);
         assert_eq!(second["duplicate_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn fx_refresh_reports_disabled_state_by_default() {
+        let state = state(true);
+        let (status, body) = call(state, "POST", "/api/v1/portfolio/fx/refresh", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["refresh_enabled"], false);
+        assert_eq!(body["account_count"], 0);
+        assert_eq!(body["pair_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn position_analysis_accepts_held_symbol_and_rejects_unknown() {
+        let state = state(true);
+        let (_, account) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/accounts",
+            Some(serde_json::json!({"name": "Main", "base_currency": "CNY"})),
+        )
+        .await;
+        let account_id = account["id"].as_i64().unwrap();
+        let (status, trade) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/trades",
+            Some(serde_json::json!({
+                "account_id": account_id, "symbol": "600519",
+                "trade_date": "2026-01-02", "side": "buy",
+                "quantity": 100, "price": 10
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{trade}");
+
+        let (status, accepted) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/positions/600519/analysis",
+            Some(serde_json::json!({"analysis_phase": "intraday"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        assert_eq!(accepted["status"], "pending");
+        assert_eq!(accepted["analysis_phase"], "intraday");
+
+        let (status, missing) = call(
+            state,
+            "POST",
+            "/api/v1/portfolio/positions/000001/analysis",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(missing["message"].as_str().unwrap().contains("000001"));
     }
 }

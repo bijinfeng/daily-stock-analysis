@@ -10,9 +10,11 @@ axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 dsa-service-api = { path = "../dsa-service-api" }
+dsa-service-config = { path = "../dsa-service-config" }
 portfolio-core = { path = "../../plugins/portfolio-core" }
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 dsa-plugin-host = { path = "../dsa-plugin-host" }

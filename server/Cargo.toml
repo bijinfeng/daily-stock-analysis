@@ -143,8 +143,11 @@ dsa-plugin-api = { path = "../crates/dsa-plugin-api" }
 dsa-plugin-host = { path = "../crates/dsa-plugin-host" }
 dsa-service-api = { path = "../crates/dsa-service-api" }
 dsa-service-analysis-api = { path = "../crates/dsa-service-analysis-api" }
+dsa-service-agent-api = { path = "../crates/dsa-service-agent-api" }
+dsa-service-intelligence-api = { path = "../crates/dsa-service-intelligence-api" }
 dsa-service-notify-api = { path = "../crates/dsa-service-notify-api" }
 dsa-service-llm-api = { path = "../crates/dsa-service-llm-api" }
+dsa-service-system-api = { path = "../crates/dsa-service-system-api" }
 dsa-service-usage-api = { path = "../crates/dsa-service-usage-api" }
 dsa-service-screening-api = { path = "../crates/dsa-service-screening-api" }
 dsa-service-decision-signals-api = { path = "../crates/dsa-service-decision-signals-api" }

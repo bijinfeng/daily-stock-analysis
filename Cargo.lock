@@ -728,12 +728,14 @@ dependencies = [
  "decision-signals-core",
  "dsa-plugin-api",
  "dsa-plugin-host",
+ "dsa-service-agent-api",
  "dsa-service-alert-api",
  "dsa-service-analysis-api",
  "dsa-service-api",
  "dsa-service-backtest-api",
  "dsa-service-decision-signals-api",
  "dsa-service-http",
+ "dsa-service-intelligence-api",
  "dsa-service-llm-api",
  "dsa-service-market-api",
  "dsa-service-notify-api",
@@ -741,6 +743,7 @@ dependencies = [
  "dsa-service-screening-api",
  "dsa-service-security",
  "dsa-service-storage",
+ "dsa-service-system-api",
  "dsa-service-usage-api",
  "dsa-ui-api",
  "http-body-util",
@@ -815,6 +818,28 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "usage-core",
+]
+
+[[package]]
+name = "dsa-service-agent-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "dsa-plugin-host",
+ "dsa-service-api",
+ "dsa-service-storage",
+ "dsa-ui-api",
+ "http-body-util",
+ "llm-core",
+ "notify-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
+ "tower",
+ "uuid",
 ]
 
 [[package]]
@@ -947,6 +972,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsa-service-intelligence-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "dsa-plugin-host",
+ "dsa-service-api",
+ "dsa-service-http",
+ "dsa-service-llm-api",
+ "dsa-service-storage",
+ "dsa-ui-api",
+ "http-body-util",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "dsa-service-jobs"
 version = "0.1.0"
 dependencies = [
@@ -1027,6 +1072,7 @@ dependencies = [
  "chrono",
  "dsa-plugin-host",
  "dsa-service-api",
+ "dsa-service-config",
  "dsa-service-storage",
  "dsa-ui-api",
  "http-body-util",
@@ -1035,6 +1081,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "uuid",
 ]
 
 [[package]]
@@ -1042,16 +1089,20 @@ name = "dsa-service-screening-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "dsa-plugin-host",
  "dsa-service-api",
+ "dsa-service-config",
  "dsa-service-storage",
  "dsa-ui-api",
  "http-body-util",
+ "rusqlite",
  "screening-core",
  "serde",
  "serde_json",
  "tokio",
  "tower",
+ "uuid",
 ]
 
 [[package]]
@@ -1075,6 +1126,27 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "dsa-service-system-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "dsa-plugin-host",
+ "dsa-service-api",
+ "dsa-service-config",
+ "dsa-service-storage",
+ "dsa-ui-api",
+ "http-body-util",
+ "llm-core",
+ "notify-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "uuid",
 ]
 
 [[package]]

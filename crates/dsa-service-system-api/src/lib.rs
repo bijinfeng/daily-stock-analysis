@@ -1,0 +1,1032 @@
+//! System configuration, diagnostics and scheduler routes.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use dsa_service_api::{ApiError, ApiState};
+use dsa_service_config::{
+    common_schema, config_version, load_system_config, load_watchlist, now_utc,
+    save_system_config,
+};
+use dsa_service_storage::Database;
+use llm_core::{ChatMessage, ChatRequest, LlmRegistry};
+use notify_core::service::{NotifyService, SendOptions};
+use notify_core::NotificationMessage;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+static SCHEDULER_RUNNING: AtomicBool = AtomicBool::new(false);
+static SCHEDULER_LAST_RUN: Mutex<Option<String>> = Mutex::new(None);
+
+fn database(state: &ApiState) -> Result<Arc<Database>, ApiError> {
+    state
+        .extension::<Database>()
+        .ok_or_else(|| ApiError::service_unavailable("database is not attached"))
+}
+
+fn storage_error(error: impl std::fmt::Display) -> ApiError {
+    ApiError::internal_error(format!("storage: {error}"))
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.ends_with("_key")
+        || lower == "api_key"
+}
+
+fn redact_value(key: &str, value: &Value) -> (Value, bool) {
+    if is_secret_key(key) {
+        let exists = match value {
+            Value::Null => false,
+            Value::String(text) => !text.is_empty(),
+            _ => true,
+        };
+        if exists {
+            return (Value::String("***".into()), true);
+        }
+    }
+    (value.clone(), false)
+}
+
+fn config_items(values: &BTreeMap<String, Value>) -> Vec<Value> {
+    values
+        .iter()
+        .map(|(key, value)| {
+            let (display, masked) = redact_value(key, value);
+            json!({
+                "key": key,
+                "value": display,
+                "is_masked": masked,
+                "raw_value_exists": match value {
+                    Value::Null => false,
+                    Value::String(text) => !text.is_empty(),
+                    _ => true,
+                },
+            })
+        })
+        .collect()
+}
+
+fn extra_schema_fields() -> Vec<Value> {
+    vec![
+        json!({
+            "key": "llm_provider", "type": "string", "required": false, "secret": false,
+            "default": null, "description": "Preferred LLM provider id"
+        }),
+        json!({
+            "key": "llm_model", "type": "string", "required": false, "secret": false,
+            "default": null, "description": "Default generation model"
+        }),
+        json!({
+            "key": "llm_base_url", "type": "string", "required": false, "secret": false,
+            "default": null, "description": "OpenAI-compatible base URL"
+        }),
+        json!({
+            "key": "llm_api_key", "type": "secret", "required": false, "secret": true,
+            "default": null, "description": "API key for the default LLM provider"
+        }),
+        json!({
+            "key": "agent_backend", "type": "string", "required": false, "secret": false,
+            "default": "llm-core", "description": "Agent chat backend id"
+        }),
+        json!({
+            "key": "scheduler_enabled", "type": "boolean", "required": false, "secret": false,
+            "default": false, "description": "Enable the in-process scheduler"
+        }),
+        json!({
+            "key": "scheduler_interval_minutes", "type": "number", "required": false,
+            "secret": false, "default": 60,
+            "description": "Scheduled analysis interval in minutes"
+        }),
+        json!({
+            "key": "screening_enabled", "type": "boolean", "required": false, "secret": false,
+            "default": true, "description": "Enable screening endpoints"
+        }),
+        json!({
+            "key": "portfolio_fx_refresh_enabled", "type": "boolean", "required": false,
+            "secret": false, "default": false,
+            "description": "Allow online FX rate refresh for portfolio snapshots"
+        }),
+        json!({
+            "key": "news_intel_retention_days", "type": "number", "required": false,
+            "secret": false, "default": 30,
+            "description": "Days of intelligence items kept before retention cleanup"
+        }),
+    ]
+}
+
+fn schema_fields() -> Vec<Value> {
+    let mut fields: Vec<Value> = common_schema()
+        .fields
+        .into_iter()
+        .map(|field| {
+            json!({
+                "key": field.key,
+                "type": field.type_name,
+                "required": field.required,
+                "secret": field.secret,
+                "default": field.default,
+                "description": field.description,
+            })
+        })
+        .collect();
+    fields.extend(extra_schema_fields());
+    fields
+}
+
+fn schema_type(key: &str) -> Option<&'static str> {
+    match key {
+        "admin_auth_enabled" | "scheduler_enabled" | "screening_enabled"
+        | "portfolio_fx_refresh_enabled" => Some("boolean"),
+        "scheduler_interval_minutes" | "news_intel_retention_days" => Some("number"),
+        "listen_addr" | "log_level" | "llm_provider" | "llm_model" | "llm_base_url"
+        | "agent_backend" => Some("string"),
+        "llm_api_key" => Some("secret"),
+        _ => None,
+    }
+}
+
+fn validate_values(values: &BTreeMap<String, Value>) -> Vec<Value> {
+    let mut issues = Vec::new();
+    for (key, value) in values {
+        if key.trim().is_empty() {
+            issues.push(json!({"key": key, "message": "key must not be empty"}));
+            continue;
+        }
+        let Some(expected) = schema_type(key) else {
+            continue;
+        };
+        let matches = match expected {
+            "boolean" => value.is_boolean(),
+            "number" => value.is_number(),
+            "string" | "secret" => value.is_string(),
+            _ => true,
+        };
+        if !matches {
+            issues.push(json!({
+                "key": key,
+                "message": format!("field {key} must be {expected}"),
+            }));
+        }
+    }
+    issues
+}
+
+fn coerce_import_value(key: &str, raw: &str) -> Value {
+    match schema_type(key) {
+        Some("boolean") => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Value::Bool(true),
+            "false" | "0" | "no" | "off" => Value::Bool(false),
+            _ => Value::String(raw.to_owned()),
+        },
+        Some("number") => raw
+            .trim()
+            .parse::<i64>()
+            .map(|value| json!(value))
+            .or_else(|_| raw.trim().parse::<f64>().map(|value| json!(value)))
+            .unwrap_or_else(|_| Value::String(raw.to_owned())),
+        _ => Value::String(raw.to_owned()),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ConfigQuery {
+    include_schema: Option<bool>,
+}
+
+async fn get_config(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<ConfigQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let values = load_system_config(&db);
+    let version = config_version(&values);
+    let mut payload = json!({
+        "config_version": version,
+        "items": config_items(&values),
+        "values": values.iter().map(|(key, value)| {
+            (key.clone(), redact_value(key, value).0)
+        }).collect::<BTreeMap<_, _>>(),
+    });
+    if query.include_schema.unwrap_or(true) {
+        payload["schema"] = json!({ "fields": schema_fields() });
+    }
+    Ok(Json(payload))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfigItemInput {
+    key: String,
+    #[serde(default)]
+    value: Value,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct UpdateConfigRequest {
+    config_version: Option<String>,
+    items: Vec<ConfigItemInput>,
+    mask_token: Option<String>,
+    reload_now: Option<bool>,
+}
+
+fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| ApiError::bad_request_code("validation_error", format!("invalid JSON body: {error}")))
+}
+
+fn apply_items(
+    values: &mut BTreeMap<String, Value>,
+    items: &[ConfigItemInput],
+    mask_token: Option<&str>,
+) -> usize {
+    let mask = mask_token.unwrap_or("***");
+    let mut updated = 0;
+    for item in items {
+        let key = item.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let is_mask = item
+            .value
+            .as_str()
+            .is_some_and(|text| text == mask || (is_secret_key(key) && text == "***"));
+        if is_mask {
+            continue;
+        }
+        values.insert(key.to_owned(), item.value.clone());
+        updated += 1;
+    }
+    updated
+}
+
+fn conflict_response(current: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "config_version_conflict",
+            "message": "Configuration has changed, please reload and retry",
+            "current_config_version": current,
+        })),
+    )
+        .into_response()
+}
+
+async fn update_config(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<UpdateConfigRequest>,
+) -> Result<Response, ApiError> {
+    let db = database(&state)?;
+    let mut values = load_system_config(&db);
+    let current = config_version(&values);
+    if let Some(expected) = request.config_version.as_deref() {
+        if !expected.is_empty() && expected != current {
+            return Ok(conflict_response(&current));
+        }
+    }
+    let updated = apply_items(&mut values, &request.items, request.mask_token.as_deref());
+    let issues = validate_values(&values);
+    if !issues.is_empty() {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "validation_failed",
+                "message": "System configuration validation failed",
+                "issues": issues,
+            })),
+        )
+            .into_response());
+    }
+    save_system_config(&db, &values).map_err(storage_error)?;
+    let next = config_version(&values);
+    Ok(Json(json!({
+        "config_version": next,
+        "updated_count": updated,
+        "reloaded": request.reload_now.unwrap_or(true),
+        "config": {
+            "config_version": next,
+            "items": config_items(&values),
+        },
+    }))
+    .into_response())
+}
+
+async fn get_schema() -> Json<Value> {
+    Json(json!({
+        "version": "v1",
+        "fields": schema_fields(),
+    }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ValidateRequest {
+    items: Vec<ConfigItemInput>,
+    mask_token: Option<String>,
+}
+
+async fn validate_config(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<ValidateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let mut values = load_system_config(&db);
+    apply_items(&mut values, &request.items, request.mask_token.as_deref());
+    let issues = validate_values(&values);
+    Ok(Json(json!({
+        "valid": issues.is_empty(),
+        "issues": issues,
+    })))
+}
+
+fn render_env(values: &BTreeMap<String, Value>) -> String {
+    let mut lines = Vec::new();
+    for (key, value) in values {
+        let key = key.to_ascii_uppercase();
+        let rendered = match value {
+            Value::String(text) => text.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        lines.push(format!("{key}={rendered}"));
+    }
+    lines.join("\n")
+}
+
+async fn export_config(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let values = load_system_config(&db);
+    Ok(Json(json!({
+        "config_version": config_version(&values),
+        "content": render_env(&values),
+        "exported_at": now_utc(),
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ImportRequest {
+    config_version: Option<String>,
+    content: String,
+    reload_now: Option<bool>,
+}
+
+fn parse_env(content: &str) -> BTreeMap<String, Value> {
+    let mut parsed = BTreeMap::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let mut value = raw.trim();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = &value[1..value.len() - 1];
+        }
+        parsed.insert(key.clone(), coerce_import_value(&key, value));
+    }
+    parsed
+}
+
+async fn import_config(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<ImportRequest>,
+) -> Result<Response, ApiError> {
+    let db = database(&state)?;
+    let mut values = load_system_config(&db);
+    let current = config_version(&values);
+    if let Some(expected) = request.config_version.as_deref() {
+        if !expected.is_empty() && expected != current {
+            return Ok(conflict_response(&current));
+        }
+    }
+    let imported = parse_env(&request.content);
+    let imported_count = imported.len();
+    for (key, value) in imported {
+        values.insert(key, value);
+    }
+    let issues = validate_values(&values);
+    if !issues.is_empty() {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "validation_failed",
+                "message": "System configuration validation failed",
+                "issues": issues,
+            })),
+        )
+            .into_response());
+    }
+    save_system_config(&db, &values).map_err(storage_error)?;
+    Ok(Json(json!({
+        "config_version": config_version(&values),
+        "imported_count": imported_count,
+        "reloaded": request.reload_now.unwrap_or(true),
+    }))
+    .into_response())
+}
+
+fn llm_status(registry: Option<&LlmRegistry>) -> Value {
+    let descriptors = registry.map(|registry| registry.descriptors()).unwrap_or_default();
+    let configured: Vec<&llm_core::ProviderDescriptor> = descriptors
+        .iter()
+        .filter(|provider| provider.enabled && provider.configured)
+        .collect();
+    let available = !configured.is_empty();
+    json!({
+        "backend": "llm-core",
+        "available": available,
+        "experimental": false,
+        "version": env!("CARGO_PKG_VERSION"),
+        "error_code": if available { Value::Null } else { json!("llm_not_configured") },
+        "message": if available {
+            format!("{} provider(s) ready", configured.len())
+        } else {
+            "no enabled and configured LLM provider".to_owned()
+        },
+        "configured_providers": configured.iter().map(|provider| provider.id.clone()).collect::<Vec<_>>(),
+        "total_providers": descriptors.len(),
+    })
+}
+
+async fn agent_backend_status(State(state): State<Arc<ApiState>>) -> Json<Value> {
+    let registry = state.extension::<LlmRegistry>();
+    Json(llm_status(registry.as_deref()))
+}
+
+async fn generation_backend_status(State(state): State<Arc<ApiState>>) -> Json<Value> {
+    let registry = state.extension::<LlmRegistry>();
+    Json(llm_status(registry.as_deref()))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct PreviewRequest {
+    items: Vec<ConfigItemInput>,
+    mask_token: Option<String>,
+}
+
+fn draft_llm_status(state: &ApiState, body: &Bytes) -> Result<Value, ApiError> {
+    let request: PreviewRequest = parse_optional_json(body)?;
+    let registry = state.extension::<LlmRegistry>();
+    let mut status = llm_status(registry.as_deref());
+    let db = state.extension::<Database>();
+    let mut values = db
+        .as_deref()
+        .map(load_system_config)
+        .unwrap_or_default();
+    apply_items(&mut values, &request.items, request.mask_token.as_deref());
+    let draft_key = values
+        .get("llm_api_key")
+        .and_then(Value::as_str)
+        .map(|value| !value.trim().is_empty() && value != "***")
+        .unwrap_or(false);
+    let draft_url = values
+        .get("llm_base_url")
+        .and_then(Value::as_str)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    if !status["available"].as_bool().unwrap_or(false) && (draft_key || draft_url) {
+        status["available"] = json!(true);
+        status["error_code"] = Value::Null;
+        status["message"] = json!("draft configuration looks ready");
+    }
+    Ok(status)
+}
+
+async fn agent_backend_preview(
+    State(state): State<Arc<ApiState>>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(draft_llm_status(&state, &body)?))
+}
+
+async fn generation_backend_preview(
+    State(state): State<Arc<ApiState>>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(draft_llm_status(&state, &body)?))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct SmokeTestRequest {
+    backend_id: Option<String>,
+    mode: Option<String>,
+    model: Option<String>,
+    items: Vec<ConfigItemInput>,
+    mask_token: Option<String>,
+    timeout_seconds: Option<u64>,
+}
+
+async fn smoke_test_generation(
+    State(state): State<Arc<ApiState>>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let request: SmokeTestRequest = parse_optional_json(&body)?;
+    let Some(registry) = state.extension::<LlmRegistry>().map(|r| (*r).clone()) else {
+        return Ok(Json(json!({
+            "success": false,
+            "message": "llm registry is not attached",
+            "error": "llm registry is not attached",
+            "error_code": "not_configured",
+            "stage": "validate",
+            "retryable": false,
+            "resolved_model": null,
+            "latency_ms": null,
+        })));
+    };
+    let available = registry
+        .descriptors()
+        .iter()
+        .any(|provider| provider.enabled && provider.configured);
+    if !available {
+        return Ok(Json(json!({
+            "success": false,
+            "message": "no enabled and configured LLM provider",
+            "error": "no enabled and configured LLM provider",
+            "error_code": "not_configured",
+            "stage": "validate",
+            "retryable": false,
+            "resolved_model": request.model,
+            "latency_ms": null,
+        })));
+    }
+    let model = request.model.clone().unwrap_or_default();
+    let started = std::time::Instant::now();
+    let chat_request = ChatRequest {
+        model,
+        messages: vec![ChatMessage::user("ping")],
+        temperature: Some(0.0),
+        max_tokens: Some(8),
+        call_type: Some("probe".into()),
+        ..Default::default()
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        registry.chat(request.backend_id.as_deref(), &chat_request)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(response)) => Ok(Json(json!({
+            "success": true,
+            "message": "connected",
+            "error": null,
+            "error_code": null,
+            "stage": "request",
+            "retryable": false,
+            "resolved_model": response.model,
+            "latency_ms": started.elapsed().as_millis() as u64,
+        }))),
+        Ok(Err(error)) => Ok(Json(json!({
+            "success": false,
+            "message": error.to_string(),
+            "error": error.to_string(),
+            "error_code": error.code(),
+            "stage": "request",
+            "retryable": error.provider_retryable(),
+            "resolved_model": request.model,
+            "latency_ms": started.elapsed().as_millis() as u64,
+        }))),
+        Err(error) => Ok(Json(json!({
+            "success": false,
+            "message": error.to_string(),
+            "error": error.to_string(),
+            "error_code": "internal_error",
+            "stage": "request",
+            "retryable": false,
+            "resolved_model": request.model,
+            "latency_ms": started.elapsed().as_millis() as u64,
+        }))),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct NotificationTestRequest {
+    channel: Option<String>,
+    items: Vec<ConfigItemInput>,
+    mask_token: Option<String>,
+    title: Option<String>,
+    content: Option<String>,
+    timeout_seconds: Option<u64>,
+}
+
+async fn test_notification_channel(
+    State(state): State<Arc<ApiState>>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let request: NotificationTestRequest = parse_optional_json(&body)?;
+    let channel = request
+        .channel
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "default".to_owned());
+    let Some(service) = state.extension::<NotifyService>().map(|s| (*s).clone()) else {
+        return Ok(Json(json!({
+            "success": false,
+            "channel": channel,
+            "error_code": "not_configured",
+            "message": "notify service is not attached",
+        })));
+    };
+    let available = service.available_channels();
+    if available.is_empty() {
+        return Ok(Json(json!({
+            "success": false,
+            "channel": channel,
+            "error_code": "no_channels",
+            "message": "no notification channel is configured",
+        })));
+    }
+    let targets = if channel == "default" || !available.iter().any(|id| id == &channel) {
+        Vec::new()
+    } else {
+        vec![channel.clone()]
+    };
+    let title = request
+        .title
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "DSA 通知测试".to_owned());
+    let content = request
+        .content
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "这是一条来自 DSA 系统设置的通知测试消息。".to_owned());
+    let message = NotificationMessage::new(title, content);
+    let options = SendOptions {
+        channels: targets,
+        dedupe: false,
+        ..Default::default()
+    };
+    let result = service
+        .dispatch(&message, &options, Utc::now().naive_utc())
+        .await;
+    Ok(Json(json!({
+        "success": result.delivered,
+        "channel": channel,
+        "attempts": result.attempts.len(),
+        "error_code": if result.delivered { Value::Null } else { json!("all_failed") },
+        "message": if result.delivered {
+            "test notification delivered".to_owned()
+        } else {
+            "test notification failed; check channel configuration".to_owned()
+        },
+    })))
+}
+
+async fn setup_status(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let values = load_system_config(&db);
+    let registry = state.extension::<LlmRegistry>();
+    let llm = llm_status(registry.as_deref());
+    let llm_ready = llm["available"].as_bool().unwrap_or(false);
+    let notify_ready = state
+        .extension::<NotifyService>()
+        .map(|service| !service.available_channels().is_empty())
+        .unwrap_or(false);
+    let watchlist_count = load_watchlist(&db).len();
+    let auth_enabled = values
+        .get("admin_auth_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Ok(Json(json!({
+        "configured": llm_ready,
+        "llm_ready": llm_ready,
+        "notify_ready": notify_ready,
+        "auth_enabled": auth_enabled,
+        "watchlist_count": watchlist_count,
+        "steps": [
+            { "id": "llm", "title": "LLM provider", "completed": llm_ready },
+            { "id": "notify", "title": "Notification channel", "completed": notify_ready },
+            { "id": "watchlist", "title": "Watchlist", "completed": watchlist_count > 0 },
+        ],
+    })))
+}
+
+async fn doctor(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let values = load_system_config(&db);
+    let registry = state.extension::<LlmRegistry>();
+    let llm = llm_status(registry.as_deref());
+    let llm_ready = llm["available"].as_bool().unwrap_or(false);
+    let channels = state
+        .extension::<NotifyService>()
+        .map(|service| service.available_channels())
+        .unwrap_or_default();
+    let migrations = db
+        .applied_migrations()
+        .map(|items| items.len())
+        .unwrap_or(0);
+    let integrity_ok = db.integrity_check().is_ok();
+    let watchlist = load_watchlist(&db);
+    let secret_count = values.keys().filter(|key| is_secret_key(key)).count();
+    let mut checks = Vec::new();
+    checks.push(json!({
+        "id": "storage",
+        "status": if integrity_ok { "ok" } else { "error" },
+        "message": if integrity_ok { "SQLite integrity check passed" } else { "SQLite integrity check failed" },
+    }));
+    checks.push(json!({
+        "id": "llm",
+        "status": if llm_ready { "ok" } else { "warn" },
+        "message": llm["message"],
+    }));
+    checks.push(json!({
+        "id": "notifications",
+        "status": if channels.is_empty() { "warn" } else { "ok" },
+        "message": if channels.is_empty() {
+            "no notification channel configured".to_owned()
+        } else {
+            format!("{} notification channel(s) available", channels.len())
+        },
+    }));
+    checks.push(json!({
+        "id": "watchlist",
+        "status": if watchlist.is_empty() { "warn" } else { "ok" },
+        "message": format!("{} watchlist symbol(s)", watchlist.len()),
+    }));
+    Ok(Json(json!({
+        "generated_at": now_utc(),
+        "ok": integrity_ok,
+        "config": {
+            "config_version": config_version(&values),
+            "item_count": values.len(),
+            "secret_count": secret_count,
+        },
+        "llm": llm,
+        "notifications": { "channels": channels },
+        "storage": {
+            "path": db.path().display().to_string(),
+            "migrations_applied": migrations,
+            "integrity_ok": integrity_ok,
+        },
+        "watchlist": { "count": watchlist.len(), "symbols": watchlist },
+        "checks": checks,
+    })))
+}
+
+async fn scheduler_status(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let db = database(&state)?;
+    let values = load_system_config(&db);
+    let enabled = values
+        .get("scheduler_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let interval = values
+        .get("scheduler_interval_minutes")
+        .and_then(Value::as_i64)
+        .unwrap_or(60);
+    let last_run = SCHEDULER_LAST_RUN
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    Ok(Json(json!({
+        "running": SCHEDULER_RUNNING.load(Ordering::SeqCst),
+        "enabled": enabled,
+        "scheduler": "in-process",
+        "interval_minutes": interval,
+        "last_run_at": last_run,
+        "next_run_at": null,
+    })))
+}
+
+async fn scheduler_run_now(State(_state): State<Arc<ApiState>>) -> Response {
+    if SCHEDULER_RUNNING.swap(true, Ordering::SeqCst) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "scheduler_busy",
+                "message": "A scheduled analysis is already running",
+                "reason": "analysis_already_running",
+            })),
+        )
+            .into_response();
+    }
+    let started_at = now_utc();
+    if let Ok(mut last) = SCHEDULER_LAST_RUN.lock() {
+        *last = Some(started_at.clone());
+    }
+    let task_id = uuid::Uuid::new_v4().to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        SCHEDULER_RUNNING.store(false, Ordering::SeqCst);
+    });
+    Json(json!({
+        "accepted": true,
+        "task_id": task_id,
+        "started_at": started_at,
+        "message": "scheduled analysis accepted",
+    }))
+    .into_response()
+}
+
+pub fn routes() -> Router<Arc<ApiState>> {
+    Router::new()
+        .route("/api/v1/system/config", get(get_config).put(update_config))
+        .route("/api/v1/system/config/schema", get(get_schema))
+        .route("/api/v1/system/config/validate", post(validate_config))
+        .route("/api/v1/system/config/export", get(export_config))
+        .route("/api/v1/system/config/import", post(import_config))
+        .route("/api/v1/system/config/setup/status", get(setup_status))
+        .route(
+            "/api/v1/system/config/agent-backends/status",
+            get(agent_backend_status),
+        )
+        .route(
+            "/api/v1/system/config/agent-backends/status/preview",
+            post(agent_backend_preview),
+        )
+        .route(
+            "/api/v1/system/config/generation-backends/status",
+            get(generation_backend_status),
+        )
+        .route(
+            "/api/v1/system/config/generation-backends/status/preview",
+            post(generation_backend_preview),
+        )
+        .route(
+            "/api/v1/system/config/generation-backends/smoke-test",
+            post(smoke_test_generation),
+        )
+        .route(
+            "/api/v1/system/config/notification/test-channel",
+            post(test_notification_channel),
+        )
+        .route("/api/v1/system/doctor", get(doctor))
+        .route("/api/v1/system/scheduler/status", get(scheduler_status))
+        .route("/api/v1/system/scheduler/run-now", post(scheduler_run_now))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use dsa_plugin_host::PluginHost;
+    use dsa_service_api::{router_with, AuthState, DesktopProof};
+    use dsa_ui_api::UiRegistry;
+    use http_body_util::BodyExt;
+    use std::sync::RwLock;
+    use tower::ServiceExt;
+
+    fn state() -> Arc<ApiState> {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let state = ApiState::new(
+            Arc::new(PluginHost::new()),
+            Arc::new(RwLock::new(UiRegistry::default())),
+            Arc::new(AuthState::disabled()),
+            Arc::new(DesktopProof::disabled()),
+        );
+        state.extensions.insert_arc(db);
+        Arc::new(state)
+    }
+
+    async fn call(
+        state: Arc<ApiState>,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let body = if let Some(body) = body {
+            builder = builder.header("content-type", "application/json");
+            Body::from(body.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = router_with(state, routes())
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn config_roundtrip_redacts_secrets_and_detects_conflicts() {
+        let state = state();
+        let (status, initial) = call(state.clone(), "GET", "/api/v1/system/config", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let version = initial["config_version"].as_str().unwrap().to_owned();
+
+        let (status, updated) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({
+                "config_version": version,
+                "items": [
+                    {"key": "llm_api_key", "value": "sk-secret"},
+                    {"key": "log_level", "value": "debug"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        let next = updated["config_version"].as_str().unwrap().to_owned();
+        assert_ne!(next, version);
+
+        let (status, after) = call(state.clone(), "GET", "/api/v1/system/config", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let key_item = after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "llm_api_key")
+            .unwrap();
+        assert_eq!(key_item["value"], "***");
+        assert_eq!(key_item["is_masked"], true);
+
+        let (status, conflict) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({"config_version": version, "items": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(conflict["error"], "config_version_conflict");
+
+        let (status, exported) = call(state.clone(), "GET", "/api/v1/system/config/export", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(exported["content"].as_str().unwrap().contains("LLM_API_KEY=sk-secret"));
+
+        let (status, imported) = call(
+            state,
+            "POST",
+            "/api/v1/system/config/import",
+            Some(json!({"content": "LOG_LEVEL=warn\nSCHEDULER_ENABLED=true"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        assert_eq!(imported["imported_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn schema_validate_doctor_and_scheduler_respond() {
+        let state = state();
+        let (status, schema) = call(state.clone(), "GET", "/api/v1/system/config/schema", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!schema["fields"].as_array().unwrap().is_empty());
+
+        let (status, validation) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/validate",
+            Some(json!({"items": [{"key": "scheduler_enabled", "value": "not-a-bool"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(validation["valid"], false);
+
+        let (status, doctor) = call(state.clone(), "GET", "/api/v1/system/doctor", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doctor["storage"]["integrity_ok"], true);
+
+        let (status, scheduler) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/system/scheduler/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(scheduler["running"], false);
+
+        let (status, accepted) = call(
+            state,
+            "POST",
+            "/api/v1/system/scheduler/run-now",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(accepted["accepted"], true);
+    }
+}

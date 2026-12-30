@@ -1,0 +1,27 @@
+[package]
+name = "dsa-service-agent-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+dsa-service-api = { path = "../dsa-service-api" }
+dsa-service-storage = { path = "../dsa-service-storage" }
+llm-core = { path = "../../plugins/llm-core" }
+notify-core = { path = "../../plugins/notify-core" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml = "0.9.34"
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+dsa-plugin-host = { path = "../dsa-plugin-host" }
+dsa-ui-api = { path = "../dsa-ui-api" }
+http-body-util.workspace = true
+tokio.workspace = true
+tower.workspace = true

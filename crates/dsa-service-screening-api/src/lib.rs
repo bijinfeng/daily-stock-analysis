@@ -6,12 +6,19 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use dsa_service_api::{ApiError, ApiState};
+use dsa_service_config::{
+    load_watchlist, save_watchlist, validate_watchlist_code, watchlist_match_key,
+};
+use rusqlite::OptionalExtension;
 use screening_core::filter::check_hard_filters;
-use screening_core::models::filters_for_market;
+use screening_core::models::{filters_for_market, Pick};
 use screening_core::strategy::{default_strategy_for_market, load_builtin_strategies};
 use screening_core::{ScreenRequest, ScreeningError, ScreeningService};
 use serde::Deserialize;
@@ -219,13 +226,589 @@ async fn history_detail(
     Ok(Json(serde_json::to_value(run).unwrap_or(Value::Null)))
 }
 
+async fn status(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let infos = service.strategy_infos();
+    let mut markets: Vec<String> = infos
+        .iter()
+        .flat_map(|info| info.market_scope.iter().cloned())
+        .map(|market| market.trim().to_ascii_lowercase())
+        .filter(|market| !market.is_empty())
+        .collect();
+    markets.sort();
+    markets.dedup();
+    let runs: i64 = {
+        let conn = service
+            .database
+            .connection()
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        conn.query_row("SELECT COUNT(*) FROM screening_runs", [], |row| row.get(0))
+            .unwrap_or(0)
+    };
+    Ok(Json(json!({
+        "enabled": true,
+        "available": true,
+        "engine": "builtin",
+        "contract_version": "v1",
+        "version": env!("CARGO_PKG_VERSION"),
+        "strategy_count": infos.len(),
+        "supported_markets": markets,
+        "runs_persisted": runs,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct SourceHistoryQuery {
+    limit: Option<i64>,
+}
+
+fn source_from_error(error: &str) -> String {
+    let head = error.split(':').next().unwrap_or(error).trim();
+    let head = head
+        .strip_prefix("snapshot source fallback:")
+        .unwrap_or(head)
+        .trim();
+    let token: String = head
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+        .collect();
+    if token.is_empty() {
+        "unknown".to_owned()
+    } else {
+        token.to_ascii_lowercase()
+    }
+}
+
+async fn source_history(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<SourceHistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 100);
+    let runs = screening_core::list_runs(&service, limit).map_err(map_error)?;
+    let mut sources: std::collections::BTreeMap<String, Value> =
+        std::collections::BTreeMap::new();
+    let mut fallback_runs = 0usize;
+    let entry = |sources: &mut std::collections::BTreeMap<String, Value>, source: &str| {
+        sources
+            .entry(source.to_owned())
+            .or_insert_with(|| {
+                json!({
+                    "selected_runs": 0,
+                    "error_count": 0,
+                    "last_seen_at": null,
+                    "error_samples": [],
+                })
+            });
+    };
+    for run in &runs {
+        let selected_source = run
+            .snapshot_source
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        entry(&mut sources, &selected_source);
+        if let Some(item) = sources.get_mut(&selected_source) {
+            item["selected_runs"] = json!(item["selected_runs"].as_u64().unwrap_or(0) + 1);
+            if item["last_seen_at"].is_null() {
+                item["last_seen_at"] = json!(run.created_at);
+            }
+        }
+        let errors = run
+            .result
+            .as_ref()
+            .map(|result| result.source_errors.clone())
+            .unwrap_or_default();
+        if !errors.is_empty() {
+            fallback_runs += 1;
+        }
+        for error in errors {
+            let source = source_from_error(&error);
+            entry(&mut sources, &source);
+            if let Some(item) = sources.get_mut(&source) {
+                item["error_count"] = json!(item["error_count"].as_u64().unwrap_or(0) + 1);
+                if item["last_seen_at"].is_null() {
+                    item["last_seen_at"] = json!(run.created_at);
+                }
+                if let Some(samples) = item["error_samples"].as_array_mut() {
+                    if samples.len() < 5 && !samples.iter().any(|sample| sample == &json!(error)) {
+                        samples.push(json!(error));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Json(json!({
+        "enabled": true,
+        "runs_analyzed": runs.len(),
+        "fallback_runs": fallback_runs,
+        "sources": sources,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct HotspotQuery {
+    provider: Option<String>,
+    top: Option<i64>,
+    refresh: Option<bool>,
+    include_details: Option<bool>,
+}
+
+fn topic_tokens(raw: &str) -> Vec<String> {
+    raw.split([';', ',', '、', '|', '/'])
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn hotspot_rows(picks: &[Pick], top: usize) -> Vec<Value> {
+    let mut topics: std::collections::BTreeMap<String, (f64, Vec<Value>, std::collections::BTreeSet<String>)> =
+        std::collections::BTreeMap::new();
+    for pick in picks {
+        let mut names = topic_tokens(&pick.industry);
+        names.extend(topic_tokens(&pick.concepts));
+        let weight = pick
+            .board_heat_score
+            .or(pick.industry_heat_score)
+            .or(pick.concept_heat_score)
+            .unwrap_or(pick.final_score);
+        for topic in names {
+            let entry = topics.entry(topic.clone()).or_insert_with(|| {
+                (
+                    0.0,
+                    Vec::new(),
+                    std::collections::BTreeSet::new(),
+                )
+            });
+            entry.0 += weight.max(0.0);
+            if entry.2.insert(pick.code.clone()) {
+                entry.1.push(json!({
+                    "code": pick.code,
+                    "name": pick.name,
+                    "change_pct": pick.change_pct,
+                    "hot_stock_score": weight,
+                    "role": "成分股",
+                }));
+            }
+        }
+    }
+    let mut ranked: Vec<(String, f64, Vec<Value>, usize)> = topics
+        .into_iter()
+        .map(|(topic, (score, stocks, codes))| (topic, score, stocks, codes.len()))
+        .collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(top);
+    ranked
+        .into_iter()
+        .map(|(topic, score, stocks, count)| {
+            let leader = stocks.first().cloned().unwrap_or(Value::Null);
+            json!({
+                "topic": topic,
+                "name": topic,
+                "canonical_topic": topic,
+                "score": score,
+                "stock_count": count,
+                "stocks": stocks,
+                "leader_stocks": if leader.is_null() { json!([]) } else { json!([leader]) },
+            })
+        })
+        .collect()
+}
+
+fn recent_picks(service: &ScreeningService, limit: i64) -> Result<Vec<Pick>, ApiError> {
+    let runs = screening_core::list_runs(service, limit).map_err(map_error)?;
+    let mut picks = Vec::new();
+    for run in runs {
+        if let Some(result) = run.result {
+            picks.extend(result.picks);
+        }
+    }
+    Ok(picks)
+}
+
+async fn hotspots(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<HotspotQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let provider = query
+        .provider
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default();
+    let top = query.top.unwrap_or(12).clamp(1, 50) as usize;
+    let picks = recent_picks(&service, 50)?;
+    let hotspots = hotspot_rows(&picks, top);
+    let message = if hotspots.is_empty() {
+        "No cached Screening hotspot snapshot. Run a screening first to populate hotspots."
+            .to_owned()
+    } else {
+        format!("{} hotspot(s) derived from recent screening runs", hotspots.len())
+    };
+    Ok(Json(json!({
+        "enabled": true,
+        "provider": provider,
+        "provider_used": "screening-runs",
+        "fallback_used": false,
+        "cache_used": true,
+        "cached_at": null,
+        "source_errors": [],
+        "stale": false,
+        "stale_age_hours": null,
+        "hotspot_count": hotspots.len(),
+        "hotspots": hotspots,
+        "message": message,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct HotspotDetailQuery {
+    provider: Option<String>,
+    refresh: Option<bool>,
+    include_search: Option<bool>,
+}
+
+async fn hotspot_detail(
+    State(state): State<Arc<ApiState>>,
+    Path(topic): Path<String>,
+    Query(_query): Query<HotspotDetailQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let topic = topic.trim().trim_matches('/').trim().to_owned();
+    if topic.is_empty() {
+        return Err(ApiError::bad_request_code(
+            "screening_hotspot_topic_required",
+            "热点题材名称不能为空",
+        ));
+    }
+    let picks = recent_picks(&service, 50)?;
+    let needle = topic.to_ascii_lowercase();
+    let mut stocks = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for pick in &picks {
+        let matches = topic_tokens(&pick.industry)
+            .into_iter()
+            .chain(topic_tokens(&pick.concepts))
+            .any(|name| name.to_ascii_lowercase().contains(&needle) || needle.contains(&name.to_ascii_lowercase()));
+        if !matches || !seen.insert(pick.code.clone()) {
+            continue;
+        }
+        stocks.push(json!({
+            "code": pick.code,
+            "name": pick.name,
+            "industry": pick.industry,
+            "concepts": pick.concepts,
+            "change_pct": pick.change_pct,
+            "final_score": pick.final_score,
+            "board_heat_score": pick.board_heat_score,
+            "hot_stock_score": pick.board_heat_score.unwrap_or(pick.final_score),
+            "role": "成分股",
+        }));
+    }
+    let leader_stocks: Vec<Value> = stocks.iter().take(5).cloned().collect();
+    let stock_count = stocks.len();
+    Ok(Json(json!({
+        "topic": topic,
+        "name": topic,
+        "canonical_topic": topic,
+        "summary": if stock_count == 0 {
+            format!("No screening picks currently reference {topic}.")
+        } else {
+            format!("{stock_count} screening pick(s) reference {topic}.")
+        },
+        "route": [],
+        "stocks": stocks,
+        "leader_stocks": leader_stocks,
+        "stock_count": stock_count,
+        "source_errors": [],
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ScreenTaskBody {
+    market: Option<String>,
+    strategy: Option<String>,
+    max_results: Option<i64>,
+    variant_seed: Option<String>,
+    rows: Vec<Value>,
+}
+
+async fn start_screen_task(
+    State(state): State<Arc<ApiState>>,
+    Json(body): Json<ScreenTaskBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let service = service(&state)?;
+    let market = body
+        .market
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "cn".into());
+    let strategy = body
+        .strategy
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default_strategy(&market));
+    let max_results = body.max_results.unwrap_or(20).clamp(1, 100);
+    let request = ScreenRequest {
+        strategy: strategy.clone(),
+        market: market.clone(),
+        max_output: Some(max_results),
+        rows: body.rows,
+        selection_seed: body.variant_seed.unwrap_or_default(),
+        post_analyzers: Vec::new(),
+        risk_enabled: true,
+        portfolio_diversity_enabled: true,
+    };
+    let result = service.screen(&request).map_err(map_error)?;
+    let run_id = screening_core::persist_run(&service, &result).map_err(map_error)?;
+    let mut result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
+    if let Some(object) = result_value.as_object_mut() {
+        object.insert("run_id".into(), Value::String(run_id.clone()));
+    }
+    let task_id = uuid::Uuid::new_v4().simple().to_string();
+    let now = Utc::now().timestamp();
+    let payload = json!({
+        "task_id": task_id,
+        "trace_id": task_id,
+        "status": "completed",
+        "progress": 100,
+        "message": format!("选股已完成，共 {} 条候选", result.picks.len()),
+        "run_id": run_id,
+        "result": result_value,
+    });
+    {
+        let conn = service
+            .database
+            .connection()
+            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        conn.execute(
+            "INSERT INTO dsa_jobs(id, kind, state, attempts, payload, created_at, updated_at) \
+             VALUES (?1, 'screening_screen', 'completed', 1, ?2, ?3, ?3)",
+            rusqlite::params![task_id, payload.to_string(), now],
+        )
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "task_id": task_id,
+            "trace_id": task_id,
+            "status": "completed",
+            "message": payload["message"],
+            "strategy": strategy,
+            "market": market,
+            "max_results": max_results,
+            "run_id": run_id,
+        })),
+    ))
+}
+
+async fn screen_task_status(
+    State(state): State<Arc<ApiState>>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let conn = service
+        .database
+        .connection()
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM dsa_jobs WHERE id = ?1 AND kind = 'screening_screen'",
+            [&task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    let Some(payload) = payload else {
+        return Err(ApiError::not_found_code(
+            "screening_screen_task_not_found",
+            format!("选股任务 {task_id} 不存在或已过期"),
+        ));
+    };
+    let parsed: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    Ok(Json(json!({
+        "task_id": task_id,
+        "trace_id": parsed.get("trace_id").cloned().unwrap_or(Value::Null),
+        "status": parsed.get("status").cloned().unwrap_or(json!("completed")),
+        "progress": parsed.get("progress").cloned().unwrap_or(json!(100)),
+        "message": parsed.get("message").cloned().unwrap_or(Value::Null),
+        "error": null,
+        "result": parsed.get("result").cloned().unwrap_or(Value::Null),
+    })))
+}
+
+fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| ApiError::bad_request_code("screening_invalid_request", format!("invalid JSON body: {error}")))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct PromoteBody {
+    top_n: Option<i64>,
+}
+
+async fn promote_watchlist(
+    State(state): State<Arc<ApiState>>,
+    Path(run_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let request: PromoteBody = parse_optional_json(&body)?;
+    let top_n = request.top_n.unwrap_or(10).clamp(1, 30) as usize;
+    let run = screening_core::get_run(&service, &run_id)
+        .map_err(map_error)?
+        .ok_or_else(|| {
+            ApiError::not_found_code(
+                "screening_run_not_found",
+                format!("screening run not found: {run_id}"),
+            )
+        })?;
+    let picks = run
+        .result
+        .map(|result| result.picks)
+        .unwrap_or_default();
+    let mut watchlist = load_watchlist(&service.database);
+    let mut existing: std::collections::BTreeSet<String> = watchlist
+        .iter()
+        .map(|code| watchlist_match_key(code))
+        .collect();
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    for pick in picks.iter().take(top_n) {
+        let Ok(code) = validate_watchlist_code(&pick.code) else {
+            skipped.push(json!({"code": pick.code, "reason": "invalid_code"}));
+            continue;
+        };
+        if existing.insert(watchlist_match_key(&code)) {
+            watchlist.push(code.clone());
+            added.push(json!({"code": code, "name": pick.name}));
+        } else {
+            skipped.push(json!({"code": code, "reason": "already_present"}));
+        }
+    }
+    save_watchlist(&service.database, &watchlist)
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    Ok(Json(json!({
+        "run_id": run_id,
+        "top_n": top_n,
+        "added_count": added.len(),
+        "skipped_count": skipped.len(),
+        "added": added,
+        "skipped": skipped,
+        "watchlist_count": watchlist.len(),
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct AnalyzeTopBody {
+    top_n: Option<i64>,
+    report_type: Option<String>,
+}
+
+async fn analyze_top(
+    State(state): State<Arc<ApiState>>,
+    Path(run_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let request: AnalyzeTopBody = parse_optional_json(&body)?;
+    let top_n = request.top_n.unwrap_or(5).clamp(1, 10) as usize;
+    let report_type = request
+        .report_type
+        .unwrap_or_else(|| "detailed".to_owned());
+    if !matches!(report_type.as_str(), "simple" | "detailed" | "full" | "brief") {
+        return Err(ApiError::bad_request_code(
+            "screening_invalid_request",
+            "report_type must be simple, detailed, full or brief",
+        ));
+    }
+    let run = screening_core::get_run(&service, &run_id)
+        .map_err(map_error)?
+        .ok_or_else(|| {
+            ApiError::not_found_code(
+                "screening_run_not_found",
+                format!("screening run not found: {run_id}"),
+            )
+        })?;
+    let picks = run
+        .result
+        .map(|result| result.picks)
+        .unwrap_or_default();
+    let now = Utc::now().timestamp();
+    let mut analyzed = Vec::new();
+    let conn = service
+        .database
+        .connection()
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    for pick in picks.iter().take(top_n) {
+        let task_id = uuid::Uuid::new_v4().simple().to_string();
+        let payload = json!({
+            "task_id": task_id,
+            "stock_code": pick.code,
+            "stock_name": pick.name,
+            "report_type": report_type,
+            "run_id": run_id,
+            "query_source": "screening",
+        });
+        conn.execute(
+            "INSERT INTO dsa_jobs(id, kind, state, attempts, payload, created_at, updated_at) \
+             VALUES (?1, 'analysis', 'pending', 0, ?2, ?3, ?3)",
+            rusqlite::params![task_id, payload.to_string(), now],
+        )
+        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        analyzed.push(json!({
+            "code": pick.code,
+            "name": pick.name,
+            "task_id": task_id,
+            "status": "pending",
+        }));
+    }
+    Ok(Json(json!({
+        "run_id": run_id,
+        "top_n": top_n,
+        "report_type": report_type,
+        "requested": analyzed.len(),
+        "analyzed": analyzed,
+        "message": format!("已提交 {} 条分析任务", analyzed.len()),
+    })))
+}
+
 pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
+        .route("/api/v1/screening/status", get(status))
         .route("/api/v1/screening/strategies", get(strategies))
         .route("/api/v1/screening/screen/check", post(check))
         .route("/api/v1/screening/screen", post(screen))
+        .route("/api/v1/screening/screen/tasks", post(start_screen_task))
+        .route(
+            "/api/v1/screening/screen/tasks/{task_id}",
+            get(screen_task_status),
+        )
         .route("/api/v1/screening/history", get(history))
         .route("/api/v1/screening/history/{run_id}", get(history_detail))
+        .route("/api/v1/screening/source-history", get(source_history))
+        .route("/api/v1/screening/hotspots", get(hotspots))
+        .route("/api/v1/screening/hotspots/{*topic}", get(hotspot_detail))
+        .route(
+            "/api/v1/screening/runs/{run_id}/promote-watchlist",
+            post(promote_watchlist),
+        )
+        .route(
+            "/api/v1/screening/runs/{run_id}/analyze-top",
+            post(analyze_top),
+        )
 }
 
 #[cfg(test)]
@@ -368,5 +951,99 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(detail["strategy"], "dual_low");
         assert_eq!(detail["result"]["picks"][0]["code"], "600001");
+    }
+
+    #[tokio::test]
+    async fn screen_tasks_hotspots_promote_and_analyze_top() {
+        let state = state(true);
+        let (status, accepted) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/screen/tasks",
+            Some(json!({
+                "strategy": "dual_low", "market": "cn", "max_results": 2,
+                "rows": [{
+                    "code": "600001", "name": "A", "amount": 100000000, "price": 10,
+                    "total_mv": 10000000000u64, "pe_ratio": 8, "pb_ratio": 1,
+                    "change_pct": 1.5, "industry": "AI", "concepts": "chips, AI"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        let task_id = accepted["task_id"].as_str().unwrap().to_owned();
+        let run_id = accepted["run_id"].as_str().unwrap().to_owned();
+
+        let (status, task) = call(
+            state.clone(),
+            "GET",
+            &format!("/api/v1/screening/screen/tasks/{task_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        assert_eq!(task["status"], "completed");
+        assert_eq!(task["result"]["picks"][0]["code"], "600001");
+
+        let (status, hotspots) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/screening/hotspots",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{hotspots}");
+        assert!(hotspots["hotspot_count"].as_u64().unwrap() >= 1);
+
+        let (status, detail) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/screening/hotspots/ai/chips",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["stock_count"], 1);
+
+        let (status, promoted) = call(
+            state.clone(),
+            "POST",
+            &format!("/api/v1/screening/runs/{run_id}/promote-watchlist"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{promoted}");
+        assert_eq!(promoted["added_count"], 1);
+        assert_eq!(promoted["watchlist_count"], 1);
+
+        let (status, analyzed) = call(
+            state.clone(),
+            "POST",
+            &format!("/api/v1/screening/runs/{run_id}/analyze-top"),
+            Some(json!({"top_n": 1, "report_type": "detailed"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{analyzed}");
+        assert_eq!(analyzed["requested"], 1);
+
+        let (status, status_body) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/screening/status",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status_body["enabled"], true);
+
+        let (status, source_history) = call(
+            state,
+            "GET",
+            "/api/v1/screening/source-history",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(source_history["runs_analyzed"].as_u64().unwrap() >= 1);
     }
 }
