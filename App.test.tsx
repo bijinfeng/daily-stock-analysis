@@ -1720,3 +1720,373 @@ test("triggers gallery menu and toast feedback", async () => {
   await app.press("label:触发轻提示");
   await app.waitFor("示例提示已送达");
 });
+
+// ---------------------------------------------------------------------------
+// Token 用量（usage-core）
+// ---------------------------------------------------------------------------
+
+const usageSummary = {
+  period: "today",
+  from_date: "2026-12-30",
+  to_date: "2026-12-30",
+  total_calls: 5,
+  total_prompt_tokens: 1200,
+  total_completion_tokens: 800,
+  total_tokens: 2000,
+  by_call_type: [
+    { call_type: "analysis", calls: 3, prompt_tokens: 800, completion_tokens: 500, total_tokens: 1300 },
+  ],
+  by_model: [
+    {
+      model: "gpt-4o-mini",
+      calls: 5,
+      prompt_tokens: 1200,
+      completion_tokens: 800,
+      total_tokens: 2000,
+      max_total_tokens: 620,
+    },
+  ],
+};
+
+const usageDashboard = {
+  ...usageSummary,
+  recent_calls: [
+    {
+      id: 1,
+      called_at: "2026-12-30T10:15:00",
+      call_type: "analysis",
+      model: "gpt-4o-mini",
+      provider: "openai",
+      stock_code: "600519",
+      prompt_tokens: 300,
+      completion_tokens: 180,
+      total_tokens: 480,
+      latency_ms: 420,
+      status: "success",
+      error_code: null,
+    },
+  ],
+};
+
+function usageRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/v1/usage/summary?period=today`]: { body: usageSummary },
+    [`GET ${API}/api/v1/usage/dashboard?period=today&limit=20`]: { body: usageDashboard },
+    ...overrides,
+  };
+}
+
+test("loads usage summary, models and recent calls from the API", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: usageRoutes(),
+  });
+  await app.press("label:Token 用量");
+  await app.waitFor("gpt-4o-mini");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("2,000");
+  expect(text).toContain("1,200");
+  expect(text).toContain("800");
+  expect(text).toContain("1 个模型");
+  expect(text).toContain("analysis");
+  expect(text).toContain("480 Tokens");
+  expect(text).toContain("420 ms");
+  expect(text).toContain("2026-12-30 10:15:00");
+  expect(text).toContain("600519");
+});
+
+test("shows the usage empty state", async () => {
+  const emptySummary = {
+    ...usageSummary,
+    total_calls: 0,
+    total_prompt_tokens: 0,
+    total_completion_tokens: 0,
+    total_tokens: 0,
+    by_call_type: [],
+    by_model: [],
+  };
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: usageRoutes({
+      [`GET ${API}/api/v1/usage/summary?period=today`]: { body: emptySummary },
+      [`GET ${API}/api/v1/usage/dashboard?period=today&limit=20`]: {
+        body: { ...emptySummary, recent_calls: [] },
+      },
+    }),
+  });
+  await app.press("label:Token 用量");
+  await app.waitFor("暂无用量记录");
+  expect(app.texts()).toContain("暂无用量记录");
+});
+
+test("shows the disabled state when usage answers 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: usageRoutes({
+      [`GET ${API}/api/v1/usage/summary?period=today`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "usage-core plugin is disabled" },
+      },
+    }),
+  });
+  await app.press("label:Token 用量");
+  await app.waitFor("Token 用量不可用 · 该功能插件已禁用");
+  expect(app.texts().join(" ")).toContain("请确认 usage-core 插件已启用后重试");
+});
+
+// ---------------------------------------------------------------------------
+// 设置：通知渠道、LLM 与数据源、旧数据导入
+// ---------------------------------------------------------------------------
+
+function settingsBaseRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`GET ${API}/api/health`]: {
+      body: { status: "ok", timestamp: "2026-12-30T10:00:00Z", version: "0.1.0", uptime_seconds: 120 },
+    },
+    [`GET ${API}/api/auth/status`]: {
+      body: {
+        authEnabled: false,
+        loggedIn: false,
+        passwordSet: false,
+        passwordChangeable: false,
+        setupState: "no_password",
+      },
+    },
+    ...overrides,
+  };
+}
+
+test("lists notify channels and sends a test notification", async () => {
+  let posted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/notify/channels`]: {
+        body: {
+          channels: [
+            { id: "wecom", display_name: "企业微信机器人", configured: true },
+            { id: "email", display_name: null, configured: false },
+          ],
+        },
+      },
+      [`POST ${API}/api/v1/notify/test`]: (request: { body: string }) => {
+        posted = JSON.parse(request.body);
+        return {
+          body: {
+            delivered: true,
+            suppressed: null,
+            attempts: [
+              { channel: "wecom", success: true, error_code: null, retryable: false, attempts: 1, diagnostics: null },
+            ],
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[通知渠道]");
+  await app.waitFor("企业微信机器人");
+  const listText = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(listText).toContain("已配置");
+  expect(listText).toContain("未配置");
+  expect(listText).toContain("email");
+  await app.press("label:发送测试 wecom");
+  await app.waitFor("wecom · 测试通知已投递");
+  expect(app.texts().join(" ")).toContain("wecom · 已投递");
+  const body = posted as Record<string, unknown> | null;
+  expect(body?.channel).toBe("wecom");
+  expect(typeof body?.title).toBe("string");
+});
+
+test("shows the disabled notify state on 503", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/notify/channels`]: {
+        status: 503,
+        body: { error: "service_unavailable", message: "notify-core plugin is disabled" },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[通知渠道]");
+  await app.waitFor("通知渠道不可用 · 该功能插件已禁用");
+});
+
+test("shows LLM models, agent status and market plugin states", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/agent/status`]: {
+        body: {
+          backend: "llm-core",
+          available: true,
+          experimental: false,
+          version: "0.1.0",
+          error_code: null,
+          message: "1 provider(s) ready",
+        },
+      },
+      [`GET ${API}/api/v1/agent/models`]: {
+        body: {
+          models: [
+            {
+              deployment_id: "openai:gpt-4o-mini",
+              model: "gpt-4o-mini",
+              provider: "openai",
+              source: "openai",
+              api_base: "https://api.openai.com/v1",
+              is_primary: true,
+              is_fallback: false,
+            },
+          ],
+        },
+      },
+      [`GET ${API}/api/v1/plugins`]: {
+        body: {
+          statuses: [
+            {
+              id: "market.tencent",
+              name: "腾讯行情",
+              version: "0.1.0",
+              state: "running",
+              enabled: true,
+              capabilities: [],
+              requires: [],
+              provides: ["market.provider"],
+              providers: ["quote", "history"],
+            },
+            {
+              id: "llm-core",
+              name: "LLM Core",
+              version: "0.1.0",
+              state: "running",
+              enabled: true,
+              capabilities: [],
+              requires: [],
+              provides: ["llm.service"],
+            },
+          ],
+          startup_order: [],
+        },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[LLM 与数据源]");
+  await app.waitFor("gpt-4o-mini");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("llm-core");
+  expect(text).toContain("可用");
+  expect(text).toContain("1 provider(s) ready");
+  expect(text).toContain("主模型");
+  expect(text).toContain("openai:gpt-4o-mini");
+  expect(text).toContain("腾讯行情");
+  expect(text).toContain("运行中");
+  expect(text).toContain("quote");
+  expect(text).not.toContain("LLM Core");
+});
+
+test("runs the legacy import wizard: scan, validate, apply", async () => {
+  let validateBody: Record<string, unknown> | null = null;
+  let applyBody: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/system/config/legacy-import/scan?path=legacy`]: {
+        body: {
+          source_path: "/home/user/.daily_stock_analysis",
+          exists: true,
+          items: [
+            {
+              kind: "env",
+              path: "/home/user/.daily_stock_analysis/.env",
+              found: true,
+              summary: "检测到 12 项配置",
+              details: ["LLM_PROVIDER=openai", "SCHEDULER_ENABLED=true"],
+            },
+            {
+              kind: "database",
+              path: "/home/user/.daily_stock_analysis/stock_analysis.db",
+              found: false,
+              summary: "未找到 SQLite 数据库",
+            },
+          ],
+        },
+      },
+      [`POST ${API}/api/v1/system/config/legacy-import/validate`]: (request: { body: string }) => {
+        validateBody = JSON.parse(request.body);
+        return {
+          body: {
+            valid: true,
+            issues: [],
+            will_import: { watchlist: 3, llm_provider: "openai", settings: true },
+          },
+        };
+      },
+      [`POST ${API}/api/v1/system/config/legacy-import/apply`]: (request: { body: string }) => {
+        applyBody = JSON.parse(request.body);
+        return {
+          body: {
+            imported: { watchlist: 3, settings: 4 },
+            skipped: ["oauth"],
+            backup_path: "/tmp/backup-20261230",
+          },
+        };
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[旧数据导入]");
+  await app.waitFor("旧版工作区路径");
+  await app.type("label:旧版工作区路径", "legacy");
+  await app.press("label:扫描旧数据");
+  await app.waitFor("检测到 12 项配置");
+  let text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("已发现");
+  expect(text).toContain("LLM_PROVIDER=openai");
+  expect(text).toContain("未找到 SQLite 数据库");
+
+  await app.press("label:校验旧数据导入");
+  await app.waitFor("可以导入");
+  text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("watchlist");
+  expect(text).toContain("openai");
+  const validate = validateBody as Record<string, unknown> | null;
+  expect(validate?.path).toBe("legacy");
+
+  await app.press("label:确认导入旧数据");
+  await app.waitFor("旧数据导入完成");
+  text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("/tmp/backup-20261230");
+  expect(text).toContain("oauth");
+  const apply = applyBody as Record<string, unknown> | null;
+  expect(apply?.path).toBe("legacy");
+  expect(apply?.confirm).toBe(true);
+});
+
+test("shows legacy import scan errors inline", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/system/config/legacy-import/scan`]: {
+        status: 404,
+        body: { error: "not_found", message: "legacy import endpoint is not available" },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[旧数据导入]");
+  await app.waitFor("旧版工作区路径");
+  await app.press("label:扫描旧数据");
+  await app.waitFor("扫描失败");
+  expect(app.texts().join(" ")).toContain("legacy import endpoint is not available");
+});

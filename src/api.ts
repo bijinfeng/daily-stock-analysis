@@ -222,6 +222,7 @@ export interface PluginStatus {
   capabilities: string[];
   requires: string[];
   provides: string[];
+  providers?: string[];
 }
 
 export interface HostReport {
@@ -1572,6 +1573,216 @@ export async function streamRun(
       // Already released or cancelled.
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Token 用量（usage-core）
+// ---------------------------------------------------------------------------
+
+export type UsagePeriod = "today" | "month" | "all";
+
+export interface UsageCallTypeRow {
+  call_type: string;
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
+export interface UsageModelRow {
+  model: string;
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  max_total_tokens: number;
+}
+
+export interface UsageSummary {
+  period: string;
+  from_date: string;
+  to_date: string;
+  total_calls: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  by_call_type: UsageCallTypeRow[];
+  by_model: UsageModelRow[];
+}
+
+export interface UsageRecord {
+  id: number | string;
+  called_at: string;
+  call_type: string;
+  model: string;
+  provider?: string | null;
+  stock_code?: string | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  latency_ms: number | null;
+  status: string;
+  error_code?: string | null;
+}
+
+export interface UsageDashboard extends UsageSummary {
+  recent_calls: UsageRecord[];
+}
+
+export function fetchUsageSummary(
+  period: UsagePeriod = "month",
+  signal?: AbortSignal,
+): Promise<UsageSummary> {
+  return getJson<UsageSummary>(`/api/v1/usage/summary${query({ period })}`, signal);
+}
+
+export function fetchUsageDashboard(
+  period: UsagePeriod = "month",
+  limit = 50,
+  signal?: AbortSignal,
+): Promise<UsageDashboard> {
+  return getJson<UsageDashboard>(
+    `/api/v1/usage/dashboard${query({ period, limit })}`,
+    signal,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 通知渠道（notify-core）
+// ---------------------------------------------------------------------------
+
+export interface NotifyChannelInfo {
+  id: string;
+  display_name?: string | null;
+  configured: boolean;
+}
+
+export function fetchNotifyChannels(
+  signal?: AbortSignal,
+): Promise<{ channels: NotifyChannelInfo[] }> {
+  return getJson<{ channels: NotifyChannelInfo[] }>("/api/v1/notify/channels", signal);
+}
+
+export interface NotifyAttempt {
+  channel: string;
+  success: boolean;
+  error_code?: string | null;
+  retryable?: boolean;
+  attempts?: number;
+  diagnostics?: string | null;
+}
+
+export interface NotifyTestResult {
+  delivered?: boolean;
+  suppressed?: string | null;
+  attempts?: NotifyAttempt[];
+  [key: string]: unknown;
+}
+
+export function testNotifyChannel(input: {
+  channel: string;
+  title?: string;
+  content?: string;
+}): Promise<NotifyTestResult> {
+  return postJson<NotifyTestResult>("/api/v1/notify/test", {
+    channel: input.channel,
+    ...(input.title ? { title: input.title } : {}),
+    ...(input.content ? { content: input.content } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// LLM 模型（llm-core）
+// ---------------------------------------------------------------------------
+
+export interface AgentModel {
+  deployment_id: string;
+  model: string;
+  provider: string;
+  source: string;
+  api_base?: string | null;
+  deployment_name?: string | null;
+  is_primary?: boolean;
+  is_fallback?: boolean;
+}
+
+export function fetchAgentModels(
+  signal?: AbortSignal,
+): Promise<{ models: AgentModel[] }> {
+  return getJson<{ models: AgentModel[] }>("/api/v1/agent/models", signal);
+}
+
+// ---------------------------------------------------------------------------
+// 旧数据导入（system config）
+// ---------------------------------------------------------------------------
+
+export type LegacyImportKind = "env" | "database" | "strategies" | "oauth";
+
+export interface LegacyImportItem {
+  kind: LegacyImportKind | string;
+  path: string;
+  found: boolean;
+  summary: string;
+  details?: string[];
+}
+
+export interface LegacyImportScan {
+  source_path: string;
+  exists: boolean;
+  items: LegacyImportItem[];
+}
+
+export interface LegacyImportValidateResult {
+  valid: boolean;
+  issues: string[];
+  will_import: Record<string, unknown>;
+}
+
+export interface LegacyImportApplyResult {
+  imported: Record<string, unknown>;
+  skipped: string[];
+  backup_path: string;
+}
+
+export function scanLegacyImport(
+  path?: string,
+  signal?: AbortSignal,
+): Promise<LegacyImportScan> {
+  const trimmed = path?.trim();
+  return getJson<LegacyImportScan>(
+    `/api/v1/system/config/legacy-import/scan${query({ path: trimmed })}`,
+    signal,
+  );
+}
+
+export function validateLegacyImport(input: {
+  path?: string;
+  kinds?: string[];
+}): Promise<LegacyImportValidateResult> {
+  const path = input.path?.trim();
+  return postJson<LegacyImportValidateResult>(
+    "/api/v1/system/config/legacy-import/validate",
+    {
+      ...(path ? { path } : {}),
+      ...(input.kinds && input.kinds.length ? { kinds: input.kinds } : {}),
+    },
+  );
+}
+
+export function applyLegacyImport(input: {
+  path?: string;
+  kinds?: string[];
+  confirm: true;
+}): Promise<LegacyImportApplyResult> {
+  const path = input.path?.trim();
+  return postJson<LegacyImportApplyResult>(
+    "/api/v1/system/config/legacy-import/apply",
+    {
+      ...(path ? { path } : {}),
+      ...(input.kinds && input.kinds.length ? { kinds: input.kinds } : {}),
+      confirm: true,
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------
