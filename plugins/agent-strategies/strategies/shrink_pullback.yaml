@@ -1,0 +1,28 @@
+# Agent strategy pack: shrink_pullback
+name: shrink_pullback
+display_name: "缩量回调"
+description: "上升趋势中放量上涨后缩量回踩均线支撑，捕捉二次上车机会。"
+version: "1.0"
+category: trend
+tags: ["pullback", "volume", "trend"]
+indicators:
+  - "MA10"
+  - "MA20"
+  - "VOL"
+  - "VOL_MA5"
+  - "MACD"
+entry_conditions:
+  - "前期放量上涨且 MA20 保持向上"
+  - "回调期间成交量萎缩至上涨段均量的 60% 以下"
+  - "价格回踩 MA10 或 MA20 获得支撑并收出止跌信号"
+exit_conditions:
+  - "放量跌破 MA20"
+  - "回调超过 8 个交易日仍无止跌"
+  - "反弹未能突破前高并再次放量下跌"
+risk:
+  stop_loss_pct: 5.0
+  take_profit_pct: 15.0
+  position_pct: 30
+  max_holding_days: 25
+analysis_prompt: |
+  判断回调性质与缩量程度，核对均线支撑与前期上涨结构，确认是否为健康洗盘并给出入场确认与止损条件。

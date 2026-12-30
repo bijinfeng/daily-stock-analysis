@@ -1,0 +1,28 @@
+# Agent strategy pack: expectation_repricing
+name: expectation_repricing
+display_name: "预期重定价"
+description: "捕捉盈利预期上修、估值体系切换或悲观预期修复带来的重定价机会。"
+version: "1.0"
+category: fundamental
+tags: ["repricing", "valuation", "expectation"]
+indicators:
+  - "盈利预测调整"
+  - "PE/PB 分位"
+  - "机构评级变化"
+  - "目标价"
+  - "成交量"
+entry_conditions:
+  - "盈利预测连续上调或出现超预期财报"
+  - "估值处于历史低分位且基本面边际改善"
+  - "机构关注度提升并伴随放量突破"
+exit_conditions:
+  - "估值修复至历史中高位且预期充分反映"
+  - "盈利预测重新下调"
+  - "关键逻辑证伪或放量滞涨"
+risk:
+  stop_loss_pct: 8.0
+  take_profit_pct: 25.0
+  position_pct: 30
+  max_holding_days: 60
+analysis_prompt: |
+  识别市场当前对标的的预期锚与定价假设，分析预期上修或修复的触发因素，评估重定价空间与证伪条件。

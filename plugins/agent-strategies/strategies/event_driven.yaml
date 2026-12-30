@@ -1,0 +1,28 @@
+# Agent strategy pack: event_driven
+name: event_driven
+display_name: "事件驱动"
+description: "基于公告、财报、政策与行业事件评估短期催化与预期差。"
+version: "1.0"
+category: event
+tags: ["event", "catalyst", "announcement"]
+indicators:
+  - "公告文本"
+  - "业绩预告"
+  - "政策关键词"
+  - "成交量"
+  - "跳空缺口"
+entry_conditions:
+  - "出现实质性利好事件且未被市场充分定价"
+  - "事件后首日放量上涨且不回补跳空缺口"
+  - "基本面事件与行业景气度方向一致"
+exit_conditions:
+  - "利好兑现后放量长上影或高开低走"
+  - "事件进展不及预期或被证伪"
+  - "缺口回补且跌破事件启动日低点"
+risk:
+  stop_loss_pct: 6.0
+  take_profit_pct: 15.0
+  position_pct: 25
+  max_holding_days: 20
+analysis_prompt: |
+  提取近期重要事件与公告要点，评估事件对业绩和估值的影响路径、市场预期差及兑现节奏，给出事件驱动的参与条件与风险点。

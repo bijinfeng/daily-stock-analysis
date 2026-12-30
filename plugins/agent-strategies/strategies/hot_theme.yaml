@@ -1,0 +1,28 @@
+# Agent strategy pack: hot_theme
+name: hot_theme
+display_name: "热点题材"
+description: "围绕市场主线题材与资金聚焦方向，捕捉题材发酵期的强势标的。"
+version: "1.0"
+category: sentiment
+tags: ["theme", "hot_money", "sentiment"]
+indicators:
+  - "板块涨幅"
+  - "主力净流入"
+  - "涨停家数"
+  - "换手率"
+  - "量比"
+entry_conditions:
+  - "所属题材位列当日涨幅与资金流入前列"
+  - "板块内涨停家数增加且龙头封板稳定"
+  - "个股换手率与量比同步放大"
+exit_conditions:
+  - "题材板块出现明显分歧、炸板率上升"
+  - "个股放量滞涨或跌破 5 日线"
+  - "资金连续两日净流出"
+risk:
+  stop_loss_pct: 5.0
+  take_profit_pct: 12.0
+  position_pct: 20
+  max_holding_days: 10
+analysis_prompt: |
+  梳理当日市场热点题材与资金流向，判断标的在题材中的位置，区分核心龙头与跟风品种，说明持续性依据与退潮风险。

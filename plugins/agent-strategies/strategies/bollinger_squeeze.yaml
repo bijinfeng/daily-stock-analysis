@@ -1,0 +1,28 @@
+# Agent strategy pack: bollinger_squeeze
+name: bollinger_squeeze
+display_name: "布林带收口"
+description: "布林带带宽收窄至低位后放量突破，捕捉波动率扩张行情。"
+version: "1.0"
+category: volatility
+tags: ["bollinger", "squeeze", "breakout"]
+indicators:
+  - "BOLL(20,2)"
+  - "布林带宽"
+  - "ATR"
+  - "VOL"
+  - "成交量均值"
+entry_conditions:
+  - "布林带宽处于近 60 日低位 20% 分位以内"
+  - "收盘价放量突破布林上轨"
+  - "突破日成交量大于 20 日均量 1.8 倍"
+exit_conditions:
+  - "收盘价跌回布林中轨下方"
+  - "带宽快速扩张后价格滞涨"
+  - "突破后 3 日内未能站稳上轨"
+risk:
+  stop_loss_pct: 5.0
+  take_profit_pct: 15.0
+  position_pct: 25
+  max_holding_days: 25
+analysis_prompt: |
+  评估布林带收口形态的持续性与突破方向，结合量能与波动率判断突破有效性，给出上下轨关键价位与失败信号。

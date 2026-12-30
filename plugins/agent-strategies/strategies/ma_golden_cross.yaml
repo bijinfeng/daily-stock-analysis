@@ -1,0 +1,31 @@
+# Agent strategy pack: ma_golden_cross
+name: ma_golden_cross
+display_name: "均线金叉"
+description: "短期均线上穿中长期均线形成金叉，配合量能放大确认趋势反转或加速。"
+version: "1.0"
+category: trend
+tags: ["ma", "golden_cross", "trend_following"]
+indicators:
+  - "MA5"
+  - "MA10"
+  - "MA20"
+  - "MA60"
+  - "VOL"
+  - "VOL_MA5"
+  - "MACD"
+entry_conditions:
+  - "MA5 上穿 MA10 且 MA10 上穿 MA20，形成多头排列"
+  - "金叉当日收盘价站上 MA20 且涨幅在 1% 至 7% 之间"
+  - "成交量大于 5 日均量的 1.5 倍"
+  - "MACD 柱由负转正或绿柱持续缩短"
+exit_conditions:
+  - "MA5 下穿 MA10 形成死叉"
+  - "收盘价跌破 MA20 且次日未能收回"
+  - "MACD 高位死叉且量能萎缩"
+risk:
+  stop_loss_pct: 5.0
+  take_profit_pct: 15.0
+  position_pct: 30
+  max_holding_days: 30
+analysis_prompt: |
+  分析标的均线系统的金叉结构，确认 MA5/MA10/MA20 的排列、金叉发生位置与量能配合，给出是否处于有效金叉启动阶段的结论，并标注关键支撑位与失效条件。

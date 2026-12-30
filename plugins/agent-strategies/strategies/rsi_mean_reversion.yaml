@@ -1,0 +1,28 @@
+# Agent strategy pack: rsi_mean_reversion
+name: rsi_mean_reversion
+display_name: "RSI 均值回归"
+description: "利用 RSI 超卖与背离信号捕捉短期过度下跌后的均值回归反弹。"
+version: "1.0"
+category: reversal
+tags: ["rsi", "mean_reversion", "oversold"]
+indicators:
+  - "RSI(14)"
+  - "RSI(6)"
+  - "BOLL"
+  - "MA20"
+  - "VOL"
+entry_conditions:
+  - "RSI(14) 低于 30 或 RSI(6) 低于 20"
+  - "价格偏离 MA20 超过 2 个标准差或触及布林下轨"
+  - "出现止跌阳线或底分型确认"
+exit_conditions:
+  - "RSI 回升至 55 至 65 区间"
+  - "价格回归 MA20 附近"
+  - "止损：跌破入场低点 4%"
+risk:
+  stop_loss_pct: 4.0
+  take_profit_pct: 10.0
+  position_pct: 20
+  max_holding_days: 12
+analysis_prompt: |
+  评估标的超卖程度与均值回归空间，结合 RSI、布林带与止跌K线判断反弹概率，区分超卖反弹与趋势性下跌。

@@ -1,0 +1,28 @@
+# Agent strategy pack: box_oscillation
+name: box_oscillation
+display_name: "箱体震荡"
+description: "价格在明确箱体内反复波动时进行高抛低吸的区间交易策略。"
+version: "1.0"
+category: range
+tags: ["range", "box", "mean_reversion"]
+indicators:
+  - "箱体上下沿"
+  - "支撑阻力"
+  - "RSI"
+  - "BOLL"
+  - "成交量"
+entry_conditions:
+  - "近 40 日价格至少两次触及箱体下沿并获得支撑"
+  - "箱体振幅在 10% 至 25% 之间"
+  - "价格回落至箱体下沿附近且量能萎缩"
+exit_conditions:
+  - "价格接近箱体上沿或涨幅达到箱体高度 70%"
+  - "放量跌破箱体下沿则止损"
+  - "放量突破箱体上沿则按突破策略处理"
+risk:
+  stop_loss_pct: 4.0
+  take_profit_pct: 10.0
+  position_pct: 20
+  max_holding_days: 20
+analysis_prompt: |
+  识别标的箱体区间与上下沿有效性，评估当前价格在箱体中的位置、量能特征及突破/跌破风险，给出区间交易计划。

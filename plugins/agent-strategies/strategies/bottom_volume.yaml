@@ -1,0 +1,28 @@
+# Agent strategy pack: bottom_volume
+name: bottom_volume
+display_name: "底部放量"
+description: "长期下跌或横盘底部出现明显放量企稳，捕捉资金进场与底部反转。"
+version: "1.0"
+category: reversal
+tags: ["bottom", "volume", "reversal"]
+indicators:
+  - "VOL"
+  - "VOL_MA20"
+  - "MACD"
+  - "RSI"
+  - "价格位置"
+entry_conditions:
+  - "股价处于近一年低位区间且跌幅已充分"
+  - "底部出现放量阳线，量能大于 20 日均量 2 倍"
+  - "MACD 底背离或金叉，RSI 从超卖区回升"
+exit_conditions:
+  - "放量后连续缩量下跌并跌破放量日低点"
+  - "反弹至前期密集成交区放量滞涨"
+  - "MACD 再次死叉且创新低"
+risk:
+  stop_loss_pct: 6.0
+  take_profit_pct: 18.0
+  position_pct: 20
+  max_holding_days: 40
+analysis_prompt: |
+  判断标的所处底部位置与放量性质，区分资金建仓与出货，结合技术指标确认反转信号的有效性及失效价位。

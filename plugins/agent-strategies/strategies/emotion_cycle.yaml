@@ -1,0 +1,28 @@
+# Agent strategy pack: emotion_cycle
+name: emotion_cycle
+display_name: "情绪周期"
+description: "根据涨停家数、连板高度、炸板率与赚钱效应判断市场情绪周期位置。"
+version: "1.0"
+category: sentiment
+tags: ["sentiment", "cycle", "market_breadth"]
+indicators:
+  - "涨停家数"
+  - "跌停家数"
+  - "连板高度"
+  - "炸板率"
+  - "昨日涨停溢价"
+entry_conditions:
+  - "情绪处于冰点后的修复初期，涨停家数回升"
+  - "昨日涨停溢价转正且炸板率下降"
+  - "空间板打开高度并带动梯队"
+exit_conditions:
+  - "情绪进入高潮后炸板率快速上升"
+  - "高位股大面积亏钱效应出现"
+  - "跌停家数显著增加"
+risk:
+  stop_loss_pct: 5.0
+  take_profit_pct: 12.0
+  position_pct: 20
+  max_holding_days: 10
+analysis_prompt: |
+  统计并解读当前市场情绪指标，定位情绪周期阶段，判断适合进攻或防守，给出仓位建议与转折观察信号。

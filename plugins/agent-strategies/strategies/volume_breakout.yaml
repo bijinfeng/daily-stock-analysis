@@ -1,0 +1,30 @@
+# Agent strategy pack: volume_breakout
+name: volume_breakout
+display_name: "放量突破"
+description: "成交量显著放大并突破关键阻力位，趋势启动信号。"
+version: "1.0"
+category: breakout
+tags: ["volume", "breakout", "momentum"]
+indicators:
+  - "VOL"
+  - "VOL_MA20"
+  - "MA20"
+  - "20 日高点"
+  - "换手率"
+  - "量比"
+entry_conditions:
+  - "成交量大于 20 日均量 2 倍且量比大于 2"
+  - "收盘价突破近 20 日高点或重要阻力位"
+  - "价格站稳 MA20 上方，涨幅在 2% 至 9% 之间"
+  - "突破前存在至少 8 个交易日的横盘整理"
+exit_conditions:
+  - "收盘价跌回突破位下方"
+  - "放量滞涨或出现长上影"
+  - "跌破 MA20 或突破日低点"
+risk:
+  stop_loss_pct: 5.0
+  take_profit_pct: 15.0
+  position_pct: 30
+  max_holding_days: 25
+analysis_prompt: |
+  评估放量突破的有效性：核对量比、换手、突破位置与前期整理形态，判断资金介入真实性及假突破风险。

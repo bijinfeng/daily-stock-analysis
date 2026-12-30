@@ -1,0 +1,27 @@
+# Agent strategy pack: wave_theory
+name: wave_theory
+display_name: "波浪理论"
+description: "依据艾略特波浪的推动浪与调整浪结构判断所处浪级和潜在转折点。"
+version: "1.0"
+category: technical
+tags: ["elliott", "wave", "cycle"]
+indicators:
+  - "波段高低点"
+  - "斐波那契回撤"
+  - "成交量"
+  - "MACD"
+entry_conditions:
+  - "识别第 2 浪回撤不破第 1 浪起点并出现企稳"
+  - "第 4 浪回撤不进入第 1 浪价格区间"
+  - "第 5 浪启动前量价配合良好"
+exit_conditions:
+  - "第 5 浪出现量价背离或延长浪结束信号"
+  - "ABC 调整浪跌破关键斐波那契 0.618 支撑"
+  - "浪型结构被证伪"
+risk:
+  stop_loss_pct: 7.0
+  take_profit_pct: 20.0
+  position_pct: 20
+  max_holding_days: 45
+analysis_prompt: |
+  对标的进行波浪计数，明确当前浪级与位置，列出推动浪/调整浪的关键价位和斐波那契比例，说明计数失效的替代情景。

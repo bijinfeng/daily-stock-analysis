@@ -301,6 +301,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "bot-dingtalk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dsa-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "bot-discord"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dsa-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "bot-feishu-stream"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dsa-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "bot-wecom-aibot"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dsa-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -763,6 +803,7 @@ dependencies = [
  "notify-telegram",
  "notify-wechat",
  "notify-wecom",
+ "notify-wecom-aibot",
  "portfolio-core",
  "rand 0.8.8",
  "screening-core",
@@ -2802,6 +2843,18 @@ dependencies = [
 
 [[package]]
 name = "notify-wecom"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "notify-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "notify-wecom-aibot"
 version = "0.1.0"
 dependencies = [
  "async-trait",

@@ -1,0 +1,29 @@
+# Agent strategy pack: bull_trend
+name: bull_trend
+display_name: "多头趋势"
+description: "均线多头排列、价格站稳中期均线且趋势强度指标走强的顺势策略。"
+version: "1.0"
+category: trend
+tags: ["trend", "momentum", "ma"]
+indicators:
+  - "MA5"
+  - "MA10"
+  - "MA20"
+  - "MA60"
+  - "ADX"
+  - "MACD"
+entry_conditions:
+  - "MA5 > MA10 > MA20 > MA60 且均线向上发散"
+  - "收盘价位于 MA20 上方且回踩不破"
+  - "ADX 大于 25 且 +DI 高于 -DI"
+exit_conditions:
+  - "收盘价跌破 MA20 连续两个交易日"
+  - "MA10 下穿 MA20"
+  - "ADX 高位拐头且价格创新高失败"
+risk:
+  stop_loss_pct: 6.0
+  take_profit_pct: 20.0
+  position_pct: 35
+  max_holding_days: 60
+analysis_prompt: |
+  评估标的趋势阶段与均线结构，判断多头排列是否健康，给出趋势延续的关键条件与转弱信号。

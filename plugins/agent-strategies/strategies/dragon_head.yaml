@@ -1,0 +1,28 @@
+# Agent strategy pack: dragon_head
+name: dragon_head
+display_name: "龙头股"
+description: "聚焦题材主线中的辨识度龙头，捕捉首板、连板与分歧转一致机会。"
+version: "1.0"
+category: sentiment
+tags: ["dragon_head", "limit_up", "sentiment"]
+indicators:
+  - "涨停板"
+  - "连板高度"
+  - "封单额"
+  - "换手率"
+  - "板块地位"
+entry_conditions:
+  - "标的为题材内率先涨停且辨识度最高的龙头"
+  - "首板或二板放量换手充分，封单稳定"
+  - "市场情绪周期处于启动或发酵阶段"
+exit_conditions:
+  - "高位放量炸板或封单急剧减少"
+  - "连板失败且次日低开低走"
+  - "板块跟风股大面积退潮"
+risk:
+  stop_loss_pct: 7.0
+  take_profit_pct: 20.0
+  position_pct: 15
+  max_holding_days: 7
+analysis_prompt: |
+  评估标的在题材与市场情绪中的龙头地位、板数与封单质量，判断当前处于启动/发酵/高潮/退潮哪一阶段，给出接力条件与风险。

@@ -1,0 +1,27 @@
+# Agent strategy pack: turtle_donchian
+name: turtle_donchian
+display_name: "海龟唐奇安通道"
+description: "以唐奇安通道突破 20 日高点入场、跌破 10 日低点离场的趋势跟踪策略。"
+version: "1.0"
+category: trend
+tags: ["donchian", "breakout", "turtle"]
+indicators:
+  - "唐奇安通道(20)"
+  - "唐奇安通道(10)"
+  - "ATR(14)"
+  - "VOL"
+entry_conditions:
+  - "收盘价突破 20 日唐奇安通道上轨"
+  - "突破日成交量高于 20 日均量"
+  - "ATR 用于确定仓位与止损距离"
+exit_conditions:
+  - "收盘价跌破 10 日唐奇安通道下轨"
+  - "价格跌破入场价 2 倍 ATR 止损"
+  - "趋势强度明显减弱"
+risk:
+  stop_loss_pct: 7.0
+  take_profit_pct: 25.0
+  position_pct: 25
+  max_holding_days: 60
+analysis_prompt: |
+  按海龟交易法则评估通道突破信号，计算 ATR 与仓位单位，给出入场价、2ATR 止损位及 10 日低点离场条件。

@@ -1,0 +1,30 @@
+# Agent strategy pack: vcp_breakout
+name: vcp_breakout
+display_name: "VCP 波动收缩突破"
+description: "波动率逐级收缩、成交量递减后的放量突破，捕捉主升浪启动点。"
+version: "1.0"
+category: breakout
+tags: ["vcp", "volatility_contraction", "breakout"]
+indicators:
+  - "ATR"
+  - "价格振幅"
+  - "VOL"
+  - "MA20"
+  - "MA50"
+  - "枢轴点"
+entry_conditions:
+  - "出现 2 至 3 次逐级收窄的回调，振幅依次减小"
+  - "回调期间成交量持续萎缩"
+  - "放量突破枢轴点且收盘接近当日高点"
+  - "价格位于 MA20 与 MA50 上方"
+exit_conditions:
+  - "跌破最后一次收缩的低点"
+  - "突破后成交量无法维持并跌回枢轴点下方"
+  - "跌破 MA20 且 3 日内未收回"
+risk:
+  stop_loss_pct: 6.0
+  take_profit_pct: 20.0
+  position_pct: 30
+  max_holding_days: 40
+analysis_prompt: |
+  识别 VCP 形态的收缩次数、振幅与量能递减特征，确定枢轴点与突破确认条件，评估形态失败的关键价位。

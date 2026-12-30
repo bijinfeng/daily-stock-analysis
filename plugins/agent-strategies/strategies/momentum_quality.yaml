@@ -1,0 +1,30 @@
+# Agent strategy pack: momentum_quality
+name: momentum_quality
+display_name: "动量质量"
+description: "结合价格动量与盈利质量，筛选趋势稳健、回撤可控的优质动量股。"
+version: "1.0"
+category: momentum
+tags: ["momentum", "quality", "factor"]
+indicators:
+  - "20/60 日涨幅"
+  - "夏普比率"
+  - "最大回撤"
+  - "ROE"
+  - "盈利稳定性"
+  - "换手率"
+entry_conditions:
+  - "近 60 日涨幅位于全市场前 20%"
+  - "动量期间最大回撤小于 15%，波动率可控"
+  - "ROE 与盈利增速稳定，非纯题材炒作"
+  - "价格位于 MA60 上方"
+exit_conditions:
+  - "动量排名跌出前 40%"
+  - "回撤超过 15% 或跌破 MA60"
+  - "盈利质量指标恶化"
+risk:
+  stop_loss_pct: 8.0
+  take_profit_pct: 25.0
+  position_pct: 30
+  max_holding_days: 60
+analysis_prompt: |
+  评估标的的动量强度与质量属性，核对涨幅、波动、回撤及基本面稳定性，判断动量是否可持续及拥挤度风险。

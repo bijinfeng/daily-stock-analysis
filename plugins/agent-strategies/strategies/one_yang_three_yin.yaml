@@ -1,0 +1,29 @@
+# Agent strategy pack: one_yang_three_yin
+name: one_yang_three_yin
+display_name: "一阳三阴"
+description: "放量阳线后连续三日缩量小幅回调不破阳线实体，属于洗盘再启动形态。"
+version: "1.0"
+category: pattern
+tags: ["candlestick", "pullback", "pattern"]
+indicators:
+  - "K 线形态"
+  - "VOL"
+  - "MA5"
+  - "MA10"
+  - "MA20"
+entry_conditions:
+  - "出现一根涨幅大于 3% 的放量阳线"
+  - "随后连续三日收阴但累计跌幅小于阳线涨幅一半"
+  - "三日成交量逐日萎缩且不跌破阳线最低价"
+  - "第四日放量收阳突破第三日高点"
+exit_conditions:
+  - "收盘跌破阳线最低价"
+  - "回调超过 5 个交易日仍未启动"
+  - "放量下跌破坏形态"
+risk:
+  stop_loss_pct: 5.0
+  take_profit_pct: 12.0
+  position_pct: 25
+  max_holding_days: 15
+analysis_prompt: |
+  检查一阳三阴形态是否成立：核对阳线力度、三日回调幅度与缩量情况，判断是洗盘还是出货，给出确认信号与止损位。

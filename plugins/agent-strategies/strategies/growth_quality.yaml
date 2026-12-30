@@ -1,0 +1,30 @@
+# Agent strategy pack: growth_quality
+name: growth_quality
+display_name: "成长质量"
+description: "筛选营收与利润高增长、ROE 稳定、现金流健康的优质成长公司。"
+version: "1.0"
+category: fundamental
+tags: ["growth", "quality", "fundamental"]
+indicators:
+  - "营收同比增速"
+  - "净利润同比增速"
+  - "ROE"
+  - "经营现金流/净利润"
+  - "毛利率"
+  - "PEG"
+entry_conditions:
+  - "最近两期营收与净利润同比增速均高于 20%"
+  - "ROE 连续三年高于 12% 且毛利率稳定"
+  - "经营现金流净额与净利润比值大于 0.8"
+  - "PEG 小于 1.5 且估值处于历史中位以下"
+exit_conditions:
+  - "单季营收或利润增速明显放缓并低于预期"
+  - "经营现金流持续恶化"
+  - "估值显著透支或基本面逻辑破坏"
+risk:
+  stop_loss_pct: 10.0
+  take_profit_pct: 30.0
+  position_pct: 30
+  max_holding_days: 90
+analysis_prompt: |
+  分析公司成长性与质量：核对营收利润增速、ROE、现金流和毛利率趋势，评估估值与成长的匹配度及主要基本面风险。

@@ -99,7 +99,7 @@ fn register_channel(
     }
 }
 
-/// Registers `notify-core` plus the 15 compiled-in channel plugins and returns
+/// Registers `notify-core` plus the 16 compiled-in channel plugins and returns
 /// the delivery service attached to `ApiState`.
 pub fn register_notify_plugins(host: &PluginHost, transport: Arc<dyn HttpClient>) -> NotifyService {
     let core = NotifyCore::new();
@@ -117,6 +117,22 @@ pub fn register_notify_plugins(host: &PluginHost, transport: Arc<dyn HttpClient>
             host,
             &registry,
             notify_wecom::WecomChannel::new(transport.clone(), config),
+        );
+    }
+
+    #[cfg(feature = "notify-wecom-aibot")]
+    {
+        let mut config = HttpChannelConfig::new(env("WECOM_AIBOT_WEBHOOK_URL").unwrap_or_default());
+        if let Some(secret) = env("WECOM_AIBOT_SECRET") {
+            config = config.with_secret(secret);
+        }
+        if let Some(bot_id) = env("WECOM_AIBOT_BOT_ID") {
+            config = config.with_token(bot_id);
+        }
+        register_channel(
+            host,
+            &registry,
+            notify_wecom_aibot::WecomAibotChannel::new(transport.clone(), config),
         );
     }
 
