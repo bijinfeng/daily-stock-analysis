@@ -37,14 +37,32 @@ export function fmtVolume(value: number | null | undefined): string {
   return value.toFixed(0);
 }
 
+function parseTimestamp(value: string): Date | null {
+  // JavaScript Date accepts at most millisecond precision; trim nanoseconds.
+  const normalized = value.trim().replace(/(\.\d{3})\d+/, "$1");
+  const date = new Date(normalized);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+export function fmtClock(value: string | null | undefined): string {
+  if (!value) return "—";
+  const date = parseTimestamp(value);
+  if (!date) return "—";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export function fmtDateTime(value: string | null | undefined): string {
   if (!value) return "—";
-  // Normalize ISO timestamps (fractional seconds and zone suffix included) to
-  // the visible format YYYY-MM-DD HH:mm:ss.
-  return value
-    .replace("T", " ")
-    .replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/, "")
-    .slice(0, 19);
+  // Date-only values keep their calendar day; timestamps are converted from
+  // UTC/offset input to the user's local timezone.
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) return value.trim();
+  const date = parseTimestamp(value);
+  if (!date) {
+    return value.replace("T", " ").replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/, "").slice(0, 19);
+  }
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 const SOURCE_LABEL: Record<string, string> = {

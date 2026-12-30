@@ -23,10 +23,6 @@ import {
   FieldDescription,
   FieldError,
   FieldLabel,
-  Input,
-  NumberInput,
-  Select,
-  Switch,
   Table,
   TableBody,
   TableCell,
@@ -36,12 +32,10 @@ import {
   Tabs,
   TabsContent,
   TabsList,
-  TabsTrigger,
   toast,
   type BadgeVariant,
-  type SelectItem,
-} from "nsh-ui";
-import { Button } from "../components/ui";
+  type SelectItem,} from "nsh-ui";
+import { Button, Input, NumberInput, Select, Switch, TabsTrigger } from "../components/ui";
 import {
   ApiError,
   errorMessage,
@@ -146,7 +140,50 @@ function fmtRatio(value: number | null | undefined): string {
 
 function fmtRate(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  return `${value.toFixed(1)}%`;
+  return `${value.toFixed(2)}%`;
+}
+
+const ASSUMPTION_KEY_LABEL: Record<string, string> = {
+  execution: "执行时机",
+  commission_bps: "手续费",
+  slippage_bps: "滑点",
+  position_pct: "仓位",
+  benchmark: "基准",
+  risk_free_rate_pct: "无风险利率",
+  initial_cash: "初始资金",
+  execution_price: "成交价格",
+};
+
+const ASSUMPTION_VALUE_LABEL: Record<string, string> = {
+  next_open: "次日开盘",
+  same_close: "当日收盘",
+  open: "开盘价",
+  close: "收盘价",
+  buy_and_hold_same_symbol: "买入持有",
+  buy_and_hold: "买入持有",
+  equal_weight: "等权",
+};
+
+function assumptionLabel(key: string): string {
+  return ASSUMPTION_KEY_LABEL[key] ?? key;
+}
+
+function assumptionValue(key: string, value: string): string {
+  const raw = value.trim();
+  if (ASSUMPTION_VALUE_LABEL[raw]) return ASSUMPTION_VALUE_LABEL[raw];
+  const numeric = Number(raw);
+  if (Number.isFinite(numeric)) {
+    if (key === "position_pct") return `${(numeric * 100).toFixed(0)}%`;
+    if (key.endsWith("_bps")) return `${numeric.toFixed(2)} bps`;
+    if (key === "risk_free_rate_pct") return `${numeric.toFixed(2)}%`;
+    if (key === "initial_cash") return `¥${numeric.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  return value;
+}
+
+function fmtSignedYuan(value: number): string {
+  const sign = value >= 0 ? "+" : "-";
+  return `${sign}${Math.abs(value).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 function downsample<T>(items: T[], limit: number): T[] {
@@ -281,7 +318,7 @@ function ParameterizedResultPanel(props: { result: ParameterizedResult; strategi
         meta={`${result().symbol || "—"} · ${strategyName(result().strategy, props.strategies)} · ${result().start_date ?? "—"} → ${result().end_date ?? "—"}`}
       />
 
-      <View class="flex-row flex-wrap gap-3">
+      <View class="grid grid-cols-2 gap-3 xl:grid-cols-4">
         <StatTile
           label="总收益"
           signed={result().total_return_pct}
@@ -312,7 +349,7 @@ function ParameterizedResultPanel(props: { result: ParameterizedResult; strategi
         />
       </View>
 
-      <View class="flex-row flex-wrap gap-3">
+      <View class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
         <StatTile
           label="最大回撤"
           value={`${result().max_drawdown_pct.toFixed(2)}%`}
@@ -399,9 +436,9 @@ function ParameterizedResultPanel(props: { result: ParameterizedResult; strategi
         <View class="flex-row flex-wrap gap-3">
           <Each of={result().assumptions} key={(item) => item.key}>
             {(item) => (
-              <View class="min-w-[240px] flex-1 gap-0.5 rounded-(--radius-sm) bg-muted/40 px-3 py-2">
-                <Text class="text-xs text-muted-foreground">{item().key}</Text>
-                <Text class="text-sm text-foreground">{item().value}</Text>
+              <View class="min-w-[200px] flex-1 gap-0.5 rounded-(--radius-sm) bg-muted/40 px-3 py-2">
+                <Text class="text-xs text-muted-foreground">{assumptionLabel(item().key)}</Text>
+                <Text class="text-sm text-foreground">{assumptionValue(item().key, item().value)}</Text>
               </View>
             )}
           </Each>
@@ -434,7 +471,7 @@ function TradeRow(props: { trade: ParameterizedTrade }) {
         <Text
           class={`font-mono text-sm tabular-nums ${trade().pnl >= 0 ? "text-up" : "text-down"}`}
         >
-          {trade().pnl >= 0 ? "+" : "-"}{fmtAmount(Math.abs(trade().pnl))}
+          {fmtSignedYuan(trade().pnl)}
         </Text>
       </TableCell>
       <TableCell class="w-[96px] flex-none items-end px-2">
@@ -444,7 +481,7 @@ function TradeRow(props: { trade: ParameterizedTrade }) {
         <Text class="font-mono text-xs tabular-nums text-muted-foreground">{trade().holding_days} 日</Text>
       </TableCell>
       <TableCell class="w-[104px] flex-none px-2">
-        <Badge variant={trade().return_pct >= 0 ? "success" : "destructive"}>
+        <Badge variant={trade().exit_reason === "stop_loss" ? "destructive" : trade().exit_reason === "take_profit" ? "success" : "secondary"}>
           {EXIT_REASON_LABEL[trade().exit_reason] ?? trade().exit_reason}
         </Badge>
       </TableCell>
@@ -661,9 +698,9 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
           <FieldError>{barsError()}</FieldError>
         </If>
 
-        <View class="flex-row flex-wrap items-start gap-3 border-t border-border pt-3">
+        <View class="grid grid-cols-2 gap-3 border-t border-border pt-3 md:grid-cols-3 xl:grid-cols-4">
           <If when={strategy() === "ma_cross"}>
-            <Field class="min-w-[112px] flex-1 basis-[112px]">
+            <Field class="min-w-0">
               <FieldLabel><Text>快速均线</Text></FieldLabel>
               <NumberInput
                 value={fastPeriod()}
@@ -674,7 +711,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
                 accessibilityLabel="快速均线"
               />
             </Field>
-            <Field class="min-w-[112px] flex-1 basis-[112px]">
+            <Field class="min-w-0">
               <FieldLabel><Text>慢速均线</Text></FieldLabel>
               <NumberInput
                 value={slowPeriod()}
@@ -687,7 +724,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
             </Field>
           </If>
           <If when={strategy() === "rsi_reversion"}>
-            <Field class="min-w-[112px] flex-1 basis-[112px]">
+            <Field class="min-w-0">
               <FieldLabel><Text>RSI 周期</Text></FieldLabel>
               <NumberInput
                 value={rsiPeriod()}
@@ -698,7 +735,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
                 accessibilityLabel="RSI 周期"
               />
             </Field>
-            <Field class="min-w-[112px] flex-1 basis-[112px]">
+            <Field class="min-w-0">
               <FieldLabel><Text>买入阈值</Text></FieldLabel>
               <NumberInput
                 value={rsiBuy()}
@@ -709,7 +746,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
                 accessibilityLabel="RSI 买入阈值"
               />
             </Field>
-            <Field class="min-w-[112px] flex-1 basis-[112px]">
+            <Field class="min-w-0">
               <FieldLabel><Text>卖出阈值</Text></FieldLabel>
               <NumberInput
                 value={rsiSell()}
@@ -721,7 +758,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               />
             </Field>
           </If>
-          <Field class="min-w-[112px] flex-1 basis-[112px]">
+          <Field class="min-w-0">
             <FieldLabel><Text>初始资金</Text></FieldLabel>
             <NumberInput
               value={initialCash()}
@@ -731,7 +768,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="初始资金"
             />
           </Field>
-          <Field class="min-w-[112px] flex-1 basis-[112px]">
+          <Field class="min-w-0">
             <FieldLabel><Text>手续费 bps</Text></FieldLabel>
             <NumberInput
               value={commission()}
@@ -742,7 +779,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="手续费率"
             />
           </Field>
-          <Field class="min-w-[112px] flex-1 basis-[112px]">
+          <Field class="min-w-0">
             <FieldLabel><Text>滑点 bps</Text></FieldLabel>
             <NumberInput
               value={slippage()}
@@ -753,7 +790,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="滑点"
             />
           </Field>
-          <Field class="min-w-[112px] flex-1 basis-[112px]">
+          <Field class="min-w-0">
             <FieldLabel><Text>仓位 %</Text></FieldLabel>
             <NumberInput
               value={positionPct()}
@@ -764,7 +801,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="仓位比例"
             />
           </Field>
-          <Field class="min-w-[112px] flex-1 basis-[112px]">
+          <Field class="min-w-0">
             <FieldLabel><Text>无风险 %</Text></FieldLabel>
             <NumberInput
               value={riskFree()}
@@ -802,7 +839,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
 function EvaluationSummary(props: { summary: BacktestSummary }) {
   const summary = () => props.summary;
   return (
-    <View class="flex-row flex-wrap gap-3">
+    <View class="grid grid-cols-2 gap-3 md:grid-cols-4">
       <StatTile
         label="评估样本"
         value={String(summary().total_evaluations)}
@@ -1068,7 +1105,7 @@ function EvaluationTab() {
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
         <View class="flex-row flex-wrap items-end gap-2">
-          <Field class="min-w-[112px] flex-1 basis-[112px]">
+          <Field class="min-w-0">
             <FieldLabel><Text>股票代码</Text></FieldLabel>
             <Input
               value={runCode()}
@@ -1088,7 +1125,7 @@ function EvaluationTab() {
               accessibilityLabel="后验运行窗口"
             />
           </Field>
-          <Field class="min-w-[112px] flex-1 basis-[112px]">
+          <Field class="min-w-0">
             <FieldLabel><Text>处理上限</Text></FieldLabel>
             <NumberInput
               value={runLimit()}
