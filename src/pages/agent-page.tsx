@@ -810,11 +810,11 @@ export function AgentPage() {
     if (info) {
       return (
         <Badge variant={info.available ? "success" : "secondary"} presentation="dot">
-          {info.backend || "agent-core"}
+          {info.available ? "服务可用" : "服务不可用"}
         </Badge>
       );
     }
-    return <Badge variant="secondary" presentation="dot">agent-core</Badge>;
+    return <Badge variant="secondary" presentation="dot">策略问股</Badge>;
   };
 
   return (
@@ -829,7 +829,7 @@ export function AgentPage() {
           <Alert variant="warning" icon="info" role="none">
             <AlertTitle>Agent 后端当前不可用</AlertTitle>
             <AlertDescription>
-              {status()?.message || "agent-core 尚未就绪，请检查 LLM provider 与后端配置。"}
+              {status()?.message || "策略问股服务尚未就绪，请检查模型配置与后端服务。"}
             </AlertDescription>
           </Alert>
         </If>
@@ -849,7 +849,7 @@ export function AgentPage() {
         <View class="px-4 md:px-6">
           <DisabledAlert
             title="策略问股不可用"
-            detail="策略问股服务暂时不可用（HTTP 503）。请确认 agent-core 与 llm-core 插件已启用后重试。"
+            detail="策略问股服务暂时不可用（HTTP 503）。请确认策略问股与模型服务已启用后重试。"
             onRetry={retryAll}
           />
         </View>
@@ -970,7 +970,7 @@ export function AgentPage() {
                 <EmptyState
                   icon={Sparkles}
                   title="暂无可用策略"
-                  description="agent-core 尚未加载任何内置策略包。"
+                  description="暂未加载任何内置策略包。"
                   action={
                     <Button variant="outline" size="sm" onPress={() => strategies.refetch()}>
                       重新加载

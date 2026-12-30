@@ -871,9 +871,9 @@ export function DataPage(props: { refreshTick?: number }) {
       </If>
 
       <View class="flex-row flex-wrap items-center gap-2">
-        <Badge variant="secondary">API · /api/v1/stocks/{code()}/quote</Badge>
-        <Badge variant="secondary">API · /api/v1/stocks/{code()}/history</Badge>
-        <Badge variant="secondary">缓存 · SQLite stock_daily</Badge>
+        <Badge variant="secondary">实时行情 · {code()}</Badge>
+        <Badge variant="secondary">历史日线 · {code()}</Badge>
+        <Badge variant="secondary">本地行情缓存</Badge>
       </View>
         </TabsContent>
       </Tabs>

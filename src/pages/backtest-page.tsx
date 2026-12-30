@@ -605,7 +605,7 @@ function ParameterizedTab(props: { strategies: BacktestStrategy[] }) {
               accessibilityLabel="回测股票代码"
             />
           </Field>
-          <Field class="min-w-[112px] flex-1 basis-[112px]">
+          <Field class="w-[132px] flex-none">
             <FieldLabel><Text>历史天数</Text></FieldLabel>
             <NumberInput
               value={days()}

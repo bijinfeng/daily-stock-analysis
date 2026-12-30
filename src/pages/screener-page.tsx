@@ -1686,8 +1686,8 @@ export function ScreenerPage() {
 
   const currentDisplay = () => {
     const list = strategies();
-    if (list.length === 0) return "screening-core";
-    return strategyName(list, activeStrategy()) || "screening-core";
+    if (list.length === 0) return "内置选股";
+    return strategyName(list, activeStrategy()) || "内置选股";
   };
 
   return (
@@ -1725,19 +1725,19 @@ export function ScreenerPage() {
           <StatTile
             label="内置策略"
             value={String(strategies().length)}
-            hint="screening-core 编译期数据包"
+            hint="内置编译期数据包"
             icon={ListFilter}
           />
           <StatTile
             label="A 股策略"
             value={String(strategiesForMarket(strategies(), "cn").length)}
-            hint="market_scope 含 cn"
+            hint="包含 A 股市场"
             icon={ChartColumn}
           />
           <StatTile
             label="美股策略"
             value={String(strategiesForMarket(strategies(), "us").length)}
-            hint="market_scope 含 us"
+            hint="包含美股市场"
             icon={Sparkles}
           />
           <StatTile

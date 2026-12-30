@@ -192,7 +192,7 @@ export function UsagePage() {
         <If when={isServiceUnavailable(report.error())}>
           <DisabledAlert
             title="Token 用量不可用"
-            detail="用量统计服务暂时不可用（HTTP 503）。请确认 usage-core 插件已启用后重试。"
+            detail="用量统计服务暂时不可用（HTTP 503）。请确认用量统计功能已启用后重试。"
             onRetry={retry}
           />
         </If>
@@ -376,11 +376,11 @@ export function UsagePage() {
       </If>
 
       <View class="flex-row flex-wrap items-center gap-2">
-        <Badge variant="secondary">usage-core</Badge>
+        <Badge variant="secondary">用量统计</Badge>
         <Badge variant="secondary">按日聚合</Badge>
         <View class="flex-row items-center gap-1">
           <Icon icon={Info} size={12} class="text-muted-foreground" />
-          <Text class="text-xs text-muted-foreground">用量统计按日聚合，数据来自 usage-core 插件。</Text>
+          <Text class="text-xs text-muted-foreground">用量统计按日聚合，数据来自服务端记录。</Text>
         </View>
       </View>
     </Scroll>

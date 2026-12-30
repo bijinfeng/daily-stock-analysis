@@ -439,17 +439,17 @@ export function RightContextPanel() {
   const dataSourcesOpen = signal(false);
   const panelOpen = signal(true);
   const healthySources = () => marketPlugins().filter((plugin) => plugin.state === "running" || plugin.state === "initialized").length;
-  if (!panelOpen()) {
-    return (
-      <View class="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-card pt-3 min-[1360px]:flex">
-        <Button variant="ghost" size="xs" iconOnly onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
-          <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
-        </Button>
-      </View>
-    );
-  }
   return (
-    <View class="hidden w-80 shrink-0 flex-col border-l border-border bg-card min-[1360px]:flex">
+    <>
+      <If when={!panelOpen()}>
+        <View class="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-card pt-3 min-[1360px]:flex">
+          <Button variant="ghost" size="xs" iconOnly onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
+            <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
+          </Button>
+        </View>
+      </If>
+      <If when={panelOpen()}>
+        <View class="hidden w-80 shrink-0 flex-col border-l border-border bg-card min-[1360px]:flex">
       <View class="flex-row items-center justify-end border-b border-border px-2 py-1">
         <Button variant="ghost" size="xs" onPress={() => panelOpen.set(false)} accessibilityLabel="收起右侧面板">
           <Text class="text-xs text-current">收起</Text>
@@ -542,7 +542,9 @@ export function RightContextPanel() {
           </View>
         </View>
       </Scroll>
-    </View>
+        </View>
+      </If>
+    </>
   );
 }
 

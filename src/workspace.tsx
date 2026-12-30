@@ -108,7 +108,7 @@ function QuickAnalysis(props: {
     <Card class="border-border bg-card shadow-none">
       <CardHeader class="gap-1">
         <CardTitle class="text-sm">快速分析</CardTitle>
-        <CardDescription class="text-xs">输入股票代码，调用后端创建一条新的分析任务。</CardDescription>
+        <CardDescription class="text-xs">输入代码即可生成一份新的分析报告。</CardDescription>
       </CardHeader>
       <CardContent class="gap-3">
         <View class="flex-row items-end gap-2">
@@ -380,7 +380,7 @@ function RecentAnalyses(props: {
         <EmptyState
           icon={FlaskConical}
           title="暂无分析记录"
-          description="在快速分析中输入股票代码创建第一条分析。"
+          description="在快速分析中输入股票代码，生成第一份分析报告。"
         />
       </If>
       <If when={!props.loading && !props.error && props.items.length > 0}>
@@ -562,7 +562,7 @@ export function HomePage(props: {
       refresh();
     } catch (err) {
       const message = isServiceUnavailable(err)
-        ? "分析服务暂时不可用，请确认 analysis-core 插件已启用。"
+        ? "分析服务暂时不可用，请稍后重试或检查服务配置。"
         : errorMessage(err);
       analyzeError.set(message);
       toast("创建分析失败", { kind: "error", description: message });
@@ -592,6 +592,7 @@ export function HomePage(props: {
           <View class="min-h-0 flex-1 flex-row">
             <View class="min-w-0 flex-1">
               <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
+                <Text class="absolute h-px w-px overflow-hidden opacity-0" role="header" accessibilityLevel={1}>今日概览</Text>
                 <SummaryOverview
                   alertCount={enabledAlerts()}
                   watchCount={codes().length}

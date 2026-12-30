@@ -2250,7 +2250,7 @@ test("shows the disabled state when usage answers 503", async () => {
   });
   await app.press("label:Token 用量");
   await app.waitFor("Token 用量不可用 · 该功能插件已禁用");
-  expect(app.texts().join(" ")).toContain("请确认 usage-core 插件已启用后重试");
+  expect(app.texts().join(" ")).toContain("请确认用量统计功能已启用后重试");
 });
 
 // ---------------------------------------------------------------------------
