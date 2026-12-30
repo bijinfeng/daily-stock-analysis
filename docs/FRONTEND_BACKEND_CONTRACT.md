@@ -101,6 +101,9 @@ status, expires_at, created_at, updated_at`。
 | POST | `/api/v1/screening/screen` | `{strategy,market,max_results?,variant_seed?,rows:[...],post_analyzers?,risk_enabled?,portfolio_diversity_enabled?}` → `ScreeningResult` 并落库 |
 | GET | `/api/v1/screening/history?limit=N` | `{runs:[{run_id,strategy,market,snapshot_count,after_filter_count,candidate_count,created_at}]}` |
 | GET | `/api/v1/screening/history/{run_id}` | `ScreeningRunDetail`（含 `result`） |
+| GET | `/api/v1/screening/views` | `{views:[{id,name,strategy,market,params,created_at,updated_at}]}`（`screening_saved_views`） |
+| POST | `/api/v1/screening/views` | `{name,strategy?,market?,params}` → 保存视图；空 `name` 或空 `params` 返回 422 `unprocessable` |
+| DELETE | `/api/v1/screening/views/{id}` | `{deleted:1}`；不存在返回 404 `screening_view_not_found` |
 
 `StrategyInfo`：`name,display_name,description,version,category,tags,market_scope,
 analysis_skills,requires_daily_features,data_requirements,required_snapshot_fields,
@@ -112,7 +115,8 @@ ranking_mode,degradation,snapshot_source,source_errors,...`。
 risk_summary,price,change_pct,amount,industry,factor_scores,risk_level,risk_flags,
 portfolio_flags,...`。
 错误码：`screening_invalid_strategy`、`screening_invalid_market`、
-`screening_invalid_snapshot`、`screening_invalid_request`、`screening_not_found`；
+`screening_invalid_snapshot`、`screening_invalid_request`、`screening_not_found`、
+`screening_view_not_found`、`unprocessable`；
 插件禁用返回 `503 service_unavailable`。
 界面封装在 `src/api.ts`：`fetchScreeningStrategies`、`checkScreeningHardFilters`、
 `runScreening`、`fetchScreeningHistory`、`fetchScreeningRun`。
@@ -136,6 +140,13 @@ portfolio_flags,...`。
 | POST | `/api/v1/portfolio/imports/csv/commit` | multipart 提交导入 |
 | POST | `/api/v1/portfolio/imports/csv/parse-json` | `{broker,content_base64}`：UTF-8 CSV 的 Base64，返回 `CsvParseResult` |
 | POST | `/api/v1/portfolio/imports/csv/commit-json` | `{broker,content_base64,account_id,dry_run}`：提交导入，返回 `CsvCommitResult`（按 `dedup_hash` 去重） |
+| GET | `/api/v1/portfolio/imports/formats` | `{formats:[{format,brokers?,description,available}]}`；当前 `csv`、`flex`、`xlsx`、`text` 可用，`image` 标记为 `available:false`（离线无 OCR 引擎） |
+| POST | `/api/v1/portfolio/imports/flex/parse-json` | `{content_base64}`：IBKR Flex Query XML 或 IBKR Activity Statement CSV 的 Base64，返回 `CsvParseResult` 同形结果 |
+| POST | `/api/v1/portfolio/imports/flex/commit-json` | `{content_base64,account_id,dry_run}`：提交 Flex 导入，返回 `CsvCommitResult` 同形结果（`dedup_hash` / `trade_uid` 去重） |
+| POST | `/api/v1/portfolio/imports/xlsx/parse-json` | `{content_base64,broker?}`：Excel `.xlsx` 首个工作表（日期/代码/方向/数量/价格表头，支持共享字符串与 Excel 序列日期），返回 `CsvParseResult` 同形结果 |
+| POST | `/api/v1/portfolio/imports/xlsx/commit-json` | `{content_base64,broker?,account_id,dry_run}`：提交 XLSX 导入，返回 `CsvCommitResult` 同形结果 |
+| POST | `/api/v1/portfolio/imports/text/parse-json` | `{content,content_base64?,broker?}`：粘贴文本/剪贴板（如 `600519 买入 100 1500.00 2025-01-02`，也支持 `代码:... 数量:...` 与表头行），返回 `CsvParseResult` 同形结果 |
+| POST | `/api/v1/portfolio/imports/text/commit-json` | `{content,content_base64?,broker?,account_id,dry_run}`：提交文本导入，返回 `CsvCommitResult` 同形结果 |
 
 `Account`：`id,name,broker,market,base_currency,is_active,...`。
 `Position`：`symbol,market,currency,quantity,avg_cost,total_cost,last_price,
