@@ -596,9 +596,32 @@ fn history_response(code: &str, period: &str, bars: &[DailyBar]) -> Value {
         "stock_name": Value::Null,
         "period": period,
         "data": data,
-        "price_adjustment": "unknown",
+        "price_adjustment": price_adjustment_for(bars),
         "ohlc_synthesized": false,
     })
+}
+
+/// Adjustment mode requested from the upstream provider that produced the
+/// bars. Providers that ask for forward-adjusted history are listed
+/// explicitly; the rest return unadjusted bars, so the UI shows a real label
+/// instead of the old `unknown` placeholder.
+fn price_adjustment_for(bars: &[DailyBar]) -> &'static str {
+    let source = bars
+        .first()
+        .map(|bar| bar.source.as_str())
+        .unwrap_or_default();
+    match source {
+        "market.efinance"
+        | "market.akshare"
+        | "market.baostock"
+        | "market.tencent"
+        | "market.eastmoney"
+        | "market.tickflow"
+        | "market.futu"
+        | "market.longbridge"
+        | "market.yfinance" => "qfq",
+        _ => "none",
+    }
 }
 
 /// Router fragment mounted under the protected API surface.
@@ -708,6 +731,8 @@ mod tests {
     }
 
     fn test_state(registry: Arc<MarketRegistry>) -> Arc<ApiState> {
+        let database = Arc::new(Database::in_memory().unwrap());
+        database.migrate().unwrap();
         let state = ApiState::new(
             Arc::new(PluginHost::new()),
             Arc::new(RwLock::new(UiRegistry::default())),
@@ -715,6 +740,7 @@ mod tests {
             Arc::new(DesktopProof::disabled()),
         );
         state.extensions.insert_arc(registry);
+        state.extensions.insert_arc(database);
         Arc::new(state)
     }
 
@@ -756,6 +782,7 @@ mod tests {
         assert_eq!(body["current_price"], 1728.0);
         assert_eq!(body["stock_name"], "贵州茅台");
         assert_eq!(body["change_percent"], 1.71);
+        assert_eq!(body["update_time"], "2026-12-28 15:00:00");
         assert_eq!(primary.load(Ordering::SeqCst), 1);
         assert_eq!(backup.load(Ordering::SeqCst), 1);
     }
@@ -786,6 +813,102 @@ mod tests {
         assert_eq!(body["data"][0]["date"], "2026-12-25");
         assert_eq!(body["data"][0]["close"], 1728.0);
         assert_eq!(body["data"][0]["change_percent"], 1.7068864037669218);
+        assert_eq!(body["price_adjustment"], "none");
+    }
+
+    #[tokio::test]
+    async fn history_reports_price_adjustment_from_provider_source() {
+        for (provider_id, expected) in [("market.tencent", "qfq"), ("market.hithink", "none")] {
+            let registry = Arc::new(MarketRegistry::default());
+            registry.register(Arc::new(Stub {
+                id: provider_id,
+                fail: false,
+                quote_calls: Arc::new(AtomicUsize::new(0)),
+                history_calls: Arc::new(AtomicUsize::new(0)),
+            }));
+            let app = router_with(test_state(registry), routes());
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/stocks/600519/history?period=daily&days=30")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{provider_id}");
+            let body = body_json(response).await;
+            assert_eq!(body["price_adjustment"], expected, "{provider_id}");
+        }
+    }
+
+    #[test]
+    fn price_adjustment_maps_known_forward_adjusted_providers() {
+        let bar = |source: &str| DailyBar {
+            symbol: "600519".into(),
+            trade_date: "2026-12-25".into(),
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 1.0,
+            amount: None,
+            source: source.into(),
+            prev_close: None,
+        };
+        assert_eq!(price_adjustment_for(&[]), "none");
+        assert_eq!(price_adjustment_for(&[bar("market.tencent")]), "qfq");
+        assert_eq!(price_adjustment_for(&[bar("market.efinance")]), "qfq");
+        assert_eq!(price_adjustment_for(&[bar("market.baostock")]), "qfq");
+        assert_eq!(price_adjustment_for(&[bar("market.hithink")]), "none");
+        assert_eq!(price_adjustment_for(&[bar("market.tushare")]), "none");
+    }
+
+    #[tokio::test]
+    async fn data_overview_and_capabilities_return_registry_and_dataset_stats() {
+        let registry = Arc::new(MarketRegistry::default());
+        registry.register(Arc::new(Stub {
+            id: "market.primary",
+            fail: false,
+            quote_calls: Arc::new(AtomicUsize::new(0)),
+            history_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let app = router_with(test_state(registry), routes());
+        for uri in ["/api/v1/data/overview", "/api/v1/data/capabilities"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = body_json(response).await;
+            assert!(
+                body["generated_at"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+                "{uri}: {body}"
+            );
+            let providers = body["providers"].as_array().unwrap();
+            assert_eq!(providers.len(), 1, "{uri}");
+            assert_eq!(providers[0]["id"], "market.primary");
+            assert_eq!(providers[0]["enabled"], true);
+            assert_eq!(providers[0]["healthy"], true);
+            assert!(body["provider_order"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == "market.primary"));
+            let datasets = body["datasets"].as_array().unwrap();
+            assert!(datasets.iter().any(|dataset| {
+                dataset["name"] == "stock_daily" && dataset["rows"].as_i64() == Some(0)
+            }));
+            assert_eq!(body["capabilities"]["realtime_quote"], true);
+            assert_eq!(body["capabilities"]["daily_history"], true);
+            assert_eq!(body["capabilities"]["screening"], true);
+            assert_eq!(body["capabilities"]["backtest"], true);
+            assert_eq!(body["cache"]["hits"], 0);
+            assert_eq!(body["cache"]["misses"], 0);
+        }
     }
 
     #[tokio::test]

@@ -2591,6 +2591,7 @@ name = "market-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "dsa-plugin-api",
  "dsa-service-storage",
  "rusqlite",

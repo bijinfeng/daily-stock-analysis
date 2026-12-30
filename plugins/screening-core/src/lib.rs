@@ -19,6 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result as PluginResult};
 use dsa_service_storage::Database;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -69,6 +70,8 @@ pub enum ScreeningError {
     Validation(String),
     #[error("{0}")]
     NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("storage: {0}")]
     Storage(String),
 }
@@ -547,6 +550,19 @@ pub fn create_saved_view(service: &ScreeningService, input: SavedViewInput) -> R
         .database
         .connection()
         .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    let existing: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM screening_saved_views WHERE name = ?1 LIMIT 1",
+            [name.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| ScreeningError::Storage(error.to_string()))?;
+    if existing.is_some() {
+        return Err(ScreeningError::Conflict(format!(
+            "已存在同名视图：{name}"
+        )));
+    }
     connection
         .execute(
             "INSERT INTO screening_saved_views \
@@ -675,8 +691,31 @@ mod saved_view_tests {
         let views = list_saved_views(&service).unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].id, view.id);
+        let duplicate = create_saved_view(
+            &service,
+            SavedViewInput {
+                name: " My view ".into(),
+                strategy: Some("momentum".into()),
+                market: Some("cn".into()),
+                params: serde_json::json!({"strategy": "momentum"}),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(duplicate, ScreeningError::Conflict(ref message) if message.contains("已存在同名视图")));
+        assert_eq!(list_saved_views(&service).unwrap().len(), 1);
         assert!(delete_saved_view(&service, view.id).unwrap());
         assert!(!delete_saved_view(&service, view.id).unwrap());
         assert!(list_saved_views(&service).unwrap().is_empty());
+        // Deleting a view frees its name for reuse.
+        create_saved_view(
+            &service,
+            SavedViewInput {
+                name: "My view".into(),
+                strategy: None,
+                market: None,
+                params: serde_json::json!({"strategy": "momentum"}),
+            },
+        )
+        .unwrap();
     }
 }
