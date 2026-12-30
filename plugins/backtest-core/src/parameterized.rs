@@ -390,7 +390,7 @@ pub fn run(bars: &[Bar], params: &BacktestParams) -> Result<ParameterizedResult,
             holding_days: (last.date - entry_date).num_days(),
             exit_reason: "window_end".into(),
         });
-        warnings.push("Open position was marked to the final close at window end.".into());
+        warnings.push("窗口结束时仍有持仓，已按最后一个收盘价平仓结算。".into());
     }
 
     let final_equity = curve.last().map(|p| p.equity).unwrap_or(params.initial_cash);

@@ -65,6 +65,22 @@ pub struct Quote {
 }
 
 impl Quote {
+    /// Timestamp surfaced as `update_time`. Providers that do not report a
+    /// usable as-of value fall back to the fetch time so the UI never renders
+    /// an empty "更新于 —" label.
+    pub fn effective_as_of(&self) -> String {
+        let trimmed = self.as_of.trim();
+        let unusable = trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("nan")
+            || trimmed.eq_ignore_ascii_case("null")
+            || trimmed == "0";
+        if unusable {
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
     /// Projects the internal quote onto the original `/api/v1/stocks/{code}/quote`
     /// response shape (`StockQuote` in the upstream Pydantic schema).
     pub fn to_legacy_json(&self) -> serde_json::Value {
@@ -80,7 +96,7 @@ impl Quote {
             "prev_close": self.prev_close,
             "volume": self.volume,
             "amount": self.amount,
-            "update_time": self.as_of,
+            "update_time": self.effective_as_of(),
         })
     }
 }
@@ -1010,6 +1026,41 @@ mod tests {
         registry.clear_cache();
         let _ = registry.lookup_quote("SH600519").await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn quote_update_time_falls_back_to_fetch_time_when_provider_as_of_is_empty() {
+        let mut quote = Quote {
+            symbol: "600519".into(),
+            name: "贵州茅台".into(),
+            price: 1728.0,
+            prev_close: 1699.0,
+            change: 29.0,
+            change_percent: 1.71,
+            open: None,
+            high: None,
+            low: None,
+            volume: 100.0,
+            amount: None,
+            source: "market.efinance".into(),
+            market: Some("cn".into()),
+            currency: None,
+            as_of: "  ".into(),
+        };
+        let fallback = quote.effective_as_of();
+        assert!(!fallback.is_empty());
+        assert!(
+            chrono::NaiveDateTime::parse_from_str(&fallback, "%Y-%m-%d %H:%M:%S").is_ok(),
+            "fallback timestamp should be a local datetime: {fallback}"
+        );
+        assert_eq!(quote.to_legacy_json()["update_time"], fallback);
+
+        quote.as_of = "2026-12-28 15:00:00".into();
+        assert_eq!(quote.effective_as_of(), "2026-12-28 15:00:00");
+        assert_eq!(
+            quote.to_legacy_json()["update_time"],
+            "2026-12-28 15:00:00"
+        );
     }
 }
 

@@ -31,6 +31,18 @@ fn buy_and_hold_tracks_benchmark_after_costs() {
     assert!((result.excess_return_pct).abs() < 1e-9);
     assert_eq!(result.equity_curve.len(), 3);
     assert!(result.assumptions.iter().any(|a| a.key == "benchmark"));
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning == "窗口结束时仍有持仓，已按最后一个收盘价平仓结算。"),
+        "{:?}",
+        result.warnings
+    );
+    assert!(result
+        .warnings
+        .iter()
+        .all(|warning| !warning.contains("Open position was marked")));
 }
 
 #[test]

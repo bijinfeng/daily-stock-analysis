@@ -45,6 +45,11 @@ SQLite。字段名沿用各 Rust API crate 的 `serde` 序列化结果（多数�
 | --- | --- | --- |
 | GET | `/api/v1/stocks/{code}/quote` | `StockQuote`（`stock_code,stock_name,current_price,change,change_percent,open,high,low,prev_close,volume,amount,update_time`） |
 | GET | `/api/v1/stocks/{code}/history?period=daily&days=N` | `StockHistory`（`stock_code,stock_name,period,price_adjustment,ohlc_synthesized,data:[KLineBar]`） |
+| GET | `/api/v1/data/overview` | 数据中心总览：`generated_at,providers:[{id,enabled,healthy,latency_ms,last_error}],provider_order,cache:{hits,misses},datasets:[{name,rows,...}],capabilities:{realtime_quote,daily_history,intraday,fundamentals,news,portfolio,screening,backtest}`；`providers`/`datasets` 来自真实 `MarketRegistry` 与 SQLite 统计 |
+| GET | `/api/v1/data/capabilities` | 与 `/api/v1/data/overview` 同一响应（含 `capabilities` 与真实 `providers`/`datasets`） |
+
+`update_time`：优先使用行情源返回的时间戳；源未提供（空串/`0`/`nan`）时回退为服务端抓取时间（`%Y-%m-%d %H:%M:%S` 本地时间），不再返回空串。
+`price_adjustment`：按实际提供数据的行情源映射为 `qfq`（前复权，如 efinance/akshare/baostock/tencent/eastmoney/tickflow/futu/longbridge/yfinance）或 `none`（不复权，如 hithink/tushare/pytdx 等），不再返回 `unknown`。
 
 ## 分析 / 历史 / 市场情绪（`analysis-core`）
 
@@ -116,7 +121,7 @@ status, expires_at, created_at, updated_at`。
 | GET | `/api/v1/screening/history?limit=N` | `{runs:[{run_id,strategy,market,snapshot_count,after_filter_count,candidate_count,created_at}]}` |
 | GET | `/api/v1/screening/history/{run_id}` | `ScreeningRunDetail`（含 `result`） |
 | GET | `/api/v1/screening/views` | `{views:[{id,name,strategy,market,params,created_at,updated_at}]}`（`screening_saved_views`） |
-| POST | `/api/v1/screening/views` | `{name,strategy?,market?,params}` → 保存视图；空 `name` 或空 `params` 返回 422 `unprocessable` |
+| POST | `/api/v1/screening/views` | `{name,strategy?,market?,params}` → 保存视图；空 `name` 或空 `params` 返回 422 `unprocessable`；同名（trim 后）已存在返回 409 `screening_view_exists`（中文 `message`，如「已存在同名视图：…」） |
 | DELETE | `/api/v1/screening/views/{id}` | `{deleted:1}`；不存在返回 404 `screening_view_not_found` |
 
 `StrategyInfo`：`name,display_name,description,version,category,tags,market_scope,
@@ -130,7 +135,7 @@ risk_summary,price,change_pct,amount,industry,factor_scores,risk_level,risk_flag
 portfolio_flags,...`。
 错误码：`screening_invalid_strategy`、`screening_invalid_market`、
 `screening_invalid_snapshot`、`screening_invalid_request`、`screening_not_found`、
-`screening_view_not_found`、`unprocessable`；
+`screening_view_not_found`、`screening_view_exists`、`unprocessable`；
 插件禁用返回 `503 service_unavailable`。
 界面封装在 `src/api.ts`：`fetchScreeningStrategies`、`checkScreeningHardFilters`、
 `runScreening`、`fetchScreeningHistory`、`fetchScreeningRun`。
@@ -177,6 +182,8 @@ market_value_base,unrealized_pnl_base,unrealized_pnl_pct,price_stale,price_avail
 | GET | `/api/v1/backtest/performance/{code}` | 个股汇总 |
 | GET | `/api/v1/backtest/strategies` | `{strategies:[{id,label,description}]}` |
 | POST | `/api/v1/backtest/parameterized` | `{bars:[...],params}` 参数回测 |
+
+参数回测结果中的 `warnings` 为中文提示（如窗口结束时仍有持仓：「窗口结束时仍有持仓，已按最后一个收盘价平仓结算。」）。
 
 `Summary`：`scope,eval_window_days,engine_version,total_evaluations,completed_count,
 insufficient_count,long_count,cash_count,win_count,loss_count,neutral_count,

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -50,6 +51,7 @@ fn map_error(error: ScreeningError) -> ApiError {
         ScreeningError::NotFound(message) => {
             ApiError::not_found_code("screening_not_found", message)
         }
+        ScreeningError::Conflict(message) => ApiError::conflict(message),
         ScreeningError::Storage(message) => ApiError::internal_error(message),
     }
 }
@@ -813,7 +815,7 @@ async fn list_views(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, A
 async fn create_view(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<SavedViewRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let service = service(&state)?;
     let name = request.name.trim().to_owned();
     if name.is_empty() {
@@ -824,7 +826,7 @@ async fn create_view(
         Some(_) => return Err(ApiError::unprocessable("params must not be empty")),
         None => return Err(ApiError::unprocessable("params is required")),
     };
-    let view = screening_core::create_saved_view(
+    let view = match screening_core::create_saved_view(
         &service,
         SavedViewInput {
             name,
@@ -832,9 +834,21 @@ async fn create_view(
             market: request.market,
             params,
         },
-    )
-    .map_err(map_error)?;
-    Ok(Json(serde_json::to_value(view).unwrap_or(Value::Null)))
+    ) {
+        Ok(view) => view,
+        Err(ScreeningError::Conflict(message)) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "screening_view_exists",
+                    "message": message,
+                })),
+            )
+                .into_response());
+        }
+        Err(error) => return Err(map_error(error)),
+    };
+    Ok(Json(serde_json::to_value(view).unwrap_or(Value::Null)).into_response())
 }
 
 async fn delete_view(
@@ -1165,6 +1179,29 @@ mod tests {
         let views = listed["views"].as_array().unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0]["id"], id);
+
+        let (status, duplicate) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/views",
+            Some(json!({
+                "name": "My view",
+                "strategy": "dual_low",
+                "market": "cn",
+                "params": {"strategy": "dual_low", "max_results": 10}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+        assert_eq!(duplicate["error"], "screening_view_exists");
+        assert!(
+            duplicate["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("已存在同名视图")),
+            "{duplicate}"
+        );
+        let (_, listed) = call(state.clone(), "GET", "/api/v1/screening/views", None).await;
+        assert_eq!(listed["views"].as_array().unwrap().len(), 1);
 
         let (status, deleted) = call(
             state.clone(),
