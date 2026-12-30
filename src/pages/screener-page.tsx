@@ -1297,7 +1297,12 @@ function SavedViewsPanel(props: {
       await props.onSave(trimmed);
       name.set("");
     } catch (err) {
-      error.set(errorMessage(err));
+      const status = typeof err === "object" && err !== null ? (err as { status?: number }).status : undefined;
+      if (status === 409) {
+        error.set("已存在同名视图，请更换名称后重试");
+      } else {
+        error.set(errorMessage(err));
+      }
     } finally {
       saving.set(false);
     }

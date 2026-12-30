@@ -1,6 +1,6 @@
 import { mount, signal } from "nsh";
 import { Toaster, toast } from "nsh-ui";
-import { Shell, PlaceholderPage } from "./src/chrome";
+import { NotFoundPage, Shell, PlaceholderPage } from "./src/chrome";
 import { HomePage } from "./src/workspace";
 import { DataPage } from "./src/data-page";
 import { LoginPage } from "./src/pages/login-page";
@@ -13,55 +13,41 @@ import { HoldingsPage } from "./src/pages/holdings-page";
 import { ScreenerPage } from "./src/pages/screener-page";
 import { SignalsPage } from "./src/pages/signals-page";
 import { UsagePage } from "./src/pages/usage-page";
-import { initRouter, navigate, route } from "./src/router";
+import { initRouter, navigate, route, unknownRoute } from "./src/router";
 import { restorePreferences } from "./src/store";
 
 function App() {
   const query = signal("");
-  const submitMessage = signal("");
   const refreshing = signal(false);
   const dataRefreshTick = signal(0);
-
-  const submit = () => {
-    const value = query().trim();
-    if (!value) {
-      submitMessage.set("请输入股票代码或名称");
-      return;
-    }
-    submitMessage.set(`已记录本地草稿：${value}`);
-    toast(`已创建分析草稿：${value}`, { kind: "success" });
-  };
 
   const refresh = () => {
     if (refreshing()) return;
     refreshing.set(true);
-    if (route() === "data") {
-      dataRefreshTick.set(dataRefreshTick() + 1);
-    }
+    dataRefreshTick.set(dataRefreshTick() + 1);
     setTimeout(() => {
       refreshing.set(false);
-      toast(
-        route() === "data" ? "行情已刷新" : "示例行情已刷新",
-        { kind: "success", description: route() === "data" ? undefined : "当前展示的是本地示例数据。" },
-      );
-    }, 700);
+      toast(route() === "data" ? "行情已刷新" : "已刷新", { kind: "success" });
+    }, 300);
   };
 
   const page = () => {
+    if (unknownRoute()) return <NotFoundPage />;
     switch (route()) {
       case "home":
         return (
           <HomePage
             query={query()}
-            submitMessage={submitMessage()}
+            refreshTick={dataRefreshTick()}
             onQuery={(value) => query.set(value)}
-            onSubmit={submit}
             onPick={(value) => {
               navigate("agent");
               query.set(value);
             }}
             onOpenAgent={() => navigate("agent")}
             onRunScan={() => navigate("screener")}
+            onOpenAlerts={() => navigate("alerts")}
+            onOpenData={() => navigate("data")}
           />
         );
       case "data":

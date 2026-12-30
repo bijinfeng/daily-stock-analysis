@@ -25,9 +25,11 @@ let base = "/";
 
 const routeSignal = signal<RouteId>("home");
 const mobileNavSignal = signal(false);
+const unknownSignal = signal(false);
 
 export const route = () => routeSignal();
 export const mobileNavOpen = () => mobileNavSignal();
+export const unknownRoute = () => unknownSignal();
 
 export function setMobileNavOpen(open: boolean) {
   mobileNavSignal.set(open);
@@ -56,12 +58,19 @@ function urlOf(id: RouteId): string {
   return `${origin}${base}${ROUTE_SEGMENTS[id]}`;
 }
 
+function hasKnownTail(path: string): boolean {
+  const last = path.split("/").filter(Boolean).pop() ?? "";
+  if (!last) return true;
+  return ROUTE_IDS.some((id) => ROUTE_SEGMENTS[id] === last);
+}
+
 /** Follows an address the app did not set itself (launch, back/forward, typing). */
 function follow(url: string) {
   const at = parse(url);
   origin = at.origin;
   base = baseOf(at.path);
   routeSignal.set(idOf(at.path));
+  unknownSignal.set(!hasKnownTail(at.path));
 }
 
 let started = false;
@@ -80,6 +89,7 @@ export function initRouter() {
   UrlScheme.on("open", ({ url }) => {
     const at = parse(url);
     routeSignal.set(idOf(at.path));
+    unknownSignal.set(!hasKnownTail(at.path));
   });
   const url = UrlScheme.url();
   if (url) follow(url);
@@ -88,6 +98,7 @@ export function initRouter() {
 /** Shows page `id`, as a new entry of the browser's history on the web. */
 export function navigate(id: RouteId) {
   mobileNavSignal.set(false);
+  unknownSignal.set(false);
   if (id === route()) return;
   routeSignal.set(id);
   if (UrlScheme.url()) UrlScheme.setUrl(urlOf(id), { history: "push" });

@@ -36,6 +36,7 @@ import {
   isServiceUnavailable,
   login,
   logout,
+  updateAuthSettings,
 } from "../api";
 import { DisabledAlert, ErrorAlert } from "../components";
 
@@ -179,6 +180,11 @@ function NoPasswordPanel(props: { setupState: string; onRetry: () => void }) {
 export function LoginPage(props: { onEnter?: () => void }) {
   const refreshTick = signal(0);
   const password = signal("");
+  const setupPassword = signal("");
+  const setupConfirm = signal("");
+  const setupValidation = signal("");
+  const setupError = signal("");
+  const setupSubmitting = signal(false);
   const validation = signal("");
   const submitting = signal(false);
   const loginError = signal("");
@@ -226,6 +232,40 @@ export function LoginPage(props: { onEnter?: () => void }) {
       loginError.set(errorMessage(error));
     } finally {
       submitting.set(false);
+    }
+  };
+
+  const submitSetup = async () => {
+    if (setupSubmitting()) return;
+    const value = setupPassword();
+    const confirm = setupConfirm();
+    if (!value) {
+      setupValidation.set("请输入要设置的管理员密码");
+      return;
+    }
+    if (value !== confirm) {
+      setupValidation.set("两次输入的密码不一致");
+      return;
+    }
+    setupValidation.set("");
+    setupError.set("");
+    setupSubmitting.set(true);
+    try {
+      await updateAuthSettings({
+        authEnabled: true,
+        password: value,
+        passwordConfirm: confirm,
+      });
+      await login(value);
+      setupPassword.set("");
+      setupConfirm.set("");
+      toast("管理员密码已设置，登录成功", { kind: "success" });
+      props.onEnter?.();
+      status.refetch();
+    } catch (error) {
+      setupError.set(errorMessage(error));
+    } finally {
+      setupSubmitting.set(false);
     }
   };
 
@@ -297,7 +337,66 @@ export function LoginPage(props: { onEnter?: () => void }) {
               </If>
 
               <If when={status()!.authEnabled && !status()!.loggedIn && !status()!.passwordSet}>
-                <NoPasswordPanel setupState={status()!.setupState} onRetry={retry} />
+                <View class="gap-4">
+                  <PanelHeader title="设置管理员密码" icon={KeyRound} tone="warning" />
+                  <Text class="text-sm leading-5 text-muted-foreground">
+                    服务端已开启登录保护但尚未设置管理员密码。请先设置密码并完成登录。
+                  </Text>
+                  <Field invalid={setupValidation().length > 0}>
+                    <FieldLabel><Text>管理员密码</Text></FieldLabel>
+                    <Input
+                      value={setupPassword()}
+                      onChange={({ value }) => {
+                        setupPassword.set(value);
+                        if (setupValidation()) setupValidation.set("");
+                        if (setupError()) setupError.set("");
+                      }}
+                      placeholder="请输入要设置的管理员密码"
+                      accessibilityLabel="管理员密码"
+                      masked={true}
+                      autoComplete="new-password"
+                      maxLength={256}
+                    />
+                    <FieldError>{setupValidation()}</FieldError>
+                  </Field>
+                  <Field invalid={setupValidation().length > 0}>
+                    <FieldLabel><Text>确认密码</Text></FieldLabel>
+                    <Input
+                      value={setupConfirm()}
+                      onChange={({ value }) => {
+                        setupConfirm.set(value);
+                        if (setupValidation()) setupValidation.set("");
+                        if (setupError()) setupError.set("");
+                      }}
+                      onSubmit={submitSetup}
+                      placeholder="请再次输入管理员密码"
+                      accessibilityLabel="确认密码"
+                      masked={true}
+                      autoComplete="new-password"
+                      maxLength={256}
+                    />
+                  </Field>
+                  <If when={setupError()}>
+                    <Alert variant="destructive" icon="triangle-alert">
+                      <AlertTitle>设置管理员密码失败</AlertTitle>
+                      <AlertDescription>{setupError()}</AlertDescription>
+                    </Alert>
+                  </If>
+                  <Button
+                    class="w-full"
+                    loading={setupSubmitting()}
+                    disabled={!setupPassword() || !setupConfirm() || setupSubmitting()}
+                    onPress={submitSetup}
+                    accessibilityLabel="设置管理员密码"
+                  >
+                    <Icon icon={KeyRound} size={16} class="text-current" />
+                    <Text class="text-sm text-current">设置管理员密码</Text>
+                  </Button>
+                  <Button variant="outline" size="sm" onPress={retry} accessibilityLabel="重新检查登录状态">
+                    <Icon icon={RefreshCw} size={14} class="text-current" />
+                    <Text class="text-sm text-current">重新检查</Text>
+                  </Button>
+                </View>
               </If>
 
               <If when={status()!.authEnabled && !status()!.loggedIn && status()!.passwordSet}>

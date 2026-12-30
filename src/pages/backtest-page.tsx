@@ -334,7 +334,7 @@ function ParameterizedResultPanel(props: { result: ParameterizedResult; strategi
       <If when={result().warnings.length > 0}>
         <Alert variant="warning" icon="info">
           <AlertTitle>回测提示</AlertTitle>
-          <AlertDescription>{result().warnings.join(" · ")}</AlertDescription>
+          <AlertDescription>{result().warnings.map((warning) => localizedBacktestWarning(warning)).join(" · ")}</AlertDescription>
         </Alert>
       </If>
 
@@ -1367,6 +1367,13 @@ function EvaluationRow(props: { item: BacktestResultItem; expanded: boolean; onT
 // ---------------------------------------------------------------------------
 // Page
 // ---------------------------------------------------------------------------
+
+function localizedBacktestWarning(value: string): string {
+  if (/Open position was marked to the final close at window end/i.test(value)) {
+    return "回测窗口结束时仍有持仓，已按窗口最后收盘价平仓计算。";
+  }
+  return value;
+}
 
 export function BacktestPage() {
   const tab = signal("parameterized");

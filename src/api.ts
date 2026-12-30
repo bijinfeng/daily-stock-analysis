@@ -62,8 +62,15 @@ export interface MarketSnapshot {
 function configuredBase(): string {
   const fromHost = host.available() ? host.params.apiBase : undefined;
   const fromProcess = typeof process !== "undefined" ? process.env.DSA_API_BASE : undefined;
-  const value = fromHost ?? fromProcess ?? DEFAULT_API_BASE;
-  return String(value).replace(/\/+$/, "");
+  const explicit = fromHost ?? fromProcess;
+  if (explicit) return String(explicit).replace(/\/+$/, "");
+  // Browser web build: same-origin by default (nginx proxies /api).
+  // Desktop / non-http hosts keep the local sidecar default.
+  const scope = globalThis as { location?: { protocol?: string } };
+  if (scope.location && (scope.location.protocol === "http:" || scope.location.protocol === "https:")) {
+    return "";
+  }
+  return DEFAULT_API_BASE;
 }
 
 export function apiBase(): string {
@@ -202,7 +209,7 @@ export interface AuthStatus {
 }
 
 export function fetchAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
-  return getJson<AuthStatus>("/api/auth/status", signal);
+  return getJson<AuthStatus>("/api/v1/auth/status", signal);
 }
 
 export function login(password: string): Promise<{ ok: boolean; authEnabled: boolean }> {
@@ -211,6 +218,28 @@ export function login(password: string): Promise<{ ok: boolean; authEnabled: boo
 
 export function logout(): Promise<{ ok: boolean }> {
   return postJson("/api/auth/logout");
+}
+
+export interface AuthSettingsInput {
+  authEnabled?: boolean;
+  password?: string;
+  passwordConfirm?: string;
+  currentPassword?: string;
+}
+
+/** Enables/disables auth and sets the initial admin password. */
+export function updateAuthSettings(input: AuthSettingsInput): Promise<AuthStatus> {
+  return postJson<AuthStatus>("/api/v1/auth/settings", input);
+}
+
+export interface ChangePasswordInput {
+  currentPassword: string;
+  newPassword: string;
+  newPasswordConfirm: string;
+}
+
+export function changePassword(input: ChangePasswordInput): Promise<void> {
+  return postJson<void>("/api/v1/auth/change-password", input);
 }
 
 export interface PluginStatus {
@@ -238,11 +267,44 @@ export interface Health {
   status: string;
   timestamp: string;
   version: string;
-  uptime_seconds: number;
+  uptime_seconds?: number;
+  uptimeSeconds?: number;
 }
 
 export function fetchHealth(signal?: AbortSignal): Promise<Health> {
   return getJson<Health>("/api/health", signal);
+}
+
+// ---------------------------------------------------------------------------
+// 首页概览（自选 / 创建分析）
+// ---------------------------------------------------------------------------
+
+export interface WatchlistResponse {
+  stock_codes: string[];
+  message?: string;
+}
+
+export function fetchWatchlist(signal?: AbortSignal): Promise<WatchlistResponse> {
+  return getJson<WatchlistResponse>("/api/v1/stocks/watchlist", signal);
+}
+
+export interface AnalyzeResponse {
+  status?: string;
+  message?: string;
+  record_id?: number | null;
+  query_id?: string | null;
+  task_id?: string | null;
+  summary?: {
+    operation_advice?: string | null;
+    action?: string | null;
+    sentiment_score?: number | null;
+    analysis_summary?: string | null;
+  } | null;
+  meta?: { stock_code?: string; stock_name?: string } | null;
+}
+
+export function analyzeStock(stockCode: string): Promise<AnalyzeResponse> {
+  return postJson<AnalyzeResponse>("/api/v1/analysis/analyze", { stock_code: stockCode });
 }
 
 // ---------------------------------------------------------------------------

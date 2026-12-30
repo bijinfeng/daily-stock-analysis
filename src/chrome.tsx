@@ -1,4 +1,4 @@
-import { Image, Scroll, Text, View, signal, windowSize, type JSX } from "nsh";
+import { Image, Scroll, Text, View, resource, signal, windowSize, type JSX } from "nsh";
 import { Head } from "nsh/web";
 import { Icon } from "nsh-icon";
 import {
@@ -31,7 +31,6 @@ import {
   Badge,
   Button,
   Input,
-  Progress,
   Sheet,
   SheetClose,
   SheetContent,
@@ -43,8 +42,11 @@ import {
 } from "nsh-ui";
 import brandIcon from "../assets/icon.svg";
 import { ROUTE_TITLES, NAV_SECTIONS, type NavIcon, type RouteId } from "./routes";
-import { mobileNavOpen, navigate, route, setMobileNavOpen } from "./router";
+import { mobileNavOpen, navigate, route, setMobileNavOpen, unknownRoute } from "./router";
 import { appearance, setAppearance } from "./store";
+import { fetchAlertRules, fetchHealth, fetchPlugins, type Health, type PluginStatus } from "./api";
+import { pluginStateLabel } from "./format";
+import { openSettingsSection } from "./pages/settings-page";
 import { Contract } from "dsa-native";
 
 const NATIVE_SUMMARY = Contract.summary();
@@ -83,8 +85,82 @@ function navLabel(id: string, fallback: string) {
   return NAV_LABELS[id] ?? fallback;
 }
 
+function todayLabel(): string {
+  const now = new Date();
+  const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} · ${weekdays[now.getDay()]}`;
+}
+
+function clockOf(timestamp: string | null | undefined): string {
+  if (!timestamp) return "—";
+  const match = timestamp.match(/T(\d{2}:\d{2})/);
+  if (match) return match[1];
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return timestamp;
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function formatUptimeSeconds(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return "—";
+  const total = Math.floor(value);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  return hours > 0 ? `${hours} 时 ${minutes} 分` : `${minutes} 分 ${total % 60} 秒`;
+}
+
+function isMarketPlugin(plugin: PluginStatus): boolean {
+  return (
+    plugin.id.startsWith("market") ||
+    (plugin.providers ?? []).some((provider) => provider.startsWith("market"))
+  );
+}
+
+const SEARCH_ROUTES: { keys: string[]; route: RouteId }[] = [
+  { keys: ["今日概览", "概览", "首页", "home", "overview"], route: "home" },
+  { keys: ["策略问股", "问股", "agent", "策略", "chat"], route: "agent" },
+  { keys: ["智能选股", "选股", "screener", "screen"], route: "screener" },
+  { keys: ["真实持仓", "持仓", "组合", "portfolio", "holdings"], route: "holdings" },
+  { keys: ["决策信号", "信号", "signals", "signal"], route: "signals" },
+  { keys: ["历史回测", "回测", "backtest"], route: "backtest" },
+  { keys: ["提醒", "alerts", "alert"], route: "alerts" },
+  { keys: ["数据中心", "数据", "行情", "data", "quote"], route: "data" },
+  { keys: ["token 用量", "用量", "usage", "token"], route: "usage" },
+  { keys: ["系统设置", "设置", "settings", "插件"], route: "settings" },
+  { keys: ["登录", "login"], route: "login" },
+];
+
+function runGlobalSearch(raw: string) {
+  const needle = raw.trim().toLowerCase();
+  if (!needle) return;
+  const match = SEARCH_ROUTES.find((entry) =>
+    entry.keys.some((key) => needle.includes(key.toLowerCase())),
+  );
+  if (match) {
+    if (match.route === "settings" && needle.includes("插件")) openSettingsSection("plugins");
+    navigate(match.route);
+    return;
+  }
+  toast(`未找到与“${raw.trim()}”匹配的页面或命令`, { kind: "info" });
+}
+
 function SidebarNav() {
   const active = () => route();
+  const alerts = resource(() => "sidebar-alerts", async (_key, { signal: abort }) => {
+    try {
+      return await fetchAlertRules({ page_size: 100 }, abort);
+    } catch {
+      return null;
+    }
+  });
+  const health = resource(() => "sidebar-health", async (_key, { signal: abort }) => {
+    try {
+      return await fetchHealth(abort);
+    } catch {
+      return null;
+    }
+  });
+  const enabledAlerts = () => (alerts()?.items ?? []).filter((rule) => rule.enabled).length;
   return (
     <View class="flex-1 gap-4 overflow-hidden">
       <View class="gap-2 px-3 pt-4">
@@ -92,7 +168,7 @@ function SidebarNav() {
         <Button
           variant="outline"
           size="sm"
-          onPress={() => toast("全局搜索暂为静态预览", { kind: "info" })}
+          onPress={() => toast("请在顶栏搜索框输入页面名称，例如“提醒”或“设置”", { kind: "info" })}
           class="w-full justify-start bg-card/70 px-2 text-muted-foreground"
         >
           <Icon icon={Search} size={14} class="text-current" />
@@ -125,8 +201,10 @@ function SidebarNav() {
                       <Text class="flex-1 truncate text-left text-sm text-current">
                         {navLabel(item().id, "今日概览")}
                       </Text>
-                      <If when={item().id === "alerts"}>
-                        <Badge variant="warning" class="px-1.5 py-0 text-xs tabular-nums">2</Badge>
+                      <If when={item().id === "alerts" && enabledAlerts() > 0}>
+                        <Badge variant="warning" class="px-1.5 py-0 text-xs tabular-nums">
+                          {enabledAlerts()}
+                        </Badge>
                       </If>
                     </Button>
                   );
@@ -141,16 +219,23 @@ function SidebarNav() {
         <Button
           variant="outline"
           size="sm"
-          onPress={() => toast("插件中心已纳入下一阶段", { kind: "info" })}
+          onPress={() => {
+            openSettingsSection("plugins");
+            navigate("settings");
+          }}
           class="w-full justify-start bg-card/70 text-sidebar-foreground"
         >
           <Icon icon={Bot} size={16} class="text-current" />
           <Text class="flex-1 text-left text-sm text-current">插件中心</Text>
-          <Badge variant="secondary">即将支持</Badge>
         </Button>
         <View class="flex-row items-center justify-between px-1">
-          <Text class="text-xs text-muted-foreground">v0.1 Preview</Text>
-          <Badge variant="secondary" presentation="dot">本地模式</Badge>
+          <Text class="text-xs text-muted-foreground">v{health()?.version || NATIVE_SUMMARY.apiVersion}</Text>
+          <Badge
+            variant={health()?.status === "ok" ? "success" : "secondary"}
+            presentation="dot"
+          >
+            {health() ? (health()!.status === "ok" ? "服务正常" : health()!.status) : "连接中"}
+          </Badge>
         </View>
       </View>
     </View>
@@ -191,9 +276,11 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
       </If>
 
       <View class="min-w-0 flex-row items-baseline gap-2">
-        <Text class="truncate text-base font-semibold text-foreground" role="header" accessibilityLevel={1}>{ROUTE_TITLES[route()]}</Text>
+        <Text class="truncate text-base font-semibold text-foreground" role="header" accessibilityLevel={1}>
+          {unknownRoute() ? "页面未找到" : ROUTE_TITLES[route()]}
+        </Text>
         <If when={!compact()}>
-          <Text class="truncate text-xs text-muted-foreground">2026-12-28 · 周一 · 已收盘</Text>
+          <Text class="truncate text-xs text-muted-foreground">{todayLabel()}</Text>
         </If>
       </View>
 
@@ -204,7 +291,7 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
           <Input
             value={searchQuery()}
             onChange={({ value }) => searchQuery.set(value)}
-            onSubmit={() => toast("全局搜索暂为静态预览", { kind: "info" })}
+            onSubmit={() => runGlobalSearch(searchQuery())}
             placeholder="搜索股票、代码或命令"
             accessibilityLabel="全局搜索"
             size="sm"
@@ -251,15 +338,6 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
         >
           <Icon icon={BellRing} size={16} />
         </Button>
-        <Button
-          variant="ghost"
-          iconOnly
-          accessibilityLabel="更多操作"
-          tooltip={<Tooltip>更多操作</Tooltip>}
-          onPress={() => toast("这是静态预览中的更多操作", { kind: "info" })}
-        >
-          <Icon icon={Ellipsis} size={16} />
-        </Button>
       </View>
     </View>
   );
@@ -267,29 +345,55 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean }) {
 
 function StatusBar() {
   const compact = () => windowSize().width < 1050;
+  const health = resource(() => "status-health", async (_key, { signal: abort }) => {
+    try {
+      return await fetchHealth(abort);
+    } catch {
+      return null;
+    }
+  });
+  const plugins = resource(() => "status-plugins", async (_key, { signal: abort }) => {
+    try {
+      return await fetchPlugins(abort);
+    } catch {
+      return null;
+    }
+  });
+  const connected = () => health()?.status === "ok";
+  const marketPlugins = () => (plugins()?.statuses ?? []).filter(isMarketPlugin);
+  const healthySources = () =>
+    marketPlugins().filter((plugin) => plugin.state === "running" || plugin.state === "initialized").length;
   return (
     <View class="h-7 shrink-0 flex-row items-center gap-3 border-t border-border bg-muted px-3 text-xs text-muted-foreground">
       <View class="flex-row items-center gap-1.5">
-        <Icon icon={Wifi} size={12} class="text-success" />
-        <Text class="text-xs text-current">连接正常</Text>
+        <Icon
+          icon={Wifi}
+          size={12}
+          class={connected() ? "text-success" : health.error() ? "text-destructive" : "text-muted-foreground"}
+        />
+        <Text class="text-xs text-current">
+          {connected() ? "连接正常" : health.error() ? "连接失败" : health() ? `服务状态 ${health()!.status}` : "连接中…"}
+        </Text>
       </View>
-      <If when={!compact()}>
+      <If when={!compact() && health()}>
         <View class="h-3 w-px bg-border" />
         <View class="flex-row items-center gap-1.5">
           <Icon icon={Database} size={12} class="text-current" />
-          <Text class="text-xs text-current">数据更新 15:32</Text>
+          <Text class="text-xs text-current">服务端时间 {clockOf(health()?.timestamp)}</Text>
         </View>
       </If>
       <View class="h-3 w-px bg-border" />
       <View class="flex-row items-center gap-1.5">
-        <Icon icon={ShieldCheck} size={12} class="text-success" />
-        <Text class="text-xs text-current">数据源 3/4 正常</Text>
+        <Icon icon={ShieldCheck} size={12} class={plugins() ? "text-success" : "text-muted-foreground"} />
+        <Text class="text-xs text-current">
+          {plugins()
+            ? `数据源 ${healthySources()}/${marketPlugins().length} 正常`
+            : plugins.error()
+              ? "数据源不可用"
+              : "数据源检查中"}
+        </Text>
       </View>
       <View class="flex-1" />
-      <If when={!compact()}>
-        <Text class="text-xs text-current">后台任务 2</Text>
-        <View class="h-3 w-px bg-border" />
-      </If>
       <Text class="text-xs text-current">Rust Core {NATIVE_SUMMARY.apiVersion} · {NATIVE_SUMMARY.stage}</Text>
     </View>
   );
@@ -299,6 +403,7 @@ const PRODUCT_TITLE = "股票智能分析";
 
 /** The document/window title for page `id`: the product name on the home page. */
 export function titleOf(id: RouteId): string {
+  if (unknownRoute()) return `页面未找到 · ${PRODUCT_TITLE}`;
   return id === "home" ? PRODUCT_TITLE : `${ROUTE_TITLES[id]} · ${PRODUCT_TITLE}`;
 }
 
@@ -322,90 +427,99 @@ export function Shell(props: { onRefresh: () => void; refreshing: boolean; child
 }
 
 export function RightContextPanel() {
+  const health = resource(() => "right-health", async (_key, { signal: abort }) => {
+    try {
+      return await fetchHealth(abort);
+    } catch {
+      return null;
+    }
+  });
+  const plugins = resource(() => "right-plugins", async (_key, { signal: abort }) => {
+    try {
+      return await fetchPlugins(abort);
+    } catch {
+      return null;
+    }
+  });
+  const marketPlugins = () => (plugins()?.statuses ?? []).filter(isMarketPlugin);
   return (
     <View class="hidden w-80 shrink-0 flex-col border-l border-border bg-card min-[1360px]:flex">
       <Scroll class="flex-1 min-h-0" contentClass="gap-5 p-4">
-        <View class="gap-3">
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>最近一次分析</Text>
-            <Badge variant="success" presentation="dot">已完成</Badge>
-          </View>
-          <View class="gap-1">
-            <View class="flex-row items-baseline justify-between gap-3">
-              <View class="gap-0.5">
-                <Text class="text-base font-semibold text-foreground">贵州茅台</Text>
-                <Text class="font-mono text-xs text-muted-foreground">600519 · 沪市</Text>
-              </View>
-              <View class="items-end">
-                <Text class="font-mono text-lg font-semibold tabular-nums text-foreground">82</Text>
-                <Text class="text-xs text-muted-foreground">综合评分</Text>
-              </View>
-            </View>
-          </View>
-          <Progress value={82} accessibilityLabel="综合评分 82" trackClass="h-1.5" />
-          <View class="flex-row flex-wrap gap-1.5">
-            <Badge variant="info">基本面稳健</Badge>
-            <Badge variant="warning">估值偏高</Badge>
-            <Badge variant="secondary">建议观察</Badge>
-          </View>
-          <Text class="text-sm leading-5 text-muted-foreground">
-            盈利质量维持高位，现金流与品牌壁垒仍强；短期估值已接近近三年高位，等待更佳赔率。
+        <View class="gap-2.5">
+          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+            系统状态
           </Text>
-          <Button
-            variant="outline"
-            size="sm"
-            onPress={() => navigate("agent")}
-            class="w-full justify-between"
-          >
-            <Text class="text-sm text-current">查看完整报告</Text>
-            <Icon icon={ChevronRight} size={14} class="text-current" />
-          </Button>
+          <If when={health()}>
+            <View class="gap-1">
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class="text-sm text-foreground">宿主服务</Text>
+                <Badge variant={health()?.status === "ok" ? "success" : "warning"} presentation="dot">
+                  {health()?.status}
+                </Badge>
+              </View>
+              <Text class="font-mono text-xs text-muted-foreground">
+                版本 {health()?.version || "—"} · 运行 {formatUptimeSeconds(health()?.uptimeSeconds ?? health()?.uptime_seconds)}
+              </Text>
+            </View>
+          </If>
+          <If when={!health()}>
+            <Text class="text-xs text-muted-foreground">
+              {health.error() ? "无法加载系统健康状态" : "正在检查服务健康状态…"}
+            </Text>
+          </If>
         </View>
 
         <View class="h-px bg-border" />
 
         <View class="gap-2.5">
-          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>数据源健康度</Text>
-          <View class="gap-2">
-            <View class="flex-row items-center gap-2">
-              <Icon icon={CircleCheck} size={14} class="text-success" />
-              <Text class="flex-1 text-sm text-foreground">A 股行情</Text>
-              <Text class="text-xs text-muted-foreground">15:00</Text>
-            </View>
-            <View class="flex-row items-center gap-2">
-              <Icon icon={CircleCheck} size={14} class="text-success" />
-              <Text class="flex-1 text-sm text-foreground">港股与美股</Text>
-              <Text class="text-xs text-muted-foreground">16:08</Text>
-            </View>
-            <View class="flex-row items-center gap-2">
-              <Icon icon={CircleCheck} size={14} class="text-success" />
-              <Text class="flex-1 text-sm text-foreground">新闻与公告</Text>
-              <Text class="text-xs text-muted-foreground">15:28</Text>
-            </View>
-            <View class="flex-row items-center gap-2">
-              <Icon icon={CircleAlert} size={14} class="text-warning" />
-              <Text class="flex-1 text-sm text-foreground">LLM 分析</Text>
-              <Text class="text-xs text-warning">待配置</Text>
-            </View>
-          </View>
+          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+            数据源健康度
+          </Text>
+          <If when={marketPlugins().length === 0}>
+            <Text class="text-xs text-muted-foreground">
+              {plugins.error() ? "无法加载数据源插件状态" : "暂无数据源插件"}
+            </Text>
+          </If>
+          <Each of={marketPlugins()} key={(plugin) => plugin.id}>
+            {(plugin) => (
+              <View class="flex-row items-center gap-2">
+                <Icon
+                  icon={plugin().state === "running" || plugin().state === "initialized" ? CircleCheck : CircleAlert}
+                  size={14}
+                  class={plugin().state === "running" || plugin().state === "initialized" ? "text-success" : "text-warning"}
+                />
+                <Text class="flex-1 truncate text-sm text-foreground">{plugin().name || plugin().id}</Text>
+                <Text class="text-xs text-muted-foreground">{pluginStateLabel(plugin().state)}</Text>
+              </View>
+            )}
+          </Each>
         </View>
 
         <View class="h-px bg-border" />
 
         <View class="gap-2">
-          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>快捷操作</Text>
+          <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
+            快捷操作
+          </Text>
           <Button variant="ghost" size="sm" onPress={() => navigate("screener")} class="w-full justify-start px-2">
             <Icon icon={ListFilter} size={14} class="text-current" />
             <View class="min-w-0 flex-1">
               <Text class="truncate text-sm text-current">运行自选扫描</Text>
             </View>
-            <Badge variant="secondary">2 条规则</Badge>
           </Button>
           <Button variant="ghost" size="sm" onPress={() => navigate("alerts")} class="w-full justify-start px-2">
             <Icon icon={Plus} size={14} class="text-current" />
             <Text class="flex-1 text-left text-sm text-current">创建价格提醒</Text>
           </Button>
-          <Button variant="ghost" size="sm" onPress={() => toast("插件中心已纳入下一阶段", { kind: "info" })} class="w-full justify-start px-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            onPress={() => {
+              openSettingsSection("plugins");
+              navigate("settings");
+            }}
+            class="w-full justify-start px-2"
+          >
             <Icon icon={Bot} size={14} class="text-current" />
             <Text class="flex-1 text-left text-sm text-current">打开插件中心</Text>
           </Button>
@@ -428,6 +542,28 @@ export function RightContextPanel() {
         </View>
       </Scroll>
     </View>
+  );
+}
+
+export function NotFoundPage() {
+  return (
+    <Scroll class="flex-1 min-h-0" contentClass="gap-5 p-4 md:p-6">
+      <View class="items-center justify-center gap-4 rounded-(--radius-lg) border border-dashed border-border bg-card px-6 py-16">
+        <View class="size-11 items-center justify-center rounded-full bg-muted">
+          <Icon icon={CircleAlert} size={20} class="text-muted-foreground" />
+        </View>
+        <Text class="font-mono text-3xl font-semibold text-muted-foreground">404</Text>
+        <View class="max-w-96 items-center gap-1">
+          <Text class="text-base font-semibold text-foreground" role="header" accessibilityLevel={1}>
+            页面未找到
+          </Text>
+          <Text class="text-center text-sm leading-5 text-muted-foreground">
+            你访问的页面不存在或已被移除，请检查地址或返回今日概览。
+          </Text>
+        </View>
+        <Button onPress={() => navigate("home")}>返回今日概览</Button>
+      </View>
+    </Scroll>
   );
 }
 

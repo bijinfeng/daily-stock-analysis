@@ -264,6 +264,24 @@ function MessageBubble(props: { turn: ChatTurn }) {
   );
 }
 
+function friendlyStrategyError(message: string): string {
+  const text = message.trim();
+  if (/name must not contain whitespace/i.test(text)) return "策略名称不能包含空白字符";
+  const yaml = text.match(/invalid yaml:\s*(.*)/i);
+  if (yaml) return `策略 YAML 格式无效：${yaml[1]}`;
+  const mismatch = text.match(/strategy name '([^']*)' does not match requested name '([^']*)'/i);
+  if (mismatch) {
+    return `策略 YAML 中的 name（${mismatch[1]}）与填写的策略名称（${mismatch[2]}）不一致`;
+  }
+  return text;
+}
+
+function isLlmNotConfigured(error: string | null | undefined): boolean {
+  if (!error) return false;
+  const text = error.toLowerCase();
+  return text.includes("no configured llm provider") || text.includes("llm_not_configured");
+}
+
 export function AgentPage() {
   const refreshTick = signal(0);
   const sessionsTick = signal(0);
@@ -389,7 +407,7 @@ export function AgentPage() {
       strategies.refetch();
       toast("自定义策略已创建", { kind: "success", description: name });
     } catch (err) {
-      strategyFormError.set(errorMessage(err));
+      strategyFormError.set(friendlyStrategyError(errorMessage(err)));
     } finally {
       savingStrategy.set(false);
     }
@@ -397,9 +415,10 @@ export function AgentPage() {
 
   const removeStrategy = async (strategy: AgentStrategy) => {
     if (deletingStrategy()) return;
-    deletingStrategy.set(strategy.name);
+    const identifier = strategy.id || strategy.name;
+    deletingStrategy.set(identifier);
     try {
-      await deleteAgentStrategy(strategy.name);
+      await deleteAgentStrategy(identifier);
       if (selectedStrategyId() === strategy.id) selectedStrategyId.set("");
       strategies.refetch();
       toast("策略已删除", { kind: "success", description: strategy.name });
@@ -710,7 +729,17 @@ export function AgentPage() {
         </If>
       </View>
 
-      <If when={unavailable()}>
+      <If when={unavailable() && isLlmNotConfigured(chatError())}>
+        <View class="px-4 md:px-6">
+          <Alert variant="warning" icon="info" role="none">
+            <AlertTitle>尚未配置 LLM Provider</AlertTitle>
+            <AlertDescription>
+              Agent 服务已启动，但未配置可用的 LLM Provider（例如缺少 OPENAI_API_KEY）。请在服务端配置模型凭据后重试。
+            </AlertDescription>
+          </Alert>
+        </View>
+      </If>
+      <If when={unavailable() && !isLlmNotConfigured(chatError())}>
         <View class="px-4 md:px-6">
           <DisabledAlert
             title="策略问股不可用"
