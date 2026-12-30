@@ -6247,7 +6247,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix",
+ "nix 0.30.1",
  "typed-path",
  "windows-sys 0.101.0",
  "zeroize",
