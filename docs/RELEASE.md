@@ -18,6 +18,14 @@ nsh keygen keys/update
 - `keys/update.secret` 是私钥：只保存在发布者本机 / CI Secrets 中，**绝不提交到仓库**（`keys/*.secret` 已加入 `.gitignore`）。
 - `keys/update.pub` 是公钥：内容写入 `nsh.json` 的 `updater.publicKey` 并提交。
 - 丢失私钥后旧客户端无法信任新清单：应使用新密钥并随新版本发布新的公钥。
+- 密钥位置：`keys/update.secret`（与 `keys/update.pub` 同目录，均在仓库根目录的 `keys/` 下；`keys/update.secret` 仅本机保存，被 `.gitignore` 忽略，不会进入 git）。
+- 写入 GitHub Secret `UPDATE_SIGNING_KEY`：
+
+  ```sh
+  base64 -w0 keys/update.secret
+  ```
+
+  复制输出（单行，无换行）作为 Secret 值；macOS 可用 `base64 -i keys/update.secret | tr -d '\n'`。
 
 ## GitHub Secrets
 
