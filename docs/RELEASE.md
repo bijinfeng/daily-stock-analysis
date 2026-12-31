@@ -93,7 +93,7 @@ nsh update-manifest .nsh/out/* \
 
 ## 桌面端连接服务端
 
-桌面客户端本身不带后端，需要连接一个 `dsa-server`，默认地址 `http://127.0.0.1:8000`；可在客户端「设置 → 服务器连接」修改为远程/局域网地址。
+桌面客户端通过 `dsa-native` 的 `EmbeddedServer` 在进程内自动启动 `dsa-server`（随机本地端口，数据目录下 `dsa.db`），开箱即用，无需手动运行服务端；仍可在客户端「设置 → 服务器连接」改为远程/局域网 `dsa-server`（独立服务端默认 `http://127.0.0.1:8000`）。
 
 - **Windows 客户端**：下载并运行 Release 中的 `Daily Stock Analysis-setup.exe`（Inno Setup 6 生成，安装到当前用户 `%LOCALAPPDATA%\Programs\Daily Stock Analysis`，无需管理员权限；新版本安装包可原地升级并保留数据）。未签名 exe 可能触发 SmartScreen，需选择「仍要运行」。
 - **macOS 客户端**：ad-hoc 签名（`--sign -`）的 `.app` 首次打开可能被 Gatekeeper 拦截，可右键 → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/Daily\ Stock\ Analysis.app`；生产分发需 Developer ID 签名 + notarization。

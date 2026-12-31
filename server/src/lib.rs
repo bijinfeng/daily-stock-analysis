@@ -8,6 +8,7 @@ pub mod notify;
 pub mod search;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use axum::Router;
@@ -348,6 +349,19 @@ pub fn register_builtin_plugins(
     Ok(register_builtin_plugins_with(
         host, features, transport, database,
     ))
+}
+
+/// Registers the compiled-in plugins against an already-open database. Used by
+/// the embedded desktop server, which chooses its own data directory instead of
+/// reading `DSA_DATABASE_PATH`.
+pub fn register_builtin_plugins_with_database(
+    host: &PluginHost,
+    features: &str,
+    database: Arc<Database>,
+) -> BuiltinRuntime {
+    let transport: Arc<dyn HttpClient> =
+        Arc::new(LiveHttpClient::new(egress_policy()));
+    register_builtin_plugins_with(host, features, transport, database)
 }
 
 /// Composition helper used by fixture tests and embedded hosts. The feature
@@ -807,6 +821,77 @@ pub async fn bind_local_full(
         state,
         bound,
     })
+}
+
+/// Starts the full DSA server in-process on `listener`, storing SQLite data in
+/// `data_dir/dsa.db` (with pre-migration backups in `data_dir/backups`). Used by
+/// the desktop app's embedded server; runs until the listener/server stops.
+pub async fn serve_embedded(
+    listener: std::net::TcpListener,
+    data_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_embedded_until(listener, data_dir, std::future::pending::<()>()).await
+}
+
+/// Same as [`serve_embedded`], but stops gracefully when `shutdown` resolves.
+pub async fn serve_embedded_until<F>(
+    listener: std::net::TcpListener,
+    data_dir: &Path,
+    shutdown: F,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    std::fs::create_dir_all(data_dir)?;
+    let db_path = data_dir.join("dsa.db");
+    let backup_dir = data_dir.join("backups");
+    std::fs::create_dir_all(&backup_dir)?;
+    let database = open_database_with(Some(&db_path), Some(&backup_dir))?;
+    let host = Arc::new(PluginHost::new());
+    let feature_set = if cfg!(feature = "full") {
+        "full"
+    } else if cfg!(feature = "standard") {
+        "standard"
+    } else {
+        "lite"
+    };
+    let mut builtin = register_builtin_plugins_with_database(&host, feature_set, database);
+    host.init().await?;
+    host.start().await?;
+    builtin.bot.start();
+
+    let ui = Arc::new(RwLock::new(default_ui_registry()));
+    let auth = AuthState::disabled();
+    let desktop = DesktopProof::disabled();
+    let app = build_router_full_with_desktop(
+        host.clone(),
+        ui,
+        auth,
+        desktop,
+        Some(builtin.market_registry.clone()),
+        builtin.backtest.clone(),
+        builtin.alerts.clone(),
+        builtin.portfolio.clone(),
+        builtin.analysis.clone(),
+        builtin.decision_signals.clone(),
+        builtin.notify.clone(),
+        builtin.screening.clone(),
+        Some(builtin.llm.clone()),
+        builtin.usage.clone(),
+        Some(builtin.search.clone()),
+    );
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    tracing::info!(
+        "embedded dsa-server listening on http://{}",
+        listener.local_addr()?
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    builtin.bot.shutdown().await;
+    let _ = host.stop_all().await;
+    Ok(())
 }
 
 #[cfg(test)]

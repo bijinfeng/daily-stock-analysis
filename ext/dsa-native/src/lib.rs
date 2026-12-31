@@ -4,10 +4,13 @@
 use nsh_core::prelude::*;
 use std::collections::BTreeMap;
 
+mod embedded;
+
 /// The Rust bridge exports used by the TSX shell.
 #[native_module("dsa-native")]
 fn native(registry: &mut Registry) {
     registry.module::<Contract>();
+    registry.module::<embedded::EmbeddedServer>();
 }
 
 /// Runtime metadata presented by the TSX shell.

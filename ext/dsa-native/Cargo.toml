@@ -10,3 +10,9 @@ publish = false
 nsh-base = { version = "0.11.1", default-features = false }
 nsh-core = "0.11.1"
 
+# The desktop hosts compile this nshm natively and run dsa-server in-process.
+# The web (wasm32) build must not pull the server, SQLite or Tokio in.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dsa-server = { path = "../../server" }
+tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+

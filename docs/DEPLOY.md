@@ -124,7 +124,7 @@ docker run --rm -p 8000:8000 -v dsa-data:/data \
 
 ### 桌面端连接服务端
 
-桌面客户端（Windows/macOS/Linux）需要连接一个 `dsa-server`，默认 `http://127.0.0.1:8000`，可在客户端「设置 → 服务器连接」修改地址。三种方式：
+桌面客户端（Windows/macOS/Linux）启动时会通过 `dsa-native` 的 `EmbeddedServer` 在进程内自动启动 `dsa-server`（随机本地端口，SQLite 数据保存在应用数据目录的 `dsa.db`），**无需用户手动运行 `dsa-server`**；默认连接内嵌服务端，仍可在客户端「设置 → 服务器连接」改为远程/局域网服务器。需要独立服务端时的三种方式：
 
 1. **下载 Release 服务端包**：`dsa-server-<version>-linux-x86_64.tar.gz`、`dsa-server-<version>-macos-aarch64.tar.gz`、`dsa-server-<version>-windows-x86_64.zip`，解压后运行 `dsa-server`（Windows 为 `dsa-server.exe`）。标准 `standard` 档构建不需要 `protoc`。
 2. **Docker 镜像**：`ghcr.io/bijinfeng/daily-stock-analysis:latest`（见上文 GHCR 发布镜像）。
