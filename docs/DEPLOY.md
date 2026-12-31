@@ -122,6 +122,16 @@ docker run --rm -p 8000:8000 -v dsa-data:/data \
 当前 workflow 未发布 `lite` / `full` 变体镜像与独立 web/nginx 镜像；本地仍可用 `just docker-build lite|full` 构建。
 私有 GHCR 镜像需要 `docker login ghcr.io`（用户名 + PAT）；首次发布后需在仓库 Packages 设置中确认包可见性/权限。
 
+### 桌面端连接服务端
+
+桌面客户端（Windows/macOS/Linux）需要连接一个 `dsa-server`，默认 `http://127.0.0.1:8000`，可在客户端「设置 → 服务器连接」修改地址。三种方式：
+
+1. **下载 Release 服务端包**：`dsa-server-<version>-linux-x86_64.tar.gz`、`dsa-server-<version>-macos-aarch64.tar.gz`、`dsa-server-<version>-windows-x86_64.zip`，解压后运行 `dsa-server`（Windows 为 `dsa-server.exe`）。标准 `standard` 档构建不需要 `protoc`。
+2. **Docker 镜像**：`ghcr.io/bijinfeng/daily-stock-analysis:latest`（见上文 GHCR 发布镜像）。
+3. **远程/局域网服务器**：服务端监听 `0.0.0.0:8000`，客户端在「设置 → 服务器连接」填 `http://<host>:8000`。
+
+Windows 桌面安装包：Release 资产 `Daily Stock Analysis-setup.exe`（Inno Setup 6 生成；安装到当前用户，无需管理员权限）。macOS 桌面包使用 ad-hoc 签名时首次打开需右键 → 打开，或 `xattr -dr com.apple.quarantine "/Applications/Daily Stock Analysis.app"`；正式分发需要 Developer ID 签名与 notarization。
+
 ## 5. 验证记录与限制
 
 - `cargo check` 三档（`lite` / `standard` / `full`）均通过；`just build-server-lite`

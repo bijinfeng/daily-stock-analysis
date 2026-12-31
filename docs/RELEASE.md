@@ -60,10 +60,10 @@ nsh keygen keys/update
 
 3. `.github/workflows/release.yml` 自动执行：
    - `validate`：校验 tag（`vX.Y.Z`）与 `nsh.json` `version` 一致，并找出上一个版本 tag。
-   - `desktop`（matrix：ubuntu/macos/windows）：`nsh package --target linux|macos|windows`；macOS 有签名 secrets 用 Developer ID，否则 `--sign -` ad-hoc。
+   - `desktop`（matrix：ubuntu/macos/windows）：`nsh package --target linux|macos|windows`；Windows job 先安装 Inno Setup 6，产物包含 `<Name>-setup.exe` 一键安装包（及 `<Name>.iss`）；macOS 有签名 secrets 用 Developer ID，否则 `--sign -` ad-hoc。macOS / Windows job 同时构建服务端二进制并上传 `dsa-server-<version>-macos-aarch64.tar.gz` / `dsa-server-<version>-windows-x86_64.zip`。
    - `server`：`cargo build --release --locked -p dsa-server`（standard 档）+ `nsh package --target web`，打包 `dsa-server-<version>-linux-x86_64.tar.gz` 与 `dsa-web-<version>.tar.gz`。
    - `docker`：构建并推送 `ghcr.io/bijinfeng/daily-stock-analysis`（`latest`、semver 版本 tag、sha 短 tag，`DSA_FEATURES=standard`，`linux/amd64`）。
-   - `release`：写入签名私钥，生成/读取 `CHANGES.md`（缺省用上一 tag 的 `git log`），下载上一版本归档并生成差分补丁，运行 `nsh update-manifest`，用 `gh` 创建 GitHub Release 并上传归档、补丁、`latest.json`、`latest.json.sig`、`notes*.md`。
+   - `release`：写入签名私钥，生成/读取 `CHANGES.md`（缺省用上一 tag 的 `git log`），下载上一版本归档并生成差分补丁，运行 `nsh update-manifest`（只接收桌面归档，排除 `dsa-server-*` / `dsa-web-*`），用 `gh` 创建 GitHub Release 并上传桌面归档、Windows `<Name>-setup.exe`/`.iss`、三平台服务端二进制、补丁、`latest.json`、`latest.json.sig`、`notes*.md`。
 
 也可在 Actions 页面手动触发 `workflow_dispatch`：可指定 `tag`（默认 `v<nsh.json version>`）与 `push`（是否推送 GHCR 镜像，默认否）。
 
@@ -90,6 +90,24 @@ nsh update-manifest .nsh/out/* \
   --key keys/update.secret \
   --base-url https://github.com/bijinfeng/daily-stock-analysis/releases/download/v1.0.0
 ```
+
+## 桌面端连接服务端
+
+桌面客户端本身不带后端，需要连接一个 `dsa-server`，默认地址 `http://127.0.0.1:8000`；可在客户端「设置 → 服务器连接」修改为远程/局域网地址。
+
+- **Windows 客户端**：下载并运行 Release 中的 `Daily Stock Analysis-setup.exe`（Inno Setup 6 生成，安装到当前用户 `%LOCALAPPDATA%\Programs\Daily Stock Analysis`，无需管理员权限；新版本安装包可原地升级并保留数据）。未签名 exe 可能触发 SmartScreen，需选择「仍要运行」。
+- **macOS 客户端**：ad-hoc 签名（`--sign -`）的 `.app` 首次打开可能被 Gatekeeper 拦截，可右键 → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/Daily\ Stock\ Analysis.app`；生产分发需 Developer ID 签名 + notarization。
+- **启动服务端**（三选一）：
+  1. 下载 Release 对应平台服务端包并运行：
+     - Linux：`dsa-server-<version>-linux-x86_64.tar.gz`
+     - macOS：`dsa-server-<version>-macos-aarch64.tar.gz`
+     - Windows：`dsa-server-<version>-windows-x86_64.zip`
+     ```sh
+     tar -xzf dsa-server-<version>-linux-x86_64.tar.gz
+     DSA_LISTEN_ADDR=127.0.0.1:8000 DSA_DATABASE_PATH=./dsa.db ./dsa-server
+     ```
+  2. 使用 Docker 镜像：`docker run --rm -p 8000:8000 -v dsa-data:/data ghcr.io/bijinfeng/daily-stock-analysis:latest`
+  3. 连接远程/局域网服务器：在客户端「设置 → 服务器连接」填写 `http://<host>:8000`（服务端需 `DSA_LISTEN_ADDR=0.0.0.0:8000` 并注意防火墙/认证设置）。
 
 ## 回滚
 

@@ -116,6 +116,19 @@ jobs:
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security import "$RUNNER_TEMP/cert.p12" -k build.keychain -P "$P12_PASSWORD" -A
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" build.keychain
+      - name: Install Inno Setup 6 (Windows installer)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem "C:\Program Files (x86)\Inno Setup*","C:\Program Files\Inno Setup*" -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($iscc) {
+            $iscc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            Write-Host "ISCC: $($iscc.FullName)"
+          } else {
+            Write-Error "ISCC.exe not found after installing Inno Setup"
+            exit 1
+          }
       - name: Package desktop app
         shell: bash
         env:
@@ -138,6 +151,31 @@ jobs:
         with:
           name: desktop-${{ matrix.target }}
           path: .nsh/out/
+          if-no-files-found: error
+      - name: Build server (macOS)
+        if: matrix.target == 'macos'
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p dsa-server
+          mkdir -p server-dist
+          tar -C target/release -czf "server-dist/dsa-server-${VERSION}-macos-aarch64.tar.gz" dsa-server
+      - name: Build server (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          cargo build --release --locked -p dsa-server
+          New-Item -ItemType Directory -Force -Path server-dist | Out-Null
+          Compress-Archive -Path target/release/dsa-server.exe -DestinationPath "server-dist/dsa-server-$env:VERSION-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        if: matrix.target != 'linux'
+        with:
+          name: server-${{ matrix.target }}
+          path: server-dist/
           if-no-files-found: error
 
   server:
@@ -241,6 +279,11 @@ jobs:
         with:
           name: server
           path: dist/server
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: server-*
+          path: dist/server-other
+          merge-multiple: true
       - name: Write signing key
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -281,7 +324,7 @@ jobs:
           PREV_TAG: ${{ needs.validate.outputs.prev_tag }}
         run: |
           set -euo pipefail
-          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name "*-${VERSION}-*.tar.gz" -o -name "*-${VERSION}-*.zip" -o -name "*-${VERSION}-*.tar.zst" -o -name "*-${VERSION}-*.dmg" \) | sort)
+          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name "*-${VERSION}-*.tar.gz" -o -name "*-${VERSION}-*.zip" -o -name "*-${VERSION}-*.tar.zst" -o -name "*-${VERSION}-*.dmg" \) ! -name "dsa-server-*" ! -name "dsa-web-*" | sort)
           if [ "${#ARCHIVES[@]}" -eq 0 ]; then echo "no desktop archives found" >&2; exit 1; fi
           ARGS=("${ARCHIVES[@]}"
             --notes release-notes.md
@@ -302,9 +345,10 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name "*-${VERSION}-*.tar.gz" -o -name "*-${VERSION}-*.zip" -o -name "*-${VERSION}-*.tar.zst" -o -name "*-${VERSION}-*.dmg" \) | sort)
-          mapfile -t SERVER_ASSETS < <(find dist/server -type f -name '*.tar.gz' | sort)
-          ASSETS=("${ARCHIVES[@]}" "${SERVER_ASSETS[@]}" latest.json latest.json.sig)
+          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name "*-${VERSION}-*.tar.gz" -o -name "*-${VERSION}-*.zip" -o -name "*-${VERSION}-*.tar.zst" -o -name "*-${VERSION}-*.dmg" \) ! -name "dsa-server-*" ! -name "dsa-web-*" | sort)
+          mapfile -t SERVER_ASSETS < <(find dist/server dist/server-other -type f \( -name '*.tar.gz' -o -name '*.zip' \) 2>/dev/null | sort)
+          mapfile -t WINDOWS_INSTALLERS < <(find dist/desktop -type f \( -name '*-setup.exe' -o -name '*.iss' \) 2>/dev/null | sort)
+          ASSETS=("${ARCHIVES[@]}" "${WINDOWS_INSTALLERS[@]}" "${SERVER_ASSETS[@]}" latest.json latest.json.sig)
           shopt -s nullglob
           for file in *.patch notes*.md; do
             ASSETS+=("$file")
