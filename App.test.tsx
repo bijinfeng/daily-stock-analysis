@@ -3,6 +3,13 @@ import { apiBase, errorMessage } from "./src/api";
 import { fmtDateTime } from "./src/format";
 import { formatUpdateProgress, updateProgressPercent } from "./src/updater";
 import { titleBarPadding } from "./src/titlebar";
+import {
+  SERVER_BASE_KEY,
+  clearServerOverride,
+  normalizeServerBase,
+  setServerOverride,
+  validateServerBase,
+} from "./src/server-config";
 
 const API = "http://127.0.0.1:8000";
 
@@ -252,7 +259,7 @@ test("opens the navigation sheet in a narrow window", async () => {
 });
 
 test("reads the native contract version from Rust", async () => {
-  const app = await open("./App.tsx", { width: 1440, height: 900 });
+  const app = await open("./App.tsx", { width: 1440, height: 900, network: homeRoutes() });
   expect(app.texts()).toContain("服务版本 0.1.0");
 });
 
@@ -3963,4 +3970,151 @@ test("Round U: update check error is Chinese and retries successfully", async ()
   failCheck = false;
   await app.press("label:重试更新操作");
   await app.waitFor("当前已是最新版本");
+});
+
+
+// ---------------------------------------------------------------------------
+// Round V：服务端连接设置与离线引导
+// ---------------------------------------------------------------------------
+
+test("Round V: server base normalization and validation", () => {
+  expect(normalizeServerBase("  http://127.0.0.1:8000/// ")).toBe("http://127.0.0.1:8000");
+  expect(normalizeServerBase("https://api.example.com/dsa/")).toBe("https://api.example.com/dsa");
+  expect(normalizeServerBase("   ")).toBe("");
+
+  expect(validateServerBase("http://127.0.0.1:8000/")).toEqual({
+    ok: true,
+    value: "http://127.0.0.1:8000",
+  });
+  expect(validateServerBase("https://stock.example.com")).toEqual({
+    ok: true,
+    value: "https://stock.example.com",
+  });
+  expect(validateServerBase("")).toEqual({ ok: true, value: "" });
+
+  const badScheme = validateServerBase("ftp://127.0.0.1:8000");
+  expect(badScheme.ok).toBe(false);
+  const missingScheme = validateServerBase("127.0.0.1:8000");
+  expect(missingScheme.ok).toBe(false);
+  const jsUrl = validateServerBase("javascript:alert(1)");
+  expect(jsUrl.ok).toBe(false);
+});
+
+test("Round V: server override takes priority, normalizes and clears back to default", () => {
+  try {
+    setServerOverride("  http://192.168.1.10:8000/  ");
+    expect(apiBase()).toBe("http://192.168.1.10:8000");
+    expect(errorMessage(new TypeError("Failed to fetch"))).toBe(
+      "无法连接到服务端 http://192.168.1.10:8000",
+    );
+    expect(errorMessage(new Error("Network request failed: GET /api/health"))).toBe(
+      "无法连接到服务端 http://192.168.1.10:8000",
+    );
+
+    setServerOverride("");
+    expect(apiBase()).toBe("");
+
+    clearServerOverride();
+    expect(apiBase()).toBe("http://127.0.0.1:8000");
+  } finally {
+    clearServerOverride();
+  }
+});
+
+test("Round V: settings tests a remote server, saves it and restores default", async () => {
+  const remote = "http://192.168.1.10:8000";
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${remote}/api/health`]: {
+        body: { status: "ok", timestamp: "2026-12-30T10:00:00Z", version: "0.2.0", uptime_seconds: 3661 },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[服务器连接]");
+  await app.waitFor("当前生效地址");
+  await app.waitFor("来源：默认");
+
+  await app.clear("label:服务端地址");
+  await app.type("label:服务端地址", `${remote}/`);
+  await app.press("label:测试连接");
+  await app.waitFor("服务正常 · 版本 0.2.0 · 运行时长 1 时 1 分 1 秒");
+
+  await app.press("label:保存服务器地址");
+  await app.waitFor("来源：自定义");
+  await app.waitUntil(() => app.storage()[SERVER_BASE_KEY] === remote);
+  expect(app.texts().join(" ")).toContain(remote);
+
+  await app.press("label:恢复默认服务器地址");
+  await app.waitFor("来源：默认");
+  await app.waitUntil(() => !(SERVER_BASE_KEY in app.storage()));
+});
+
+test("Round V: settings test connection failure shows Chinese reason", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes(),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[服务器连接]");
+  await app.waitFor("测试连接");
+  await app.clear("label:服务端地址");
+  await app.type("label:服务端地址", "http://192.168.1.20:8000");
+  await app.press("label:测试连接");
+  await app.waitFor("无法连接到服务端 http://192.168.1.20:8000，请确认服务端已启动且地址正确");
+});
+
+test("Round V: invalid server address shows inline error and is not saved", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes(),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[服务器连接]");
+  await app.waitFor("测试连接");
+  await app.clear("label:服务端地址");
+  await app.type("label:服务端地址", "ftp://127.0.0.1:8000");
+  await app.press("label:保存服务器地址");
+  await app.waitFor("服务端地址必须以 http:// 或 https:// 开头");
+  expect(SERVER_BASE_KEY in app.storage()).toBe(false);
+});
+
+test("Round V: offline prompt appears and jumps to server settings", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/health`]: { error: "connect ECONNREFUSED 127.0.0.1:8000" },
+    }),
+  });
+  await app.waitFor("无法连接到服务端 http://127.0.0.1:8000");
+  await app.waitFor("未连接");
+  expect(app.texts()).toContain("服务版本 未连接");
+  await app.press("label:配置服务器地址");
+  await app.waitFor("当前生效地址");
+  await app.waitFor("来源：默认");
+  await app.waitFor("测试连接");
+});
+
+test("Round V: saved server address restores before first request", async () => {
+  const remote = "http://192.168.1.30:8000";
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    storage: { [SERVER_BASE_KEY]: remote },
+    network: {
+      [`GET ${remote}/api/health`]: {
+        body: { status: "ok", timestamp: "2026-12-30T10:00:00Z", version: "0.2.0", uptimeSeconds: 10 },
+      },
+      [`GET ${remote}/api/v1/auth/status`]: { body: { loggedIn: false, auth_enabled: false } },
+    },
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[服务器连接]");
+  await app.waitFor("来源：自定义");
+  expect(app.texts()).toContain(remote);
 });

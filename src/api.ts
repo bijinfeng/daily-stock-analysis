@@ -1,6 +1,4 @@
-import { host } from "nsh";
-
-const DEFAULT_API_BASE = "http://127.0.0.1:8000";
+import { resolveServerBase, serverAddressLabel } from "./server-config";
 
 export interface ApiErrorBody {
   error?: string;
@@ -59,44 +57,8 @@ export interface MarketSnapshot {
   history: StockHistory;
 }
 
-function isHttpUrl(url: string | undefined | null): boolean {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-function configuredBase(): string {
-  const fromHost = host.available() ? host.params.apiBase : undefined;
-  const fromProcess = typeof process !== "undefined" ? process.env.DSA_API_BASE : undefined;
-  const explicit = fromHost ?? fromProcess;
-  if (explicit) return String(explicit).replace(/\/+$/, "");
-  // Browser web build: same-origin by default (nginx proxies /api).
-  // The NSH web runtime executes the app inside an about:blank iframe, so
-  // `location.protocol` is "about:"; the real page origin lives on
-  // document.baseURI / document.referrer / parent.location. Only fall back
-  // to the local sidecar when no http(s) origin can be found.
-  const scope = globalThis as {
-    location?: { protocol?: string; href?: string };
-    document?: { baseURI?: string; referrer?: string };
-    parent?: { location?: { href?: string } };
-  };
-  if (scope.location && (scope.location.protocol === "http:" || scope.location.protocol === "https:")) {
-    return "";
-  }
-  if (scope.document && (isHttpUrl(scope.document.baseURI) || isHttpUrl(scope.document.referrer))) {
-    return "";
-  }
-  try {
-    const parentHref = scope.parent?.location?.href;
-    if (isHttpUrl(parentHref)) return "";
-  } catch {
-    // cross-origin parent access can throw; ignore
-  }
-  return DEFAULT_API_BASE;
+export function configuredBase(): string {
+  return resolveServerBase().base;
 }
 
 export function apiBase(): string {
@@ -2579,7 +2541,27 @@ function translateErrorText(raw: string): string | null {
   return null;
 }
 
+export function isNetworkFailure(error: unknown): boolean {
+  if (!error) return false;
+  if (error instanceof ApiError) return false;
+  const name = error instanceof Error ? error.name : "";
+  if (name === "AbortError") return false;
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  if (/abort|cancelled|canceled/i.test(raw)) return false;
+  if (error instanceof TypeError) return true;
+  return /network request failed|failed to fetch|fetch failed|networkerror|load failed|err_connection|econnrefused|enotfound|connection refused|network unavailable/i.test(raw);
+}
+
 export function errorMessage(error: unknown, detail?: unknown): string {
+  if (isNetworkFailure(error)) {
+    console.error("[api] network failure:", detail ?? error);
+    return `无法连接到服务端 ${serverAddressLabel()}`;
+  }
   const raw =
     error instanceof ApiError
       ? error.message

@@ -50,12 +50,13 @@ import brandIcon from "../assets/icon.svg";
 import { ROUTE_TITLES, NAV_SECTIONS, type NavIcon, type RouteId } from "./routes";
 import { mobileNavOpen, navigate, route, setMobileNavOpen, unknownRoute } from "./router";
 import { appearance, setAppearance } from "./store";
-import { fetchAlertRules, fetchHealth, fetchPlugins, type Health, type PluginStatus } from "./api";
+import { fetchAlertRules, fetchHealth, fetchPlugins, isNetworkFailure, type Health, type PluginStatus } from "./api";
 import { fmtClock, pluginStateLabel } from "./format";
 import { openSettingsSection } from "./pages/settings-page";
 import { discoveredUpdate } from "./updater";
 import { Contract } from "dsa-native";
 import { titleBarPadding } from "./titlebar";
+import { serverAddressLabel, serverConfigRevision } from "./server-config";
 
 const NATIVE_SUMMARY = Contract.summary();
 const NATIVE_NAVIGATION = Contract.navigation();
@@ -437,12 +438,8 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
 
 function StatusBar() {
   const compact = () => windowSize().width < 1050;
-  const health = resource(() => "status-health", async (_key, { signal: abort }) => {
-    try {
-      return await fetchHealth(abort);
-    } catch {
-      return null;
-    }
+  const health = resource(() => `status-health-${serverConfigRevision()}`, async (_key, { signal: abort }) => {
+    return await fetchHealth(abort);
   });
   const plugins = resource(() => "status-plugins", async (_key, { signal: abort }) => {
     try {
@@ -464,7 +461,7 @@ function StatusBar() {
           class={connected() ? "text-success" : health.error() ? "text-destructive" : "text-muted-foreground"}
         />
         <Text class="text-xs text-current">
-          {connected() ? "连接正常" : health.error() ? "连接失败" : health() ? `服务状态 ${health()!.status}` : "连接中…"}
+          {connected() ? "连接正常" : health.error() ? "未连接" : health() ? `服务状态 ${health()!.status}` : "连接中…"}
         </Text>
       </View>
       <If when={!compact() && health()}>
@@ -486,7 +483,9 @@ function StatusBar() {
         </Text>
       </View>
       <View class="flex-1" />
-      <Text class="text-xs text-current">服务版本 {NATIVE_SUMMARY.apiVersion}</Text>
+      <Text class="text-xs text-current">
+        {health.error() ? "服务版本 未连接" : `服务版本 ${NATIVE_SUMMARY.apiVersion}`}
+      </Text>
     </View>
   );
 }
@@ -499,12 +498,45 @@ export function titleOf(id: RouteId): string {
   return id === "home" ? PRODUCT_TITLE : `${ROUTE_TITLES[id]} · ${PRODUCT_TITLE}`;
 }
 
+function ConnectionBanner() {
+  const health = resource(() => `shell-health-${serverConfigRevision()}`, async (_key, { signal: abort }) => {
+    return await fetchHealth(abort);
+  });
+  const offline = () => Boolean(health.error()) && isNetworkFailure(health.error());
+  return (
+    <If when={offline()}>
+      <View
+        class="flex-row flex-wrap items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2"
+        role="alert"
+      >
+        <Icon icon={CircleAlert} size={14} class="text-destructive" />
+        <Text class="flex-1 text-sm text-foreground">
+          无法连接到服务端 {serverAddressLabel()}
+        </Text>
+        <Button
+          variant="outline"
+          size="sm"
+          onPress={() => {
+            openSettingsSection("server");
+            navigate("settings");
+          }}
+          accessibilityLabel="配置服务器地址"
+        >
+          <Icon icon={Settings} size={14} class="text-current" />
+          <Text class="text-sm text-current">配置服务器地址</Text>
+        </Button>
+      </View>
+    </If>
+  );
+}
+
 export function Shell(props: { onRefresh: () => void; refreshing: boolean; authEnabled?: boolean; onLogout?: () => void; children?: JSX.Element }) {
   const showSidebar = () => windowSize().width >= 1050;
   return (
     <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
       <Head title={titleOf(route())} />
       <TopBar onRefresh={props.onRefresh} refreshing={props.refreshing} authEnabled={props.authEnabled} onLogout={props.onLogout} />
+      <ConnectionBanner />
       <View class="flex-1 min-h-0 flex-row">
         <If when={showSidebar()}>
           <View class="w-56 shrink-0 border-r border-sidebar-border bg-sidebar">

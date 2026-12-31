@@ -115,6 +115,16 @@ import {
   setAppearance,
   type Appearance,
 } from "../store";
+import {
+  clearServerOverride,
+  getServerOverride,
+  resolveServerBase,
+  serverAddressLabel,
+  serverConfigRevision,
+  serverSourceLabel,
+  setServerOverride,
+  validateServerBase,
+} from "../server-config";
 
 type SettingsSection =
   | "overview"
@@ -122,6 +132,7 @@ type SettingsSection =
   | "system-config"
   | "system-ops"
   | "appearance"
+  | "server"
   | "notifications"
   | "integrations"
   | "legacy-import"
@@ -2301,6 +2312,224 @@ function LegacyImportPanel() {
 }
 
 
+function ServerConnectionPanel() {
+  const revision = () => serverConfigRevision();
+  const resolution = () => {
+    revision();
+    return resolveServerBase();
+  };
+  const draft = signal(getServerOverride() ?? resolution().base);
+  const inputError = signal("");
+  const testState = signal<{ kind: "idle" | "testing" | "ok" | "error"; text: string }>({
+    kind: "idle",
+    text: "",
+  });
+
+  const displayBase = () => resolution().base || "当前站点同源";
+  const sourceLabel = () => serverSourceLabel(resolution().source);
+
+  const runTest = async () => {
+    const checked = validateServerBase(draft());
+    if (!checked.ok) {
+      inputError.set(checked.error || "服务端地址格式无效");
+      testState.set({ kind: "idle", text: "" });
+      return;
+    }
+    inputError.set("");
+    const target = checked.value;
+    const label = target || serverAddressLabel();
+    testState.set({ kind: "testing", text: "正在测试连接…" });
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 5000);
+    try {
+      const response = await fetch(`${target}/api/health`, {
+        method: "GET",
+        credentials: "include",
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        testState.set({
+          kind: "error",
+          text: `服务端返回异常状态（HTTP ${response.status}），请确认地址指向 dsa-server`,
+        });
+        return;
+      }
+      let health: Partial<Health> | null = null;
+      try {
+        health = (await response.json()) as Partial<Health>;
+      } catch {
+        health = null;
+      }
+      if (health && health.status && health.status !== "ok") {
+        testState.set({
+          kind: "error",
+          text: `服务异常：${health.status}，请检查服务端日志`,
+        });
+        return;
+      }
+      const version = health?.version || "—";
+      const uptime = formatUptime(health?.uptimeSeconds ?? health?.uptime_seconds);
+      testState.set({
+        kind: "ok",
+        text: `服务正常 · 版本 ${version} · 运行时长 ${uptime}`,
+      });
+    } catch (err) {
+      if (timedOut) {
+        testState.set({ kind: "error", text: "连接超时（5 秒内未响应），请检查服务端地址或网络" });
+        return;
+      }
+      const name = err instanceof Error ? err.name : "";
+      if (name === "AbortError") {
+        testState.set({ kind: "error", text: "连接测试已取消" });
+      } else {
+        testState.set({
+          kind: "error",
+          text: `无法连接到服务端 ${label}，请确认服务端已启动且地址正确`,
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const save = () => {
+    const checked = validateServerBase(draft());
+    if (!checked.ok) {
+      inputError.set(checked.error || "服务端地址格式无效");
+      return;
+    }
+    inputError.set("");
+    try {
+      const saved = setServerOverride(checked.value);
+      draft.set(saved);
+      testState.set({ kind: "idle", text: "" });
+      toast("服务器地址已保存", { kind: "success" });
+    } catch (err) {
+      inputError.set(errorMessage(err));
+    }
+  };
+
+  const restore = () => {
+    clearServerOverride();
+    inputError.set("");
+    testState.set({ kind: "idle", text: "" });
+    draft.set(resolveServerBase().base);
+    toast("已恢复默认服务器地址", { kind: "success" });
+  };
+
+  const testing = () => testState().kind === "testing";
+
+  return (
+    <View class="gap-4">
+      <SectionHeading
+        title="服务器连接"
+        description="配置客户端连接的服务端地址，并测试连通性。"
+      />
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <View class="gap-1">
+            <Text class="text-sm font-medium text-foreground">当前生效地址</Text>
+            <Text class="font-mono text-sm text-foreground">{displayBase()}</Text>
+          </View>
+          <Badge variant={resolution().source === "custom" ? "info" : "secondary"}>
+            {`来源：${sourceLabel()}`}
+          </Badge>
+        </View>
+        <Text class="text-xs text-muted-foreground">
+          优先级：自定义地址 → 应用启动参数 → 环境变量 DSA_API_BASE → Web 同源地址 → 默认本机地址。
+        </Text>
+      </View>
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Field>
+          <FieldLabel>
+            <Text>服务端地址</Text>
+          </FieldLabel>
+          <Input
+            value={draft()}
+            onChange={({ value }) => {
+              draft.set(value);
+              if (inputError()) inputError.set("");
+              if (testState().kind !== "idle") testState.set({ kind: "idle", text: "" });
+            }}
+            placeholder="http://127.0.0.1:8000 或 http://192.168.1.10:8000"
+            accessibilityLabel="服务端地址"
+            autoComplete="url"
+          />
+          <FieldDescription>
+            必须以 http:// 或 https:// 开头；Web 版可留空使用当前站点同源地址，末尾多余斜杠会自动去除。
+          </FieldDescription>
+        </Field>
+        <If when={inputError()}>
+          <Text class="text-xs text-destructive" role="alert">{inputError()}</Text>
+        </If>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            onPress={runTest}
+            disabled={testing()}
+            accessibilityLabel="测试连接"
+          >
+            <Icon icon={RefreshCw} size={14} class="text-current" />
+            <Text class="text-sm text-current">{testing() ? "测试中…" : "测试连接"}</Text>
+          </Button>
+          <Button onPress={save} accessibilityLabel="保存服务器地址">
+            <Text class="text-sm text-current">保存</Text>
+          </Button>
+          <Button
+            variant="ghost"
+            onPress={restore}
+            accessibilityLabel="恢复默认服务器地址"
+          >
+            <Text class="text-sm text-current">恢复默认</Text>
+          </Button>
+        </View>
+        <If when={testState().kind === "ok"}>
+          <Alert variant="success" icon="circle-check">
+            <AlertTitle>连接成功</AlertTitle>
+            <AlertDescription>{testState().text}</AlertDescription>
+          </Alert>
+        </If>
+        <If when={testState().kind === "error"}>
+          <Alert variant="destructive" icon="triangle-alert" role="alert">
+            <AlertTitle>连接失败</AlertTitle>
+            <AlertDescription>{testState().text}</AlertDescription>
+          </Alert>
+        </If>
+        <If when={testState().kind === "testing"}>
+          <View class="flex-row items-center gap-2">
+            <Progress indeterminate trackClass="w-32" accessibilityLabel="正在测试连接" />
+            <Text class="text-xs text-muted-foreground">{testState().text}</Text>
+          </View>
+        </If>
+      </View>
+
+      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-medium text-foreground">如何启动服务端</Text>
+        <Text class="text-sm text-muted-foreground">
+          本机运行：使用 Docker 启动服务端（默认监听 8000 端口）：
+        </Text>
+        <View class="rounded-(--radius-sm) bg-muted px-3 py-2">
+          <Text class="font-mono text-xs text-foreground">
+            docker run --rm -p 8000:8000 ghcr.io/bijinfeng/daily-stock-analysis:latest
+          </Text>
+        </View>
+        <Text class="text-sm text-muted-foreground">
+          也可以从 Release 下载 dsa-server 包，解压后直接运行，默认使用 8000 端口。
+        </Text>
+        <Text class="text-sm text-muted-foreground">
+          如果服务端运行在其他机器上，请在上方填写远程服务端地址，例如 http://192.168.1.10:8000。
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 type UpdatePhase =
   | "idle"
   | "checking"
@@ -2700,6 +2929,7 @@ const SECTION_GROUPS: { title: string; items: SectionItem[] }[] = [
       { id: "system-config", label: "系统配置", icon: SlidersHorizontal },
       { id: "system-ops", label: "系统运维", icon: Server },
       { id: "appearance", label: "外观", icon: Palette },
+      { id: "server", label: "服务器连接", icon: Server },
     ],
   },
   {
@@ -2724,6 +2954,7 @@ const SECTION_DESCRIPTION: Record<SettingsSection, string> = {
   "system-config": "查看并编辑系统配置，支持校验、保存、导出与导入。",
   "system-ops": "查看自检诊断与定时调度状态，并手动触发一次分析。",
   appearance: "外观偏好保存在本机，并立即应用到整个工作台。",
+  server: "配置客户端连接的服务端地址并测试连通性。",
   notifications: "查看已配置的通知渠道并发送测试通知。",
   integrations: "查看 LLM 服务状态、可用模型与行情数据源。",
   "legacy-import": "从旧版 Python 工作区导入自选股票与设置；策略与登录凭据仅检测、不会导入。",
@@ -2757,6 +2988,9 @@ function SectionPanel(props: { section: SettingsSection }) {
       </If>
       <If when={section() === "appearance"}>
         <AppearancePanel />
+      </If>
+      <If when={section() === "server"}>
+        <ServerConnectionPanel />
       </If>
       <If when={section() === "notifications"}>
         <NotificationsPanel />

@@ -16,6 +16,7 @@ import { SignalsPage } from "./src/pages/signals-page";
 import { UsagePage } from "./src/pages/usage-page";
 import { initRouter, navigate, route, unknownRoute } from "./src/router";
 import { restorePreferences } from "./src/store";
+import { restoreServerConfig } from "./src/server-config";
 import { fetchAuthStatus, errorMessage, logout } from "./src/api";
 import type { RouteId } from "./src/routes";
 import { checkForUpdate as checkAppUpdate, setDiscoveredUpdate } from "./src/updater";
@@ -197,4 +198,7 @@ setTranslator((key) => TRANSLATIONS[String(key)] ?? null);
 
 initRouter();
 restorePreferences();
-mount(App);
+restoreServerConfig().then(
+  () => mount(App),
+  () => mount(App),
+);
