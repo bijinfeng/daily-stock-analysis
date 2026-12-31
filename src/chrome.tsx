@@ -188,18 +188,14 @@ function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
     }
   });
   const health = resource(() => `sidebar-health-${healthKeySuffix()}`, async (_key, { signal: abort }) => {
-    try {
-      return await fetchHealth(abort);
-    } catch {
-      return null;
-    }
+    return await fetchHealth(abort);
   });
   const sidebarHealthLabel = () => {
     if (embeddedServerStarting()) return "启动中…";
     if (embeddedServerFailed()) return "启动失败";
+    if (health.error()) return "未连接";
     if (health()?.status === "ok") return "服务正常";
     if (health()) return health()!.status;
-    if (health.error()) return "未连接";
     return "连接中";
   };
   const sidebarHealthTone = () => {
@@ -488,8 +484,8 @@ function StatusBar() {
   const statusLabel = () => {
     if (embeddedServerStarting()) return "内嵌服务端启动中…";
     if (embeddedServerFailed()) return `内嵌服务端启动失败：${embeddedServerError()}`;
-    if (connected()) return "连接正常";
     if (health.error()) return "未连接";
+    if (connected()) return "连接正常";
     if (health()) return `服务状态 ${health()!.status}`;
     return "连接中…";
   };

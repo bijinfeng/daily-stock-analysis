@@ -119,7 +119,6 @@ import {
   clearServerOverride,
   getServerOverride,
   resolveServerBase,
-  serverAddressLabel,
   serverConfigRevision,
   serverSourceLabel,
   setServerOverride,
@@ -2366,8 +2365,9 @@ function ServerConnectionPanel() {
       return;
     }
     inputError.set("");
-    const target = checked.value;
-    const label = target || serverAddressLabel();
+    const target =
+      checked.value || (desktop() && embeddedRunning() ? embeddedServerUrl() : "");
+    const label = target || "当前站点同源";
     testState.set({ kind: "testing", text: "正在测试连接…" });
     const controller = new AbortController();
     let timedOut = false;

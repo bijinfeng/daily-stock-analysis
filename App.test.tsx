@@ -4359,6 +4359,8 @@ test("Round W: desktop app uses embedded URL for first request and settings show
   await app.waitFor("当前生效地址");
   await app.waitFor("来源：内嵌服务端");
   await app.waitFor(`运行中 ${embedded}`);
+  await app.press("label:测试连接");
+  await app.waitFor("服务正常 · 版本 0.1.0 · 运行时长 1 时 0 分 0 秒");
 });
 
 test("Round W: embedded startup failure shows reason, retry button and settings error", async () => {
