@@ -6,6 +6,8 @@ import {
   CircleCheck,
   Clock,
   History,
+  Pencil,
+  Play,
   Plus,
   RefreshCw,
   Trash2,
@@ -802,15 +804,17 @@ function RuleRow(props: {
           accessibilityLabel={`启用 ${rule().name}`}
         />
         <Button
-          variant="outline"
+          variant="ghost"
           size="sm"
           onPress={props.onTest}
           loading={props.busy}
           accessibilityLabel={`试算 ${rule().name}`}
         >
+          <Icon icon={Play} size={14} class="text-current" />
           <Text class="text-sm text-current">试算</Text>
         </Button>
         <Button variant="ghost" size="sm" onPress={props.onEdit} accessibilityLabel={`编辑 ${rule().name}`}>
+          <Icon icon={Pencil} size={14} class="text-current" />
           <Text class="text-sm text-current">编辑</Text>
         </Button>
         <Button

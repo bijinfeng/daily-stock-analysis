@@ -7,6 +7,7 @@ import {
   BellRing,
   Bot,
   Briefcase,
+  ChevronLeft,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -266,8 +267,7 @@ function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
             <Text class="flex-1 text-left text-sm text-current">退出登录</Text>
           </Button>
         </If>
-        <View class="flex-row items-center justify-between gap-2 px-1">
-          <Text class="text-xs text-muted-foreground">版本 {health()?.version || NATIVE_SUMMARY.apiVersion}</Text>
+        <View class="flex-row items-center justify-end gap-2 px-1">
           <Badge
             variant={sidebarHealthTone()}
             presentation="dot"
@@ -396,7 +396,7 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
             value={searchQuery()}
             onChange={({ value }) => searchQuery.set(value)}
             onSubmit={() => runGlobalSearch(searchQuery())}
-            placeholder="搜索页面（如：提醒）"
+            placeholder="搜索页面或功能…"
             accessibilityLabel="全局搜索"
             size="sm"
             class="min-w-0 flex-1"
@@ -673,8 +673,8 @@ export function RightContextPanel() {
     <>
       <If when={!panelOpen()}>
         <View class="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-card pt-3 min-[1280px]:flex">
-          <Button variant="ghost" size="xs" iconOnly onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
-            <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
+          <Button variant="ghost" size="xs" iconOnly expanded={false} onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
+            <Icon icon={ChevronLeft} size={14} class="text-muted-foreground" />
           </Button>
         </View>
       </If>
@@ -682,7 +682,7 @@ export function RightContextPanel() {
         <View class="hidden w-80 shrink-0 flex-col border-l border-border bg-card min-[1280px]:flex">
       <View class="flex-row items-center justify-between gap-2 border-b border-border px-3 py-1">
         <Text class="text-xs font-medium text-muted-foreground">上下文</Text>
-        <Button variant="ghost" size="xs" onPress={() => panelOpen.set(false)} accessibilityLabel="收起右侧面板">
+        <Button variant="ghost" size="xs" expanded={true} onPress={() => panelOpen.set(false)} accessibilityLabel="收起右侧面板">
           <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
           <Text class="text-xs text-current">收起</Text>
         </Button>

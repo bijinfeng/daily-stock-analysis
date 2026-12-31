@@ -4,6 +4,9 @@ import { Skeleton, type BadgeVariant } from "nsh-ui";
 import { SignedNumber } from "./market";
 
 const TONE_CLASS: Record<string, string> = {
+  up: "text-up",
+  down: "text-down",
+  flat: "text-flat",
   success: "text-success",
   warning: "text-warning",
   destructive: "text-destructive",
@@ -23,7 +26,7 @@ export function StatTile(props: {
   percent?: boolean;
   hint?: string;
   icon?: string;
-  tone?: BadgeVariant;
+  tone?: BadgeVariant | "up" | "down" | "flat";
   loading?: boolean;
 }) {
   const toneClass = () => TONE_CLASS[props.tone ?? "secondary"] ?? "text-foreground";
@@ -55,6 +58,9 @@ export function StatTile(props: {
 
 const METRIC_TONE_CLASS: Record<string, string> = {
   default: "text-foreground",
+  up: "text-up",
+  down: "text-down",
+  flat: "text-flat",
   success: "text-success",
   warning: "text-warning",
   destructive: "text-destructive",
@@ -67,7 +73,7 @@ const METRIC_TONE_CLASS: Record<string, string> = {
 export function MetricCell(props: {
   label: string;
   value: string;
-  tone?: "default" | "success" | "warning" | "destructive";
+  tone?: "default" | "success" | "warning" | "destructive" | "up" | "down" | "flat";
 }) {
   return (
     <View class="min-w-0 flex-1 gap-0.5">

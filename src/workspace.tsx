@@ -93,6 +93,14 @@ function SectionHeader(props: { title: string; meta?: string; action?: JSX.Eleme
   );
 }
 
+function quickResultLabel(result: AnalyzeResponse | null): string {
+  const name = result?.meta?.stock_name?.trim() ?? "";
+  const code = result?.meta?.stock_code?.trim() ?? "";
+  const generic = !name || name === "股票" || name === "未知" || name === "未知股票";
+  if (!generic) return name;
+  return code || name || "已完成";
+}
+
 function QuickAnalysis(props: {
   query: string;
   analyzing: boolean;
@@ -140,7 +148,7 @@ function QuickAnalysis(props: {
             <Icon icon={CircleCheck} size={14} class="shrink-0 text-success" />
             <View class="min-w-0 flex-1 gap-0.5">
               <Text class="text-xs font-medium text-success">
-                分析完成：{props.result?.meta?.stock_name || props.result?.meta?.stock_code || "已完成"}
+                分析完成：{quickResultLabel(props.result)}
               </Text>
               <Text class="text-xs text-success">
                 {props.result?.summary?.sentiment_score != null
@@ -215,7 +223,7 @@ function SummaryOverview(props: {
             <ItemDescription>{props.historyCount > 0 ? `已保存 ${props.historyCount} 份分析报告，可随时回看。` : "完成一次快速分析后，报告会保存在这里。"}</ItemDescription>
           </ItemContent>
           <ItemActions>
-            <Button variant="ghost" size="xs" onPress={props.onOpenHistory}>查看</Button>
+            <Button variant="outline" size="xs" onPress={props.onOpenHistory}>查看详情</Button>
           </ItemActions>
         </Item>
       </ItemGroup>
@@ -247,7 +255,12 @@ function MarketOverview(props: {
         />
       </If>
       <If when={!props.loading && !props.error && props.hasWatchlist && !props.quote}>
-        <EmptyState icon={ChartLine} title="暂无行情数据" description="自选首只股票暂时无法获取行情。" />
+        <EmptyState
+          icon={ChartLine}
+          title="暂无行情数据"
+          description="自选首只股票暂时无法获取行情。"
+          action={<Button variant="outline" size="sm" onPress={props.onRetry}>重试</Button>}
+        />
       </If>
       <If when={props.quote}>
         <View class="gap-2 overflow-hidden rounded-(--radius-md) border border-border bg-card p-3">
@@ -283,7 +296,7 @@ const WATCH_COL = {
 
 function WatchlistTable(props: {
   codes: string[];
-  quote: StockQuote | null;
+  quotes: Record<string, StockQuote | null>;
   loading: boolean;
   error: unknown;
   onRetry: () => void;
@@ -327,16 +340,22 @@ function WatchlistTable(props: {
                     </TableCell>
                     <TableCell class={WATCH_COL.price}>
                       <Text class="font-mono text-sm tabular-nums text-foreground">
-                        {props.quote && props.quote.stock_code === code()
-                          ? fmtPrice(props.quote.current_price)
-                          : "—"}
+                        {props.quotes[code()]
+                          ? fmtPrice(props.quotes[code()]!.current_price)
+                          : props.loading
+                            ? "—"
+                            : "暂无行情"}
                       </Text>
                     </TableCell>
                     <TableCell class={WATCH_COL.change}>
-                      {props.quote && props.quote.stock_code === code() ? (
-                        <DirectionText change={props.quote.change_percent} />
-                      ) : (
+                      {props.quotes[code()] ? (
+                        <DirectionText change={props.quotes[code()]!.change_percent} />
+                      ) : props.loading ? (
                         <Text class="text-sm text-muted-foreground">—</Text>
+                      ) : (
+                        <Button variant="ghost" size="xs" onPress={props.onRetry} accessibilityLabel={`重试 ${code()} 行情`}>
+                          <Text class="text-xs text-current">重试</Text>
+                        </Button>
                       )}
                     </TableCell>
                     <TableCell class={WATCH_COL.action}>
@@ -518,10 +537,23 @@ export function HomePage(props: {
   const alerts = resource(sourceKey, async (_tick, { signal: abort }) =>
     fetchAlertRules({ page_size: 100 }, abort),
   );
-  const firstCode = () => watchlist()?.stock_codes?.[0] ?? "";
-  const quote = resource(
-    () => (firstCode() ? firstCode() : null),
-    async (code, { signal: abort }) => (code ? fetchQuote(code, abort) : null),
+  const codes = () => watchlist()?.stock_codes ?? [];
+  const firstCode = () => codes()[0] ?? "";
+  const quotes = resource(
+    () => `${sourceKey()}|${codes().join(",")}`,
+    async (key, { signal: abort }) => {
+      const list = key.split("|").slice(2).join("|").split(",").filter(Boolean);
+      const entries = await Promise.all(
+        list.map(async (code) => {
+          try {
+            return [code, await fetchQuote(code, abort)] as const;
+          } catch {
+            return [code, null] as const;
+          }
+        }),
+      );
+      return Object.fromEntries(entries) as Record<string, StockQuote | null>;
+    },
   );
   const tasks = resource(tasksTick, async (_tick, { signal: abort }) =>
     fetchAnalysisTasks({ limit: 20 }, abort),
@@ -578,7 +610,6 @@ export function HomePage(props: {
     }
   };
 
-  const codes = () => watchlist()?.stock_codes ?? [];
   const historyItems = () => history()?.items ?? [];
   const historyTotal = () => history()?.total ?? 0;
   const enabledAlerts = () => (alerts()?.items ?? []).filter((rule) => rule.enabled).length;
@@ -652,7 +683,7 @@ export function HomePage(props: {
                   onRetry={() => { history.refetch(); watchlist.refetch(); alerts.refetch(); }}
                 />
 
-                <If when={!watchlist.loading() && !watchlist.error() && codes().length === 0 && !quote.loading()}>
+                <If when={!watchlist.loading() && !watchlist.error() && codes().length === 0 && !quotes.loading()}>
                   <EmptyState
                     icon={Star}
                     title="还没有自选股票"
@@ -669,11 +700,11 @@ export function HomePage(props: {
                   <View class="min-w-80 flex-[1.3] gap-4">
                     <If when={codes().length > 0 || watchlist.loading() || watchlist.error()}>
                       <MarketOverview
-                        quote={quote() ?? null}
-                        loading={(quote.loading() && !quote()) || (watchlist.loading() && !watchlist())}
-                        error={quote.error()}
+                        quote={quotes()?.[firstCode()] ?? null}
+                        loading={(quotes.loading() && !quotes()) || (watchlist.loading() && !watchlist())}
+                        error={null}
                         hasWatchlist={codes().length > 0}
-                        onRetry={() => { refresh(); quote.refetch(); }}
+                        onRetry={() => { refresh(); quotes.refetch(); }}
                       />
                     </If>
                     <QuickAnalysis
@@ -695,10 +726,10 @@ export function HomePage(props: {
                     <View class="min-w-[392px] flex-1">
                       <WatchlistTable
                         codes={codes()}
-                        quote={quote() ?? null}
-                        loading={watchlist.loading() && !watchlist()}
+                        quotes={quotes() ?? {}}
+                        loading={(quotes.loading() && !quotes()) || (watchlist.loading() && !watchlist())}
                         error={watchlist.error()}
-                        onRetry={() => watchlist.refetch()}
+                        onRetry={() => { refresh(); quotes.refetch(); }}
                         onPick={props.onPick}
                         onOpenData={props.onOpenData}
                       />

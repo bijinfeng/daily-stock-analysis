@@ -11,9 +11,17 @@ export function directionOf(value: number | null | undefined): Direction {
   return "flat";
 }
 
+function fmtFixed(value: number, digits: number): string {
+  return value.toLocaleString("en-US", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+/** Price with thousands separators and fixed decimals (e.g. 1,568.00). */
 export function fmtPrice(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  return value.toFixed(digits);
+  return fmtFixed(value, digits);
 }
 
 export function fmtPct(value: number | null | undefined, digits = 2): string {
@@ -22,12 +30,45 @@ export function fmtPct(value: number | null | undefined, digits = 2): string {
   return `${sign}${Math.abs(value).toFixed(digits)}%`;
 }
 
+/**
+ * Money amount with thousands separators and fixed 2 decimals.
+ * `sign: true` prefixes positive values with "+" (negative keep "-").
+ */
+export function fmtMoney(
+  value: number | null | undefined,
+  options?: { sign?: boolean; digits?: number },
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  const digits = options?.digits ?? 2;
+  const sign = options?.sign ? (value > 0 ? "+" : value < 0 ? "-" : "") : value < 0 ? "-" : "";
+  return `${sign}${fmtFixed(Math.abs(value), digits)}`;
+}
+
+/** Signed amount with explicit "+" / "-" (zero has no sign). */
+export function fmtSigned(value: number | null | undefined, digits = 2): string {
+  return fmtMoney(value, { sign: true, digits });
+}
+
+/** Quantity with thousands separators; whole numbers drop the decimals. */
+export function fmtQty(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  if (Math.abs(value - Math.round(value)) < 1e-9) {
+    return Math.round(value).toLocaleString("en-US");
+  }
+  return value.toLocaleString("en-US", { maximumFractionDigits: 2 });
+}
+
+/** Chinese PnL tone: positive = up (red), negative = down (green), zero = flat. */
+export function pnlTone(value: number | null | undefined): Direction {
+  return directionOf(value);
+}
+
 export function fmtAmount(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   const abs = Math.abs(value);
   if (abs >= 100_000_000) return `${(value / 100_000_000).toFixed(2)} 亿`;
   if (abs >= 10_000) return `${(value / 10_000).toFixed(2)} 万`;
-  return value.toFixed(2);
+  return fmtFixed(value, 2);
 }
 
 export function fmtVolume(value: number | null | undefined): string {
@@ -37,19 +78,50 @@ export function fmtVolume(value: number | null | undefined): string {
   return value.toFixed(0);
 }
 
-function parseTimestamp(value: string): Date | null {
+const TZ_SUFFIX_RE = /(Z|[+-]\d{2}:?\d{2})$/i;
+
+/**
+ * Parse a backend timestamp into a Date.
+ *
+ * - Strings with a timezone suffix ("Z", "+08:00", "+0800") are parsed as-is.
+ * - Strings without a suffix are UTC (the backend stores naive UTC strings for
+ *   tasks, signals, alerts and agent activity).
+ * - Date-only strings are handled by callers before this runs.
+ */
+export function parseTimestamp(value: string): Date | null {
+  let text = value.trim().replace(" ", "T");
   // JavaScript Date accepts at most millisecond precision; trim nanoseconds.
-  const normalized = value.trim().replace(/(\.\d{3})\d+/, "$1");
-  const date = new Date(normalized);
+  text = text.replace(/(\.\d{3})\d+/, "$1");
+  const match = text.match(TZ_SUFFIX_RE);
+  if (match) {
+    const suffix = match[1];
+    if (suffix.length === 5 && !suffix.includes(":")) {
+      // "+0800" -> "+08:00"
+      text = `${text.slice(0, -5)}${suffix.slice(0, 3)}:${suffix.slice(3)}`;
+    }
+  } else {
+    text = `${text}Z`;
+  }
+  const date = new Date(text);
   return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
 }
 
 export function fmtClock(value: string | null | undefined): string {
   if (!value) return "—";
   const date = parseTimestamp(value);
   if (!date) return "—";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function fmtTime(value: string | null | undefined): string {
+  if (!value) return "—";
+  const date = parseTimestamp(value);
+  if (!date) return "—";
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
 export function fmtDateTime(value: string | null | undefined): string {
@@ -58,15 +130,12 @@ export function fmtDateTime(value: string | null | undefined): string {
   // UTC/offset input to the user's local timezone.
   if (/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) return value.trim();
   const date = parseTimestamp(value);
-  if (!date) {
-    return value.replace("T", " ").replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/, "").slice(0, 19);
-  }
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  if (!date) return "—";
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
 const SOURCE_LABEL: Record<string, string> = {
-  api: "接口规则",
+  api: "接口创建",
   manual: "手动",
   premarket_scan: "盘前扫描",
   scan: "扫描",

@@ -21,7 +21,14 @@
       "ease-standard": "cubic-bezier(0.22, 1, 0.36, 1)",
       "ease-enter": "cubic-bezier(0, 0, 0.2, 1)",
       "ease-exit": "cubic-bezier(0.4, 0, 1, 1)",
-      "press-scale": "0.97"
+      "press-scale": "0.97",
+      "dialog-close-padding": "8px",
+      "dialog-close-radius": "6px",
+      "dialog-close-opacity": "1",
+      "toast-close-button-visible": "1",
+      "toast-duration": "3500",
+      "tabs-trigger-font-weight": "400",
+      "tabs-trigger-selected-font-weight": "600"
     },
     "light": {
       "background": "#f7f8fa",
@@ -71,7 +78,11 @@
       "warning": "#a96811",
       "warning-soft": "#fbf1df",
       "info": "#2463c9",
-      "info-soft": "#e8f0fc"
+      "info-soft": "#e8f0fc",
+      "dialog-close-hover": "#edf1f5",
+      "tabs-trigger-foreground": "#667585",
+      "tabs-trigger-selected-foreground": "#17202a",
+      "tabs-line-indicator": "#0f766e"
     },
     "dark": {
       "background": "#11161c",
@@ -121,7 +132,11 @@
       "warning": "#e2ac4f",
       "warning-soft": "#352b1a",
       "info": "#65a4ff",
-      "info-soft": "#1b2d48"
+      "info-soft": "#1b2d48",
+      "dialog-close-hover": "#1d2731",
+      "tabs-trigger-foreground": "#91a0b0",
+      "tabs-trigger-selected-foreground": "#e8eef4",
+      "tabs-line-indicator": "#2aa79b"
     }
   }
 }

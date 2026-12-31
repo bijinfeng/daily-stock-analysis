@@ -1,7 +1,8 @@
-import { Scroll, Text, View, resource, signal } from "nsh";
+import { Scroll, Text, View, resource, signal, windowSize } from "nsh";
 import { Icon } from "nsh-icon";
 import {
   Bot,
+  ChevronDown,
   CircleAlert,
   Clock,
   Plus,
@@ -28,6 +29,8 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuItem,
   Field,
   FieldError,
   FieldLabel,
@@ -105,6 +108,40 @@ function createA2uiStore(): A2uiStore {
     catalogs: [Catalog.fromJson(buildV10BasicCatalogDocument())],
     strictMode: true,
   });
+}
+
+/**
+ * Localize the backend's A2UI summary card: its data model holds raw labels
+ * ("strategy", "backend" as provider/model, "Tokens: X in / Y out / Z total").
+ * Rewrite them into labelled Chinese values before the surface renders.
+ */
+function localizeA2uiContent(content: unknown): unknown {
+  try {
+    const root = typeof content === "string" ? JSON.parse(content) : content;
+    if (!root || typeof root !== "object") return content;
+    const create = (root as Record<string, unknown>).createSurface;
+    if (!create || typeof create !== "object") return content;
+    const model = (create as Record<string, unknown>).dataModel;
+    if (!model || typeof model !== "object") return content;
+    const m = { ...(model as Record<string, unknown>) };
+    if (typeof m.strategy === "string" && m.strategy) m.strategy = `方向 ${m.strategy}`;
+    if (typeof m.stock === "string" && m.stock) m.stock = `标的 ${m.stock}`;
+    if (typeof m.backend === "string" && m.backend) {
+      const parts = m.backend.split("/");
+      m.backend = `模型 ${parts.length > 1 ? parts.slice(1).join("/") : m.backend}`;
+    }
+    if (typeof m.tokens === "string") {
+      m.tokens = m.tokens
+        .replace(/^Tokens:\s*(\d+)\s+in\s*\/\s*(\d+)\s+out\s*\/\s*(\d+)\s+total$/i, "Token 输入 $1 / 输出 $2 / 合计 $3")
+        .replace(/^Tokens:\s*not reported$/i, "Token 未上报");
+    }
+    return {
+      ...(root as Record<string, unknown>),
+      createSurface: { ...(create as Record<string, unknown>), dataModel: m },
+    };
+  } catch {
+    return content;
+  }
 }
 
 function turnOf(message: AgentChatMessage): ChatTurn {
@@ -695,7 +732,7 @@ export function AgentPage() {
         }
         if (store) {
           try {
-            store.processMessages([event.content]);
+            store.processMessages([localizeA2uiContent(event.content)]);
           } catch (err) {
             failure = errorMessage(err);
           }
@@ -1025,7 +1062,7 @@ export function AgentPage() {
                 <DialogContent class="sm:max-w-[560px]" accessibilityLabel="新增自定义策略对话框">
                   <DialogHeader>
                     <DialogTitle>新增自定义策略</DialogTitle>
-                    <DialogDescription>填写名称、分类与说明即可创建；高级用户可以展开 YAML 直接编辑策略配置。</DialogDescription>
+                    <DialogDescription>填写名称、分类与说明即可创建。</DialogDescription>
                   </DialogHeader>
                   <View class="gap-3">
                     <Field class="min-w-0">
@@ -1212,26 +1249,45 @@ export function AgentPage() {
                   </ToggleGroupItem>
                 </ToggleGroup>
                 <View class="mx-1 h-5 w-px bg-border" />
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={!activeSession()}
-                  onPress={() => doExport("markdown")}
-                  loading={exporting() === "markdown"}
-                  accessibilityLabel="导出会话 Markdown"
-                >
-                  <Text class="text-xs text-current">导出 Markdown</Text>
-                </Button>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={!activeSession()}
-                  onPress={() => doExport("json")}
-                  loading={exporting() === "json"}
-                  accessibilityLabel="导出会话 JSON"
-                >
-                  <Text class="text-xs text-current">导出 JSON</Text>
-                </Button>
+                <If when={windowSize().width >= 1100}>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={!activeSession()}
+                    onPress={() => doExport("markdown")}
+                    loading={exporting() === "markdown"}
+                    accessibilityLabel="导出会话 Markdown"
+                  >
+                    <Text class="text-xs text-current">导出 Markdown</Text>
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={!activeSession()}
+                    onPress={() => doExport("json")}
+                    loading={exporting() === "json"}
+                    accessibilityLabel="导出会话 JSON"
+                  >
+                    <Text class="text-xs text-current">导出 JSON</Text>
+                  </Button>
+                </If>
+                <If when={windowSize().width < 1100}>
+                  <DropdownMenu
+                    trigger={
+                      <Button variant="outline" size="xs" disabled={!activeSession()} accessibilityLabel="导出会话">
+                        <Text class="text-xs text-current">导出</Text>
+                        <Icon icon={ChevronDown} size={12} class="text-current" />
+                      </Button>
+                    }
+                  >
+                    <DropdownMenuItem onSelect={() => doExport("markdown")} accessibilityLabel="导出会话 Markdown">
+                      导出 Markdown
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => doExport("json")} accessibilityLabel="导出会话 JSON">
+                      导出 JSON
+                    </DropdownMenuItem>
+                  </DropdownMenu>
+                </If>
                 <Button variant="outline" size="xs" onPress={newSession} accessibilityLabel="开始新会话">
                   <Icon icon={Plus} size={14} class="text-current" />
                   <Text class="text-xs text-current">新会话</Text>

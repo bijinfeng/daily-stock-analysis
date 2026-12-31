@@ -89,7 +89,7 @@ import {
   SignedNumber,
   StatTile,
 } from "../components";
-import { fmtAmount, fmtDateTime, fmtPrice } from "../format";
+import { fmtDateTime, fmtMoney, fmtPrice, fmtQty, fmtSigned, pnlTone } from "../format";
 
 const PAGE_SIZE = 20;
 
@@ -110,11 +110,14 @@ const SIDE_LABEL: Record<string, string> = { buy: "买入", sell: "卖出" };
 const MARKET_LABEL: Record<string, string> = { cn: "A 股", hk: "港股", us: "美股" };
 
 function fmtQuantity(value: number): string {
-  if (!Number.isFinite(value)) return "—";
-  if (Math.abs(value - Math.round(value)) < 1e-9) {
-    return Math.round(value).toLocaleString("zh-CN");
-  }
-  return value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+  return fmtQty(value);
+}
+
+function costMethodLabel(value: string | null | undefined): string {
+  if (!value) return "—";
+  if (value === "fifo") return "FIFO 先进先出";
+  if (value === "avg") return "加权平均";
+  return value;
 }
 
 /** Base64 of the UTF-8 bytes of `text`, for the CSV JSON import endpoints. */
@@ -586,7 +589,7 @@ function RiskCounts(props: { report: RiskReport }) {
         <Badge variant={tone("stop_loss")} presentation="dot">
           止损 {triggered("stop_loss") ? "已触发" : "正常"}
         </Badge>
-        <Text class="text-xs text-muted-foreground">成本法 {report().cost_method} · 截至 {report().as_of}</Text>
+        <Text class="text-xs text-muted-foreground">成本法 {costMethodLabel(report().cost_method)} · 截至 {fmtDateTime(report().as_of)}</Text>
       </View>
       <If when={items("concentration").length > 0 || items("stop_loss").length > 0}>
         <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
@@ -645,7 +648,7 @@ function PositionRow(props: {
       </TableCell>
       <TableCell class="w-[104px] flex-none items-end px-2 text-right">
         <Text class="font-mono text-sm tabular-nums text-foreground">
-          {position().price_available ? fmtAmount(position().market_value_base) : "—"}
+          {position().price_available ? fmtMoney(position().market_value_base) : "—"}
         </Text>
       </TableCell>
       <TableCell class="w-[112px] flex-none items-end px-2 text-right">
@@ -691,32 +694,53 @@ function PositionsTab(props: {
     snapshot().accounts.flatMap((account) => account.positions);
   const currency = () => snapshot().currency || "CNY";
   const missingPriceCount = () => positions().filter((position) => !position.price_available).length;
+  // Overview metrics aggregate the same live position rows shown in the
+  // detail table (and the per-account cards) so the numbers always agree.
+  const hasAccounts = () => snapshot().accounts.length > 0;
+  const totalCash = () =>
+    hasAccounts()
+      ? snapshot().accounts.reduce((sum, account) => sum + account.total_cash, 0)
+      : snapshot().total_cash;
+  const totalMarketValue = () =>
+    hasAccounts()
+      ? positions().reduce((sum, position) => sum + (position.price_available ? position.market_value_base : 0), 0)
+      : snapshot().total_market_value;
+  const totalEquity = () =>
+    hasAccounts() ? totalCash() + totalMarketValue() : snapshot().total_equity;
+  const unrealizedPnl = () =>
+    hasAccounts()
+      ? positions().reduce((sum, position) => sum + (position.price_available ? position.unrealized_pnl_base : 0), 0)
+      : snapshot().unrealized_pnl;
+  const realizedPnl = () =>
+    hasAccounts()
+      ? snapshot().accounts.reduce((sum, account) => sum + account.realized_pnl, 0)
+      : snapshot().realized_pnl;
   return (
     <View class="gap-4">
       <View class="flex-row flex-wrap gap-3">
         <StatTile
           label="总权益"
-          value={`${fmtAmount(snapshot().total_equity)} ${currency()}`}
-          hint={`现金 ${fmtAmount(snapshot().total_cash)}`}
+          value={`${fmtMoney(totalEquity())} ${currency()}`}
+          hint={`现金 ${fmtMoney(totalCash())}`}
           icon={Wallet}
         />
         <StatTile
           label="总市值"
-          value={missingPriceCount() > 0 ? "—" : fmtAmount(snapshot().total_market_value)}
-          hint={missingPriceCount() > 0 ? `${missingPriceCount()} 只持仓缺价 · 总市值暂不完整` : `${snapshot().account_count} 个账户`}
+          value={fmtMoney(totalMarketValue())}
+          hint={missingPriceCount() > 0 ? `${missingPriceCount()} 只持仓缺价，市值仅含已估值持仓` : `${snapshot().account_count} 个账户`}
           icon={Briefcase}
         />
         <StatTile
           label="浮动盈亏"
-          value={fmtAmount(snapshot().unrealized_pnl)}
-          hint={`已实现 ${fmtAmount(snapshot().realized_pnl)}`}
+          value={fmtSigned(unrealizedPnl())}
+          hint={`已实现 ${fmtSigned(realizedPnl())}`}
           icon={Briefcase}
-          tone={snapshot().unrealized_pnl >= 0 ? "success" : "destructive"}
+          tone={pnlTone(unrealizedPnl())}
         />
         <StatTile
           label="成本法"
-          value={snapshot().cost_method === "fifo" ? "FIFO 先进先出" : snapshot().cost_method === "avg" ? "加权平均" : snapshot().cost_method}
-          hint={`截至 ${snapshot().as_of}`}
+          value={costMethodLabel(snapshot().cost_method)}
+          hint={`账户快照 · 截至 ${fmtDateTime(snapshot().as_of)}`}
           icon={RefreshCw}
         />
       </View>
@@ -731,7 +755,7 @@ function PositionsTab(props: {
       </If>
 
       <If when={props.risk}>
-        <SectionHeading title="风险报告" meta={`成本法 ${props.risk?.cost_method ?? "—"}`} />
+        <SectionHeading title="风险报告" meta={`成本法 ${costMethodLabel(props.risk?.cost_method)}`} />
         <RiskCounts report={props.risk!} />
       </If>
 
@@ -810,13 +834,13 @@ function PositionsTab(props: {
                 </View>
               </View>
               <View class="flex-row flex-wrap gap-3">
-                <MetricCell label="总权益" value={fmtAmount(account().total_equity)} />
-                <MetricCell label="现金" value={fmtAmount(account().total_cash)} />
-                <MetricCell label="市值" value={fmtAmount(account().total_market_value)} />
+                <MetricCell label="总权益" value={fmtMoney(accountCash(account()) + accountMarketValue(account()))} />
+                <MetricCell label="现金" value={fmtMoney(accountCash(account()))} />
+                <MetricCell label="市值" value={fmtMoney(accountMarketValue(account()))} />
               </View>
               <View class="flex-row flex-wrap gap-3">
-                <MetricCell label="已实现" value={fmtAmount(account().realized_pnl)} />
-                <MetricCell label="浮盈" value={fmtAmount(account().unrealized_pnl)} />
+                <MetricCell label="已实现" value={fmtSigned(account().realized_pnl)} tone={pnlTone(account().realized_pnl)} />
+                <MetricCell label="浮盈" value={fmtSigned(accountUnrealized(account()))} tone={pnlTone(accountUnrealized(account()))} />
                 <MetricCell label="持仓数" value={String(account().positions.length)} />
               </View>
             </View>
@@ -824,6 +848,24 @@ function PositionsTab(props: {
         </Each>
       </View>
     </View>
+  );
+}
+
+function accountCash(account: AccountSnapshot): number {
+  return account.total_cash;
+}
+
+function accountMarketValue(account: AccountSnapshot): number {
+  return account.positions.reduce(
+    (sum, position) => sum + (position.price_available ? position.market_value_base : 0),
+    0,
+  );
+}
+
+function accountUnrealized(account: AccountSnapshot): number {
+  return account.positions.reduce(
+    (sum, position) => sum + (position.price_available ? position.unrealized_pnl_base : 0),
+    0,
   );
 }
 
@@ -1156,13 +1198,14 @@ function ImportTab(props: {
           </Text>
         </If>
         <View class="flex-row flex-wrap items-end gap-2">
-          <Field class="min-w-[160px] flex-none">
+          <Field class="w-[180px] flex-none">
             <FieldLabel><Text>导入格式</Text></FieldLabel>
             <Select
               items={formatItems()}
               value={format()}
               onChange={({ value }) => { if (value) changeFormat(value); }}
               accessibilityLabel="导入格式"
+              class="w-[180px]"
             />
           </Field>
           <If when={csvMode()}>
