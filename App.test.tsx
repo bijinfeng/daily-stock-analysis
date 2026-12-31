@@ -2991,6 +2991,7 @@ test("Round B: data overview, intelligence sources fetch search and sentiment", 
   let created: Record<string, unknown> | null = null;
   let tested: Record<string, unknown> | null = null;
   let narrative: Record<string, unknown> | null = null;
+  const today = new Date().toISOString().slice(0, 10);
   const app = await open("./App.tsx", {
     width: 1440,
     height: 900,
@@ -3040,7 +3041,7 @@ test("Round B: data overview, intelligence sources fetch search and sentiment", 
           ],
         },
       },
-      [`GET ${API}/api/v1/market-sentiment/snapshots?end_date=2026-12-30&limit=30`]: {
+      [`GET ${API}/api/v1/market-sentiment/snapshots?end_date=${today}&limit=30`]: {
         body: {
           items: [
             {
@@ -3053,7 +3054,7 @@ test("Round B: data overview, intelligence sources fetch search and sentiment", 
           ],
         },
       },
-      [`GET ${API}/api/v1/market-sentiment/trend?end_date=2026-12-30&limit=30`]: {
+      [`GET ${API}/api/v1/market-sentiment/trend?end_date=${today}&limit=30`]: {
         body: {
           end_date: "2026-12-30",
           window_sessions: 30,
