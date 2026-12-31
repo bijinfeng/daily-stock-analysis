@@ -674,6 +674,19 @@ impl PortfolioService {
         as_of: NaiveDate,
         cost_method: &str,
     ) -> Result<PortfolioSnapshot> {
+        self.snapshot_with_quotes(account_id, as_of, cost_method, &BTreeMap::new())
+    }
+
+    /// Snapshot with live quote prices layered over the cached `stock_daily`
+    /// closes. Keys are upper-case symbols; positions without a live quote keep
+    /// falling back to the cached history close.
+    pub fn snapshot_with_quotes(
+        &self,
+        account_id: Option<i64>,
+        as_of: NaiveDate,
+        cost_method: &str,
+        quotes: &BTreeMap<String, f64>,
+    ) -> Result<PortfolioSnapshot> {
         let method = normalize_cost_method(cost_method)?;
         let accounts = if let Some(account_id) = account_id {
             let account = self.require_active_account(account_id)?;
@@ -683,7 +696,7 @@ impl PortfolioService {
         };
         let mut snapshots = Vec::new();
         for account in accounts {
-            snapshots.push(self.account_snapshot(&account, as_of, &method)?);
+            snapshots.push(self.account_snapshot(&account, as_of, &method, quotes)?);
         }
         let total_cash = snapshots.iter().map(|s| s.total_cash).sum();
         let total_market_value = snapshots.iter().map(|s| s.total_market_value).sum();
@@ -721,7 +734,30 @@ impl PortfolioService {
         stop_loss_alert_pct: f64,
         stop_loss_near_ratio: f64,
     ) -> Result<RiskReport> {
-        let snapshot = self.snapshot(account_id, as_of, cost_method)?;
+        self.risk_report_with_quotes(
+            account_id,
+            as_of,
+            cost_method,
+            concentration_alert_pct,
+            drawdown_alert_pct,
+            stop_loss_alert_pct,
+            stop_loss_near_ratio,
+            &BTreeMap::new(),
+        )
+    }
+
+    pub fn risk_report_with_quotes(
+        &self,
+        account_id: Option<i64>,
+        as_of: NaiveDate,
+        cost_method: &str,
+        concentration_alert_pct: f64,
+        drawdown_alert_pct: f64,
+        stop_loss_alert_pct: f64,
+        stop_loss_near_ratio: f64,
+        quotes: &BTreeMap<String, f64>,
+    ) -> Result<RiskReport> {
+        let snapshot = self.snapshot_with_quotes(account_id, as_of, cost_method, quotes)?;
         let mut thresholds = BTreeMap::new();
         thresholds.insert("concentration_alert_pct".into(), concentration_alert_pct);
         thresholds.insert("drawdown_alert_pct".into(), drawdown_alert_pct);
@@ -801,7 +837,13 @@ impl PortfolioService {
         })
     }
 
-    fn account_snapshot(&self, account: &Account, as_of: NaiveDate, cost_method: &str) -> Result<AccountSnapshot> {
+    fn account_snapshot(
+        &self,
+        account: &Account,
+        as_of: NaiveDate,
+        cost_method: &str,
+        quotes: &BTreeMap<String, f64>,
+    ) -> Result<AccountSnapshot> {
         let (events, prices) = self.load_events(account.id, as_of)?;
         let replay_result = replay(&events, cost_method).map_err(|error| match error {
             PortfolioError::Validation(message) => PortfolioError::Validation(message),
@@ -811,13 +853,18 @@ impl PortfolioService {
         let mut market_value = 0.0;
         let mut total_cost_base = 0.0;
         for position in &replay_result.positions {
-            let price = prices
+            let history_price = prices
                 .get(&(position.symbol.clone(), position.market.clone()))
                 .copied()
                 .or_else(|| prices.get(&(position.symbol.clone(), String::new())).copied());
-            let (last_price, price_date, available) = match price {
-                Some(value) => (value, Some(as_of.to_string()), true),
-                None => (0.0, None, false),
+            let live_price = quotes
+                .get(&quote_key(&position.symbol))
+                .copied()
+                .filter(|value| value.is_finite() && *value > 0.0);
+            let (last_price, price_date, available, price_source) = match (live_price, history_price) {
+                (Some(value), _) => (value, Some(as_of.to_string()), true, "live_quote"),
+                (None, Some(value)) => (value, Some(as_of.to_string()), true, "history_close"),
+                (None, None) => (0.0, None, false, "missing"),
             };
             let local_value = position.quantity * last_price;
             let market_base = convert_to_base(
@@ -850,7 +897,7 @@ impl PortfolioService {
                 unrealized_pnl_base: round8(unrealized),
                 unrealized_pnl_pct: unrealized_pct.map(round8),
                 valuation_currency: account.base_currency.clone(),
-                price_source: if available { "history_close".into() } else { "missing".into() },
+                price_source: price_source.into(),
                 price_date: price_date.filter(|_| available),
                 price_stale: !available,
                 price_available: available,
@@ -1159,6 +1206,10 @@ fn validate_paging(page: i64, page_size: i64) -> Result<(i64, i64)> {
         ));
     }
     Ok((page, page_size))
+}
+
+fn quote_key(symbol: &str) -> String {
+    symbol.trim().to_ascii_uppercase()
 }
 
 fn parse_date(raw: &str) -> Result<NaiveDate> {

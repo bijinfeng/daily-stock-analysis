@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, SecondsFormat, Utc};
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result};
 use dsa_service_storage::Database;
 use llm_core::{UsageEvent, UsageSink};
@@ -77,11 +77,16 @@ fn normalize_period(period: &str) -> &'static str {
     }
 }
 
-/// Beijing-time window: the original API reports calendar days in UTC+8.
+fn utc_stamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Beijing-time calendar window, returned as UTC RFC3339 bounds so they
+/// compare correctly against rows stored in UTC.
 fn date_range(period: &str) -> (String, String) {
     let offset = FixedOffset::east_opt(8 * 3600).expect("valid offset");
     let now = Utc::now().with_timezone(&offset);
-    let from = match period {
+    let from_local = match period {
         "today" => now.date_naive().and_hms_opt(0, 0, 0).expect("valid midnight"),
         "month" => now
             .date_naive()
@@ -94,10 +99,32 @@ fn date_range(period: &str) -> (String, String) {
             .and_hms_opt(0, 0, 0)
             .expect("valid midnight"),
     };
-    (
-        from.format("%Y-%m-%d %H:%M:%S").to_string(),
-        now.naive_local().format("%Y-%m-%d %H:%M:%S").to_string(),
-    )
+    let from = from_local
+        .and_local_timezone(offset)
+        .single()
+        .expect("valid local midnight")
+        .with_timezone(&Utc);
+    let to = Utc::now();
+    (utc_stamp(from), utc_stamp(to))
+}
+
+/// Rows written by older builds stored Beijing local time without an offset.
+/// Convert them to UTC RFC3339 when read so clients never misparse them.
+fn normalize_called_at(raw: &str) -> String {
+    let text = raw.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    if DateTime::parse_from_rfc3339(text).is_ok() {
+        return text.to_owned();
+    }
+    let offset = FixedOffset::east_opt(8 * 3600).expect("valid offset");
+    if let Ok(naive) = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S") {
+        if let Some(local) = naive.and_local_timezone(offset).single() {
+            return utc_stamp(local.with_timezone(&Utc));
+        }
+    }
+    text.to_owned()
 }
 
 trait WithDay {
@@ -126,10 +153,7 @@ impl UsageService {
 
     /// Inserts one call record. Called from `UsageSink` and from tests.
     pub fn record_event(&self, event: &UsageEvent) {
-        let called_at = Utc::now()
-            .with_timezone(&FixedOffset::east_opt(8 * 3600).expect("valid offset"))
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
+        let called_at = utc_stamp(Utc::now());
         let Ok(connection) = self.database.connection() else {
             return;
         };
@@ -245,7 +269,7 @@ impl UsageService {
         stmt.query_map(rusqlite::params![&from, &to, limit], |row| {
             Ok(UsageRecord {
                 id: row.get(0)?,
-                called_at: row.get(1)?,
+                called_at: normalize_called_at(&row.get::<_, String>(1)?),
                 call_type: row.get(2)?,
                 model: row.get(3)?,
                 provider: row.get(4)?,
@@ -385,6 +409,41 @@ mod tests {
         assert_eq!(dashboard.recent_calls[0].total_tokens, 45);
         assert_eq!(dashboard.recent_calls[1].total_tokens, 30);
         assert_eq!(dashboard.summary.total_calls, 3);
+    }
+
+    #[test]
+    fn record_event_stores_utc_rfc3339() {
+        let service = service();
+        service.record(&event("deepseek-flash", "analysis", 10, 5, "ok"));
+        let recent = service.recent("today", 10);
+        assert_eq!(recent.len(), 1);
+        let called_at = &recent[0].called_at;
+        assert!(called_at.ends_with('Z'), "expected UTC Z timestamp, got {called_at}");
+        let parsed = DateTime::parse_from_rfc3339(called_at).expect("valid RFC3339");
+        assert_eq!(parsed.offset().local_minus_utc(), 0);
+        assert!(Utc::now().signed_duration_since(parsed.with_timezone(&Utc)).num_seconds().abs() < 60);
+    }
+
+    #[test]
+    fn recent_calls_normalize_legacy_naive_local_rows() {
+        let database = Arc::new(Database::in_memory().unwrap());
+        database.migrate().unwrap();
+        let service = UsageService::new(database.clone());
+        let conn = database.connection().unwrap();
+        conn.execute(
+            "INSERT INTO llm_usage (call_type, model, provider, prompt_tokens, completion_tokens, total_tokens, latency_ms, status, called_at) \
+             VALUES ('analysis', 'deepseek-flash', 'deepseek', 1, 1, 2, 10, 'ok', '2026-12-31 13:22:43')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let recent = service.recent("all", 10);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].called_at, "2026-12-31T05:22:43Z");
+        let local: DateTime<FixedOffset> = DateTime::parse_from_rfc3339(&recent[0].called_at)
+            .unwrap()
+            .with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap());
+        assert_eq!(local.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-12-31 13:22:43");
     }
 
     #[test]

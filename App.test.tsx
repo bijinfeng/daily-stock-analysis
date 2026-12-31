@@ -2282,7 +2282,7 @@ const usageDashboard = {
   recent_calls: [
     {
       id: 1,
-      called_at: "2026-12-30T10:15:00",
+      called_at: "2026-12-31T05:22:43Z",
       call_type: "analysis",
       model: "gpt-4o-mini",
       provider: "openai",
@@ -2293,6 +2293,20 @@ const usageDashboard = {
       latency_ms: 420,
       status: "success",
       error_code: null,
+    },
+    {
+      id: 2,
+      called_at: "2026-12-31T05:20:00Z",
+      call_type: "agent",
+      model: "gpt-4o-mini",
+      provider: "openai",
+      stock_code: null,
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      total_tokens: 0,
+      latency_ms: 120,
+      status: "error",
+      error_code: "transport_error",
     },
   ],
 };
@@ -2324,9 +2338,11 @@ test("loads usage summary, models and recent calls from the API", async () => {
   expect(text).not.toContain("analysis");
   expect(text).not.toContain("Tokens");
   expect(text).toContain("420 ms");
-  expect(text).toContain(fmtDateTime("2026-12-30T10:15:00"));
+  expect(text).toContain("2026-12-31 13:22:43");
   expect(text).toContain("600519");
   expect(text).toContain("成功");
+  expect(text).toContain("失败原因：网络连接失败");
+  expect(text).not.toContain("transport_error");
 });
 
 test("shows the usage empty state", async () => {
@@ -2523,7 +2539,7 @@ test("shows LLM models, agent status and market plugin states", async () => {
   });
   await app.press("label:系统设置");
   await app.press("role:tab[LLM 与数据源]");
-  await app.waitFor("gpt-4o-mini");
+  await app.waitFor("GPT-4o mini");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("LLM 服务");
   expect(text).toContain("可用");
@@ -4424,6 +4440,114 @@ test("Round 2: settings page shows single section description and overlined aler
   const text = app.texts().join(" ");
   expect(text).not.toContain("跟随系统会响应操作系统的浅色/深色切换");
   expect(text).not.toContain("外观选择跟随系统时会响应");
+});
+
+test("Round 3: settings LLM card renders provider and model display names", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/agent/status`]: {
+        body: {
+          backend: "agent-core",
+          available: true,
+          experimental: false,
+          version: "0.1.0",
+          error_code: null,
+          message: "openai / gpt-4o-mini",
+        },
+      },
+      [`GET ${API}/api/v1/agent/models`]: {
+        body: {
+          models: [
+            {
+              deployment_id: "openai:gpt-4o-mini",
+              model: "gpt-4o-mini",
+              provider: "openai",
+              source: "openai",
+              api_base: "https://api.openai.com/v1",
+              is_primary: true,
+              is_fallback: false,
+            },
+          ],
+        },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[LLM 与数据源]");
+  await app.waitFor("OpenAI · GPT-4o mini");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("GPT-4o mini");
+  expect(text).not.toContain("openai / gpt-4o-mini");
+  expect(text).not.toContain("openai:gpt-4o-mini");
+});
+
+test("Round 3: holdings shows uncached prices as loading placeholder, missing price and retries risk", async () => {
+  let snapshotCalls = 0;
+  let riskCalls = 0;
+  const missingPosition = {
+    ...portfolioPosition,
+    symbol: "600036",
+    quantity: 100,
+    avg_cost: 40,
+    total_cost: 4000,
+    last_price: 0,
+    market_value_base: 0,
+    unrealized_pnl_base: 0,
+    unrealized_pnl_pct: null,
+    price_source: "missing",
+    price_date: null,
+    price_stale: true,
+    price_available: false,
+  };
+  const partialSnapshot = {
+    ...portfolioSnapshot,
+    total_market_value: 172800,
+    total_equity: 192800,
+    unrealized_pnl: 12800,
+    accounts: [
+      {
+        ...portfolioSnapshot.accounts[0],
+        total_market_value: 172800,
+        total_equity: 192800,
+        unrealized_pnl: 12800,
+        positions: [portfolioPosition, missingPosition],
+      },
+    ],
+  };
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: portfolioRoutes({
+      [`GET ${API}/api/v1/portfolio/snapshot?cost_method=fifo`]: () => {
+        snapshotCalls += 1;
+        return { body: partialSnapshot, delay: snapshotCalls > 1 ? 900 : 0 };
+      },
+      [`GET ${API}/api/v1/portfolio/risk?cost_method=fifo`]: () => {
+        riskCalls += 1;
+        if (riskCalls === 1) {
+          return { status: 500, body: { error: "internal_error", message: "risk failed" } };
+        }
+        return { body: portfolioRisk };
+      },
+    }),
+  });
+  await app.press("label:真实持仓");
+  await app.waitFor("600036");
+  await app.waitFor("1 只持仓缺价，总权益暂不完整");
+  let text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("总权益");
+  expect(text).toContain("—");
+  expect(text).toContain("无价格");
+  expect(text).toContain("无法加载风险报告");
+  await app.press("重试");
+  await app.waitFor("风险报告");
+  await app.press("label:刷新持仓");
+  await app.waitFor("加载中");
+  text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("估值加载中，请稍候");
+  await app.waitFor("无价格");
 });
 
 function routesForBase(base: string, overrides: Record<string, StubResponse> = {}) {

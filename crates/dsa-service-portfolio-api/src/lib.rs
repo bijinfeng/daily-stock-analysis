@@ -1,5 +1,6 @@
 //! Portfolio API adapter over `portfolio-core`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Multipart, Path, Query, State};
@@ -9,6 +10,7 @@ use axum::{Json, Router};
 use chrono::{Local, NaiveDate};
 use base64::Engine;
 use dsa_service_api::{ApiError, ApiState};
+use market_core::MarketRegistry;
 use portfolio_core::service::{
     AccountInput, AccountPatch, CashInput, CorporateActionInput, PortfolioError, PortfolioService,
     TradeInput,
@@ -297,17 +299,65 @@ async fn delete_corporate_action(
     Ok(Json(serde_json::json!({"deleted": deleted})))
 }
 
+/// Fetch live quotes from the same market registry used by the watchlist and
+/// data center, keyed by upper-case symbol. Returns an empty map when the
+/// registry is unavailable or the snapshot is for a historical date.
+async fn live_quotes(
+    state: &ApiState,
+    snapshot: &portfolio_core::service::PortfolioSnapshot,
+    as_of: NaiveDate,
+) -> BTreeMap<String, f64> {
+    if as_of < today() {
+        return BTreeMap::new();
+    }
+    let Some(registry) = state.extension::<MarketRegistry>() else {
+        return BTreeMap::new();
+    };
+    let mut symbols: Vec<String> = Vec::new();
+    for position in snapshot.accounts.iter().flat_map(|account| account.positions.iter()) {
+        let symbol = position.symbol.trim();
+        if symbol.is_empty() {
+            continue;
+        }
+        if !symbols.iter().any(|existing| existing.eq_ignore_ascii_case(symbol)) {
+            symbols.push(symbol.to_owned());
+        }
+    }
+    let mut quotes = BTreeMap::new();
+    for symbol in symbols {
+        let Ok(quote) = registry.lookup_quote(&symbol).await else {
+            continue;
+        };
+        if !quote.price.is_finite() || quote.price <= 0.0 {
+            continue;
+        }
+        quotes.insert(symbol.trim().to_ascii_uppercase(), quote.price);
+        quotes.insert(
+            market_core::symbol::normalize(&symbol).to_ascii_uppercase(),
+            quote.price,
+        );
+    }
+    quotes
+}
+
 async fn snapshot(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<SnapshotQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let snapshot = service(&state)?
-        .snapshot(
-            query.account_id,
-            query.as_of.unwrap_or_else(today),
-            query.cost_method.as_deref().unwrap_or("fifo"),
-        )
+    let service = service(&state)?;
+    let as_of = query.as_of.unwrap_or_else(today);
+    let cost_method = query.cost_method.as_deref().unwrap_or("fifo");
+    let mut snapshot = service
+        .snapshot(query.account_id, as_of, cost_method)
         .map_err(map_error)?;
+    if query.include_realtime.unwrap_or(true) {
+        let quotes = live_quotes(&state, &snapshot, as_of).await;
+        if !quotes.is_empty() {
+            snapshot = service
+                .snapshot_with_quotes(query.account_id, as_of, cost_method, &quotes)
+                .map_err(map_error)?;
+        }
+    }
     Ok(Json(serde_json::to_value(snapshot).unwrap_or(Value::Null)))
 }
 
@@ -315,15 +365,23 @@ async fn risk(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<RiskQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let report = service(&state)?
-        .risk_report(
+    let service = service(&state)?;
+    let as_of = query.as_of.unwrap_or_else(today);
+    let cost_method = query.cost_method.as_deref().unwrap_or("fifo");
+    let snapshot = service
+        .snapshot(query.account_id, as_of, cost_method)
+        .map_err(map_error)?;
+    let quotes = live_quotes(&state, &snapshot, as_of).await;
+    let report = service
+        .risk_report_with_quotes(
             query.account_id,
-            query.as_of.unwrap_or_else(today),
-            query.cost_method.as_deref().unwrap_or("fifo"),
+            as_of,
+            cost_method,
             query.concentration_alert_pct.unwrap_or(35.0),
             query.drawdown_alert_pct.unwrap_or(15.0),
             query.stop_loss_alert_pct.unwrap_or(10.0),
             query.stop_loss_near_ratio.unwrap_or(0.8),
+            &quotes,
         )
         .map_err(map_error)?;
     Ok(Json(serde_json::to_value(report).unwrap_or(Value::Null)))
@@ -1047,6 +1105,114 @@ mod tests {
         .await;
         assert_eq!(second["inserted_count"], 0);
         assert_eq!(second["duplicate_count"], 1);
+    }
+
+    struct LiveQuoteStub;
+
+    #[async_trait::async_trait]
+    impl market_core::MarketDataProvider for LiveQuoteStub {
+        fn id(&self) -> &str {
+            "stub.live"
+        }
+
+        async fn quote(&self, symbol: &str) -> dsa_plugin_api::Result<market_core::Quote> {
+            let price = match symbol.trim().to_ascii_uppercase().as_str() {
+                "600036" => 44.83,
+                "000001" => 12.16,
+                "AAPL" => 339.98,
+                other => {
+                    return Err(dsa_plugin_api::PluginError::Lifecycle {
+                        plugin: "stub.live".into(),
+                        phase: dsa_plugin_api::LifecyclePhase::Start,
+                        message: format!("unknown symbol {other}"),
+                    });
+                }
+            };
+            Ok(market_core::Quote {
+                symbol: symbol.into(),
+                name: symbol.into(),
+                price,
+                prev_close: price,
+                change: 0.0,
+                change_percent: 0.0,
+                open: Some(price),
+                high: Some(price),
+                low: Some(price),
+                volume: 100.0,
+                amount: None,
+                source: "stub.live".into(),
+                market: None,
+                currency: None,
+                as_of: "2026-12-31 13:22:43".into(),
+            })
+        }
+
+        async fn history(
+            &self,
+            _symbol: &str,
+            _days: usize,
+        ) -> dsa_plugin_api::Result<Vec<market_core::DailyBar>> {
+            Ok(Vec::new())
+        }
+
+        fn health(&self) -> market_core::ProviderHealth {
+            market_core::ProviderHealth {
+                id: "stub.live".into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_uses_live_quotes_for_positions_without_history_cache() {
+        let state = state(true);
+        let (_, account) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/accounts",
+            Some(serde_json::json!({"name": "Main", "base_currency": "CNY"})),
+        )
+        .await;
+        let id = account["id"].as_i64().unwrap();
+        for body in [
+            serde_json::json!({"account_id": id, "event_date": "2026-01-01", "direction": "in", "amount": 100000}),
+            serde_json::json!({"account_id": id, "symbol": "600036", "trade_date": "2026-01-02", "side": "buy", "quantity": 100, "price": 40}),
+            serde_json::json!({"account_id": id, "symbol": "000001", "trade_date": "2026-01-02", "side": "buy", "quantity": 200, "price": 10}),
+            serde_json::json!({"account_id": id, "symbol": "AAPL", "market": "us", "currency": "USD", "trade_date": "2026-01-02", "side": "buy", "quantity": 10, "price": 300}),
+        ] {
+            let path = if body.get("event_date").is_some() {
+                "/api/v1/portfolio/cash-ledger"
+            } else {
+                "/api/v1/portfolio/trades"
+            };
+            let (status, response) = call(state.clone(), "POST", path, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+        }
+        let registry = Arc::new(market_core::MarketRegistry::default());
+        registry.register(Arc::new(LiveQuoteStub));
+        state.extensions.insert_arc(registry);
+        let (status, snapshot) = call(
+            state,
+            "GET",
+            &format!("/api/v1/portfolio/snapshot?account_id={id}&cost_method=fifo"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let positions = snapshot["accounts"][0]["positions"].as_array().unwrap();
+        assert_eq!(positions.len(), 3);
+        for position in positions {
+            assert_eq!(position["price_available"], true, "{position}");
+            assert_eq!(position["price_source"], "live_quote", "{position}");
+        }
+        let value: f64 = positions
+            .iter()
+            .map(|position| position["market_value_base"].as_f64().unwrap())
+            .sum();
+        assert!(value > 0.0);
+        assert!(snapshot["total_equity"].as_f64().unwrap() > 0.0);
     }
 
     #[tokio::test]

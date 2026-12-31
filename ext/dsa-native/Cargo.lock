@@ -1058,6 +1058,7 @@ dependencies = [
  "chrono",
  "dsa-service-api",
  "dsa-service-config",
+ "market-core",
  "portfolio-core",
  "serde",
  "serde_json",
