@@ -92,7 +92,6 @@ const ACCESSIBILITY_ROLES: Record<AccessibilityRole, true> = {
   dialog: true,
   alertdialog: true,
   tabpanel: true,
-  splitter: true,
 };
 
 function isAccessibilityRole(value: string): value is AccessibilityRole {
