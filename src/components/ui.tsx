@@ -1,4 +1,4 @@
-import { Text } from "nsh";
+import { Text, platform, split } from "nsh";
 import {
   Button as NshButton,
   Input as NshInput,
@@ -24,18 +24,12 @@ const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus
 const FIELD_RING =
   "outline-1 -outline-offset-1 outline-input focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring";
 
-// Single-line controls take their height from `control-height` / `h-11`. The
-// theme zeroes `input-border-width` so Input/NumberInput roots and inner
-// fields are both 44px; FIELD_RING draws a 1px inset outline at rest for a
-// clear edge in both themes, with the 2px focus ring replacing it on focus.
-
-// Single-line form controls share one height so inputs, selects, number
-// fields and default buttons line up in the same row.
-export const CONTROL_H = "h-11";
+// The theme owns control geometry. FIELD_RING draws a 1px inset outline at
+// rest for a clear edge in both themes, with the 2px focus ring replacing it
+// on focus. Keeping the size policy in tokens preserves the touch override.
 
 export function Button(props: ButtonProps) {
-  const height = !props.size || props.size === "md" ? CONTROL_H : "";
-  return <NshButton {...props} class={`${FOCUS_RING} ${height} ${props.class ?? ""}`} />;
+  return <NshButton {...props} class={`${FOCUS_RING} ${props.class ?? ""}`} />;
 }
 
 export function ToggleGroupItem(props: ToggleGroupItemProps) {
@@ -43,8 +37,7 @@ export function ToggleGroupItem(props: ToggleGroupItemProps) {
 }
 
 export function Input(props: InputProps) {
-  const height = !props.size || props.size === "md" ? CONTROL_H : "";
-  return <NshInput {...props} class={`${FIELD_RING} ${height} ${props.class ?? ""}`} />;
+  return <NshInput {...props} class={`${FIELD_RING} ${props.class ?? ""}`} />;
 }
 
 export function Textarea(props: TextareaProps) {
@@ -52,17 +45,21 @@ export function Textarea(props: TextareaProps) {
 }
 
 export function NumberInput(props: NumberInputProps) {
+  const touch = platform.idiom === "phone" || platform.idiom === "pad";
+  const stepTarget = touch ? "min-w-(--touch-target) min-h-(--touch-target)" : "";
   return (
     <NshNumberInput
       {...props}
-      class={`${FIELD_RING} ${CONTROL_H} w-full min-w-0 ${props.class ?? ""}`}
+      class={`${FIELD_RING} w-full min-w-0 ${props.class ?? ""}`}
       inputClass={`min-w-0 ${props.inputClass ?? ""}`}
+      controlsRight={touch ? false : props.controlsRight}
+      decrementButtonClass={`${stepTarget} ${props.decrementButtonClass ?? ""}`}
+      incrementButtonClass={`${stepTarget} ${props.incrementButtonClass ?? ""}`}
     />
   );
 }
 
 export function Select(props: SelectProps) {
-  const height = !props.size || props.size === "md" ? CONTROL_H : "";
   return (
     <NshSelect
       {...props}
@@ -70,8 +67,8 @@ export function Select(props: SelectProps) {
       placeholder={props.placeholder ?? "请选择"}
       searchPlaceholder={props.searchPlaceholder ?? "搜索"}
       empty={props.empty ?? <Text class="text-xs text-muted-foreground">没有匹配项</Text>}
-      triggerClass={`${FIELD_RING} ${height} ${props.triggerClass ?? ""}`}
-      contentStyle={{ maxWidth: 360, maxHeight: 300, ...(typeof props.contentStyle === "object" && props.contentStyle && !Array.isArray(props.contentStyle) ? props.contentStyle : {}) }}
+      triggerClass={`${FIELD_RING} ${props.triggerClass ?? ""}`}
+      contentStyle={{ maxHeight: 300, ...(typeof props.contentStyle === "object" && props.contentStyle && !Array.isArray(props.contentStyle) ? props.contentStyle : {}) }}
     />
   );
 }
@@ -81,9 +78,12 @@ export function Switch(props: SwitchProps) {
 }
 
 export function TabsTrigger(props: TabsTriggerProps & { selected?: boolean }) {
+  const [appearance, tabsProps] = split(props, ["selected", "labelClass"]);
   return (
-    <Text class={props.selected ? "text-foreground" : "text-muted-foreground"}>
-      <NshTabsTrigger {...props} class={`${FOCUS_RING} ${props.class ?? ""}`} />
-    </Text>
+    <NshTabsTrigger
+      {...tabsProps}
+      labelClass={`${appearance.selected ? "text-foreground" : "text-muted-foreground"} ${appearance.labelClass ?? ""}`}
+      class={`${FOCUS_RING} ${props.class ?? ""}`}
+    />
   );
 }

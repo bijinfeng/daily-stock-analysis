@@ -147,13 +147,13 @@ function FoundationsTab() {
             <Text class="text-xs text-current">超小</Text>
           </Button>
           <Button size="sm" onPress={() => {}}>
-            <Text class="text-xs text-current">紧凑</Text>
+            <Text class="text-current">紧凑</Text>
           </Button>
           <Button size="md" onPress={() => {}}>
             <Text class="text-sm text-current">默认</Text>
           </Button>
           <Button size="lg" onPress={() => {}}>
-            <Text class="text-base text-current">触屏</Text>
+            <Text class="text-base text-current">大号</Text>
           </Button>
           <Button loading onPress={() => {}}>
             <Text class="text-sm text-current">提交中</Text>

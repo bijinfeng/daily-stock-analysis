@@ -44,6 +44,8 @@ import {
   Badge,
   Sheet,
   SheetContent,
+  SheetHeader,
+  SheetTitle,
   ToggleGroup,
   Tooltip,
   toast,
@@ -338,14 +340,14 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
             closeButton={false}
             accessibilityLabel="主导航"
             class="w-72 max-w-[288px] gap-0 border-r border-sidebar-border bg-sidebar p-0 text-sidebar-foreground"
-            overlayClass="bg-black/50"
+            overlayClass="bg-overlay"
           >
-            <View class="flex-row items-center justify-between border-b border-sidebar-border px-3 py-2">
-              <Text class="text-sm font-semibold text-sidebar-foreground">导航</Text>
+            <SheetHeader class="flex-row items-center justify-between gap-0 border-b border-sidebar-border px-3 py-2">
+              <SheetTitle class="text-sm font-semibold text-sidebar-foreground">导航</SheetTitle>
               <Button variant="ghost" size="sm" iconOnly accessibilityLabel="关闭导航" onPress={() => setMobileNavOpen(false)}>
                 <Icon icon={X} size={16} />
               </Button>
-            </View>
+            </SheetHeader>
             <View class="min-h-0 flex-1">
               <SidebarNav authEnabled={props.authEnabled} onLogout={props.onLogout} />
             </View>
@@ -674,6 +676,8 @@ export function RightContextPanel() {
           <Button
             variant="ghost"
             size="xs"
+            expandable
+            expanded={dataSourcesOpen()}
             onPress={() => dataSourcesOpen.set(!dataSourcesOpen())}
             accessibilityLabel={dataSourcesOpen() ? "收起数据源明细" : "展开数据源明细"}
             class="self-start"

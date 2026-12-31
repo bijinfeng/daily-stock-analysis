@@ -1667,6 +1667,8 @@ function SavedViewsPanel(props: {
           variant="ghost"
           size="sm"
           onPress={() => open.set(!open())}
+          expanded={open()}
+          expandable
           accessibilityLabel={open() ? "收起保存的视图" : "展开保存的视图"}
         >
           <Icon icon={Bookmark} size={14} class="text-current" />

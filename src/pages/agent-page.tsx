@@ -1,4 +1,4 @@
-import { Scroll, Text, View, resource, signal, windowSize } from "nsh";
+import { Scroll, Text, View, platform, resource, signal, windowSize, type ViewRef } from "nsh";
 import { Icon } from "nsh-icon";
 import {
   Bot,
@@ -35,6 +35,10 @@ import {
   FieldError,
   FieldLabel,
   type SelectItem,
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
   ToggleGroup,
   toast,
 } from "nsh-ui";
@@ -223,6 +227,13 @@ const STRATEGY_CATEGORY_ITEMS: SelectItem[] = [
   { value: "dividend", title: "红利" },
 ];
 
+// Content rows are intentionally taller than compact single-line controls.
+const AGENT_CONTENT_ROW = `h-auto min-w-0 flex-1 justify-start px-3 py-2 ${
+  platform.idiom === "phone" || platform.idiom === "pad"
+    ? "min-h-(--touch-target)"
+    : "min-h-(--control-height)"
+}`;
+
 function StrategyCard(props: {
   strategy: AgentStrategy;
   selected: boolean;
@@ -235,7 +246,7 @@ function StrategyCard(props: {
     <View class="w-full flex-row items-stretch gap-1">
       <Button
         variant={props.selected ? "default" : "outline"}
-        class="h-auto min-w-0 flex-1 justify-start px-3 py-2"
+        class={AGENT_CONTENT_ROW}
         onPress={props.onSelect}
         accessibilityLabel={`选择策略 ${props.strategy.name}`}
       >
@@ -244,7 +255,7 @@ function StrategyCard(props: {
             <Text class="min-w-0 flex-1 truncate text-sm font-medium text-current">{props.strategy.name}</Text>
             <View class="flex-row items-center gap-1">
               <If when={props.selected}>
-                <Text class="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+                <Text class="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-xs font-medium text-primary-foreground">
                   {custom() ? "自定义" : "内置"}
                 </Text>
               </If>
@@ -254,7 +265,7 @@ function StrategyCard(props: {
                 </Badge>
               </If>
               <If when={props.isDefault && props.selected}>
-                <Text class="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+                <Text class="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-xs font-medium text-primary-foreground">
                   默认
                 </Text>
               </If>
@@ -412,6 +423,9 @@ function researchSourceText(source: unknown): string {
 }
 
 export function AgentPage() {
+  let sidebarTrigger: ViewRef | undefined;
+  const sidebarOpen = signal(false);
+  const narrow = () => windowSize().width < 768;
   const refreshTick = signal(0);
   const sessionsTick = signal(0);
   const selectedStrategyId = signal("");
@@ -529,6 +543,7 @@ export function AgentPage() {
 
   const openSession = async (sessionId: string) => {
     if (loadingSession()) return;
+    sidebarOpen.set(false);
     activeSession.set(sessionId);
     turns.set([]);
     chatError.set(null);
@@ -645,6 +660,7 @@ export function AgentPage() {
 
   const selectStrategy = (id: string) => {
     selectedStrategyId.set(id);
+    sidebarOpen.set(false);
   };
 
   const handleStreamEvent = (assistantId: number, event: AgentStreamEvent) => {
@@ -925,47 +941,8 @@ export function AgentPage() {
     return <Badge variant="secondary" presentation="dot">策略问股</Badge>;
   };
 
-  return (
-    <View class="min-h-0 flex-1 flex-col">
-      <View class="gap-3 px-4 pt-4 pb-3 md:px-6 md:pt-6">
-        <PageHeader
-          title="策略问股"
-          description="选择内置策略，围绕个股与市场向 AI 助手提问并保留会话记录。"
-          badge={headerBadge()}
-        />
-        <If when={status() && !status()?.available}>
-          <Alert variant="warning" icon="info" role="none">
-            <AlertTitle>Agent 后端当前不可用</AlertTitle>
-            <AlertDescription>
-              {status()?.message || "策略问股服务尚未就绪，请检查模型配置与后端服务。"}
-            </AlertDescription>
-          </Alert>
-        </If>
-      </View>
-
-      <If when={unavailable() && isLlmNotConfigured(chatError())}>
-        <View class="px-4 md:px-6">
-          <Alert variant="warning" icon="info" role="none">
-            <AlertTitle>尚未配置 LLM Provider</AlertTitle>
-            <AlertDescription>
-              {chatError() || status()?.message || "Agent 服务已启动，但未配置可用的 LLM Provider（例如缺少 OPENAI_API_KEY）。请在服务端配置模型凭据后重试。"}
-            </AlertDescription>
-          </Alert>
-        </View>
-      </If>
-      <If when={unavailable() && !isLlmNotConfigured(chatError())}>
-        <View class="px-4 md:px-6">
-          <DisabledAlert
-            title="策略问股不可用"
-            detail="策略问股服务暂时不可用（HTTP 503）。请确认策略问股与模型服务已启用后重试。"
-            onRetry={retryAll}
-          />
-        </View>
-      </If>
-
-      <If when={!unavailable()}>
-        <View class="min-h-0 flex-1 flex-row gap-4 px-4 pb-4 md:px-6 md:pb-6">
-          <Scroll class="w-[280px] shrink-0" contentClass="gap-4">
+  const sidebar = () => (
+          <Scroll class="min-h-0 flex-1" contentClass="gap-4">
             <View class="gap-2">
               <SectionHeading
                 title="历史会话"
@@ -997,7 +974,7 @@ export function AgentPage() {
                       >
                         <Button
                           variant="ghost"
-                          class="h-auto min-w-0 flex-1 justify-start px-2 py-1"
+                          class={AGENT_CONTENT_ROW}
                           onPress={() => openSession(item().session_id)}
                           accessibilityLabel={`打开会话 ${item().title}`}
                         >
@@ -1218,9 +1195,68 @@ export function AgentPage() {
             </View>
 
           </Scroll>
+  );
+
+  return (
+    <View class="min-h-0 flex-1 flex-col">
+      <View class="gap-3 px-4 pt-4 pb-3 md:px-6 md:pt-6">
+        <If when={narrow()}>
+          <Sheet
+            open={sidebarOpen()}
+            onOpenChange={({ open }) => sidebarOpen.set(open)}
+            closeOnEscape
+            onClose={() => { if (narrow()) sidebarTrigger?.focus(); }}
+            trigger={<Button ref={(view) => { sidebarTrigger = view; }} variant="outline" size="sm" accessibilityLabel="打开会话、策略与技能"><Text class="text-sm text-current">会话、策略与技能</Text></Button>}
+          >
+            <SheetContent side="left" class="w-[340px] px-4 pt-12 pb-4" style={{ maxWidth: windowSize().width * 0.9 }}>
+              <SheetHeader><SheetTitle>会话、策略与技能</SheetTitle></SheetHeader>
+              {sidebar()}
+            </SheetContent>
+          </Sheet>
+        </If>
+        <PageHeader
+          title="策略问股"
+          description="选择内置策略，围绕个股与市场向 AI 助手提问并保留会话记录。"
+          badge={headerBadge()}
+        />
+        <If when={status() && !status()?.available}>
+          <Alert variant="warning" icon="info" role="none">
+            <AlertTitle>Agent 后端当前不可用</AlertTitle>
+            <AlertDescription>
+              {status()?.message || "策略问股服务尚未就绪，请检查模型配置与后端服务。"}
+            </AlertDescription>
+          </Alert>
+        </If>
+      </View>
+
+      <If when={unavailable() && isLlmNotConfigured(chatError())}>
+        <View class="px-4 md:px-6">
+          <Alert variant="warning" icon="info" role="none">
+            <AlertTitle>尚未配置 LLM Provider</AlertTitle>
+            <AlertDescription>
+              {chatError() || status()?.message || "Agent 服务已启动，但未配置可用的 LLM Provider（例如缺少 OPENAI_API_KEY）。请在服务端配置模型凭据后重试。"}
+            </AlertDescription>
+          </Alert>
+        </View>
+      </If>
+      <If when={unavailable() && !isLlmNotConfigured(chatError())}>
+        <View class="px-4 md:px-6">
+          <DisabledAlert
+            title="策略问股不可用"
+            detail="策略问股服务暂时不可用（HTTP 503）。请确认策略问股与模型服务已启用后重试。"
+            onRetry={retryAll}
+          />
+        </View>
+      </If>
+
+      <If when={!unavailable()}>
+        <View class="min-h-0 flex-1 flex-row gap-4 px-4 pb-4 md:px-6 md:pb-6">
+          <If when={!narrow()}>
+            <View class="w-[280px] shrink-0">{sidebar()}</View>
+          </If>
 
           <View class="min-w-0 flex-1 overflow-hidden rounded-(--radius-md) border border-border bg-background">
-            <View class="flex-row items-center justify-between gap-2 border-b border-border bg-card px-3 py-2">
+            <View class={`${narrow() ? "flex-col items-stretch" : "flex-row items-center justify-between"} gap-2 border-b border-border bg-card px-3 py-2`}>
               <View class="min-w-0 flex-1 gap-0.5">
                 <Text class="truncate text-sm font-semibold text-foreground">
                   {selectedStrategyInfo()?.name ?? "策略对话"}

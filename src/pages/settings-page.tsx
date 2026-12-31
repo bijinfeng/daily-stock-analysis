@@ -1,4 +1,4 @@
-import { Scroll, Text, View, effect, resource, signal, windowSize } from "nsh";
+import { Scroll, Text, View, effect, resource, signal, windowSize, type ScrollRef } from "nsh";
 import { Icon } from "nsh-icon";
 import {
   Bell,
@@ -55,7 +55,7 @@ import {
   type BadgeVariant,
   type SelectItem,
 } from "nsh-ui";
-import { Button, Input, Select, TabsTrigger } from "../components/ui";
+import { Button, Input, NumberInput, Select, Switch, TabsTrigger, Textarea } from "../components/ui";
 import {
   applyLegacyImport,
   errorMessage,
@@ -827,8 +827,8 @@ function schemaDescription(fields: ConfigSchemaField[], key: string): string {
   if (field.type) parts.push(field.type);
   if (field.required) parts.push("必填");
   if (field.secret) parts.push("敏感");
-  if (field.default !== null && field.default !== undefined) parts.push(`默认 ${configDisplayValue(field.default)}`);
-  if (field.description) parts.push(field.description);
+  if (!field.secret && field.type !== "secret" && field.default !== null && field.default !== undefined) parts.push(`默认 ${configDisplayValue(field.default)}`);
+  if (field.description) parts.push(configFieldDescription(field.description));
   return parts.join(" · ");
 }
 
@@ -876,20 +876,37 @@ function SystemConfigPanel() {
   const exportResult = signal<SystemConfigExport | null>(null);
   const importText = signal("");
   const showFieldHelp = signal(false);
+  const importPreview = signal<{ content: string; version?: string; keys: string[]; ignored: number } | null>(null);
+  const importConfirmOpen = signal(false);
 
   const fields = (): ConfigSchemaField[] => schema()?.fields ?? config()?.schema?.fields ?? [];
   const items = (): ConfigItem[] => config()?.items ?? [];
   const itemByKey = (key: string) => items().find((item) => item.key === key);
+  const fieldByKey = (key: string) => fields().find((field) => field.key === key);
+  const rows = (): ConfigItem[] => [
+    ...items(),
+    ...fields().filter((field) => !itemByKey(field.key)).map((field) => ({ key: field.key, value: field.default ?? "" })),
+  ];
+  const isSecret = (item: ConfigItem) => !!item.is_masked || !!fieldByKey(item.key)?.secret || fieldByKey(item.key)?.type === "secret";
+  const fieldIssues = (key: string) => issues().filter((issue) => issue.key === key);
+  const edit = (key: string, value: string) => {
+    const next = { ...draft() };
+    const original = itemByKey(key);
+    // Empty masked controls mean keep the existing server value, never submit its mask.
+    if (original?.is_masked && (!value || value === configDisplayValue(original.value))) delete next[key];
+    else next[key] = value;
+    draft.set(next);
+    issues.set(issues().filter((issue) => issue.key !== key));
+  };
 
   const valueText = (item: ConfigItem): string => {
     const edits = draft();
-    return item.key in edits ? edits[item.key] : configDisplayValue(item.value);
+    return item.key in edits ? edits[item.key] : item.is_masked ? "" : configDisplayValue(item.value);
   };
 
   const coerceValue = (key: string, raw: string): unknown => {
     const field = fields().find((item) => item.key === key);
-    const original = itemByKey(key)?.value;
-    const type = field?.type ?? (typeof original === "boolean" ? "boolean" : typeof original === "number" ? "number" : "string");
+    const type = field?.type ?? "string";
     if (type === "boolean") {
       const lower = raw.trim().toLowerCase();
       return lower === "true" || lower === "1" || lower === "yes";
@@ -912,7 +929,21 @@ function SystemConfigPanel() {
     return result;
   };
 
+  const localValid = () => {
+    const errors: ConfigIssue[] = [];
+    for (const item of rows()) {
+      const field = fieldByKey(item.key);
+      const raw = valueText(item);
+      if (field?.required && !raw.trim() && !(item.is_masked && item.raw_value_exists)) errors.push({ key: item.key, message: "此项为必填项" });
+      if (field?.type === "number" && (item.key in draft() || raw.trim()) && (!raw.trim() || !Number.isFinite(Number(raw)))) errors.push({ key: item.key, message: "请输入有效数字" });
+    }
+    issues.set(errors);
+    if (errors.length) message.set("请修正字段旁的配置问题");
+    return errors.length === 0;
+  };
+
   const validate = async () => {
+    if (busy() || !localValid()) return;
     const pending = pendingItems();
     if (pending.length === 0) {
       message.set("没有待校验的修改");
@@ -934,6 +965,7 @@ function SystemConfigPanel() {
   };
 
   const save = async () => {
+    if (busy() || !localValid()) return;
     const pending = pendingItems();
     if (pending.length === 0) {
       message.set("没有待保存的修改");
@@ -974,8 +1006,27 @@ function SystemConfigPanel() {
     }
   };
 
+  const previewImport = () => {
+    if (busy()) return;
+    const keys = new Set<string>();
+    let ignored = 0;
+    for (const rawLine of importText().split(/\r\n|\n|\r/)) {
+      const line = rawLine.trim().replace(/^export /, "");
+      if (!line || line.startsWith("#")) continue;
+      const equals = line.indexOf("=");
+      const key = equals < 0 ? "" : line.slice(0, equals).trim().toLowerCase();
+      if (!key) { ignored++; continue; }
+      keys.add(key);
+    }
+    if (!keys.size) { message.set("未找到可导入的 .env 配置项（KEY=value）"); return; }
+    importPreview.set({ content: importText(), version: config()?.config_version, keys: [...keys], ignored });
+    importConfirmOpen.set(true);
+  };
+
   const doImport = async () => {
-    const content = importText();
+    if (busy() || !importPreview()) return;
+    const preview = importPreview()!;
+    const content = preview.content;
     if (!content.trim()) {
       message.set("请先粘贴要导入的配置内容");
       return;
@@ -984,7 +1035,7 @@ function SystemConfigPanel() {
     try {
       const result = await importSystemConfig({
         content,
-        config_version: config()?.config_version,
+        config_version: preview.version,
       });
       importText.set("");
       draft.set({});
@@ -1029,7 +1080,7 @@ function SystemConfigPanel() {
           <If when={items().length === 0}>
             <Text class="text-xs text-muted-foreground">当前没有已保存的系统配置，可在下方新增。</Text>
           </If>
-          <Each of={items()} key={(item) => item.key}>
+          <Each of={rows()} key={(item) => item.key}>
             {(item) => (
               <View class="gap-1 border-t border-border pt-3">
                 <View class="flex-row flex-wrap items-center gap-2">
@@ -1041,15 +1092,21 @@ function SystemConfigPanel() {
                     <Badge variant="info">已修改</Badge>
                   </If>
                 </View>
-                <Input
-                  value={valueText(item())}
-                  onChange={({ value }) => {
-                    draft.set({ ...draft(), [item().key]: value });
-                    issues.set([]);
-                  }}
-                  accessibilityLabel={`配置值 ${item().key}`}
-                  placeholder={item().is_masked ? "输入新值以覆盖已脱敏内容" : "输入配置值"}
-                />
+                <If when={fieldByKey(item().key)?.type === "boolean" && !isSecret(item())}>
+                  <Switch checked={valueText(item()) === "true"} onChange={({ checked }) => edit(item().key, String(checked))} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} />
+                </If>
+                <If when={fieldByKey(item().key)?.type === "number" && !isSecret(item())}>
+                  <NumberInput value={valueText(item()).trim() ? Number(valueText(item())) : null} onChange={({ value }) => edit(item().key, value === null ? "" : String(value))} invalid={fieldIssues(item().key).length > 0} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} />
+                </If>
+                <If when={isSecret(item()) || !["boolean", "number"].includes(fieldByKey(item().key)?.type ?? "string")}>
+                  <Input value={valueText(item())} onChange={({ value }) => edit(item().key, value)} masked={isSecret(item())} autoCorrect={false} invalid={fieldIssues(item().key).length > 0} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} placeholder={item().is_masked ? "留空保留已保存的敏感值" : "输入配置值"} />
+                </If>
+                <Each of={fieldIssues(item().key)} key={(issue) => issue.key}>
+                  {(issue) => <Text class="text-xs text-destructive" role="alert">{issue().message}</Text>}
+                </Each>
+                <If when={fieldByKey(item().key)?.type === "enum"}>
+                  <Text class="text-xs text-muted-foreground">当前 schema 未提供枚举选项，使用文本兼容编辑。</Text>
+                </If>
                 <If when={schemaDescription(fields(), item().key).length > 0}>
                   <Text class="text-xs text-muted-foreground">
                     {configFieldDescription(schemaDescription(fields(), item().key))}
@@ -1102,20 +1159,45 @@ function SystemConfigPanel() {
 
         <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
           <Text class="text-sm font-medium text-foreground">导入与导出配置</Text>
-          <Input
+          <Textarea
+            autoCorrect={false}
+            autoCapitalize="none"
+            disabled={!!busy()}
             value={importText()}
             onChange={({ value }) => importText.set(value)}
             placeholder="粘贴 .env 格式内容，例如 LLM_PROVIDER=openai"
             accessibilityLabel="导入配置内容"
           />
           <View class="flex-row flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" loading={busy() === "import"} onPress={doImport} accessibilityLabel="导入系统配置">
+            <Button variant="outline" size="sm" loading={busy() === "import"} disabled={!!busy()} onPress={previewImport} accessibilityLabel="导入系统配置">
               <Text class="text-sm text-current">导入</Text>
             </Button>
             <Button variant="outline" size="sm" loading={busy() === "export"} onPress={doExport} accessibilityLabel="导出系统配置">
               <Text class="text-sm text-current">导出配置</Text>
             </Button>
           </View>
+          <AlertDialog open={importConfirmOpen()} onOpenChange={({ open }) => importConfirmOpen.set(open)}>
+            <AlertDialogContent size="sm">
+              <AlertDialogHeader>
+                <AlertDialogTitle>确认配置导入？</AlertDialogTitle>
+                <AlertDialogDescription>仅预览键名，不显示配置值。最终确认后才写入并重新加载配置。</AlertDialogDescription>
+              </AlertDialogHeader>
+              <Text class="text-sm text-foreground">覆盖 {importPreview()?.keys.filter((key) => !!itemByKey(key)).length ?? 0} 项 · 新增 {importPreview()?.keys.filter((key) => !itemByKey(key)).length ?? 0} 项</Text>
+              <Scroll style={{ maxHeight: 200 }}>
+                <View class="gap-1">
+                  <Each of={importPreview()?.keys ?? []} key={(key) => key}>
+                    {(key) => <Text class="text-xs text-foreground">{key()} · {itemByKey(key()) ? "覆盖" : "新增"}</Text>}
+                  </Each>
+                </View>
+              </Scroll>
+              <Text class="text-xs text-warning">高影响：可能改变登录保护、调度、连接或凭据；请先导出备份。不会删除未列出的配置。</Text>
+              <If when={(importPreview()?.ignored ?? 0) > 0}><Text class="text-xs text-muted-foreground">忽略 {importPreview()?.ignored} 行非 KEY=value 内容（与服务端一致）。</Text></If>
+              <AlertDialogFooter>
+                <AlertDialogCancel accessibilityLabel="取消配置导入">取消</AlertDialogCancel>
+                <AlertDialogAction accessibilityLabel="最终确认配置导入" disabled={!!busy()} onPress={doImport}>确认导入配置</AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
           <If when={exportResult()}>
             <View class="gap-1 border-t border-border pt-3">
               <Text class="text-xs font-medium text-muted-foreground">
@@ -2099,6 +2181,8 @@ function LegacyImportPanel() {
   const validateError = signal<unknown>(null);
   const applyResult = signal<LegacyImportApplyResult | null>(null);
   const applyError = signal<unknown>(null);
+  const confirmImportOpen = signal(false);
+  const validatedPath = signal<string | undefined>(undefined);
 
   const requestPath = () => path().trim() || undefined;
   const scanItems = () => scanResult()?.items ?? [];
@@ -2135,7 +2219,9 @@ function LegacyImportPanel() {
     validateError.set(null);
     clearOutcome();
     try {
-      validateResult.set(await validateLegacyImport({ path: requestPath() }));
+      const source = requestPath();
+      validateResult.set(await validateLegacyImport({ path: source }));
+      validatedPath.set(source);
     } catch (err) {
       validateResult.set(null);
       validateError.set(err);
@@ -2150,7 +2236,7 @@ function LegacyImportPanel() {
     applyError.set(null);
     applyResult.set(null);
     try {
-      applyResult.set(await applyLegacyImport({ path: requestPath(), confirm: true }));
+      applyResult.set(await applyLegacyImport({ path: validatedPath(), confirm: true }));
     } catch (err) {
       applyError.set(err);
     } finally {
@@ -2175,7 +2261,8 @@ function LegacyImportPanel() {
           </FieldLabel>
           <Input
             value={path()}
-            onChange={({ value }) => path.set(value)}
+            onChange={({ value }) => { path.set(value); scanResult.set(null); validateResult.set(null); clearOutcome(); }}
+            disabled={busy()}
             placeholder="例如 /home/me/stock-analysis 或 .env 路径"
             accessibilityLabel="旧版工作区路径"
             cleanable={true}
@@ -2206,7 +2293,7 @@ function LegacyImportPanel() {
             <Text class="text-sm text-current">校验</Text>
           </Button>
           <Button
-            onPress={doApply}
+            onPress={() => confirmImportOpen.set(true)}
             loading={applying()}
             disabled={!valid() || scanning() || validating()}
             accessibilityLabel="确认导入旧数据"
@@ -2217,6 +2304,27 @@ function LegacyImportPanel() {
         </View>
       </View>
 
+      <AlertDialog open={confirmImportOpen()} onOpenChange={({ open }) => confirmImportOpen.set(open)}>
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认导入旧数据？</AlertDialogTitle>
+            <AlertDialogDescription>将按已校验范围导入自选与配置；确认后才写入。导入前服务端会备份当前数据库及系统配置，完成后显示备份路径。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <Scroll style={{ maxHeight: 200 }}>
+            <View class="gap-2">
+              <Text class="text-xs font-medium text-foreground">将导入（校验预览）</Text>
+              <Each of={willImportRows()} key={(item) => item.key}>
+                {(item) => <Text class="text-xs text-foreground">{item().key}：{item().value}</Text>}
+              </Each>
+            </View>
+          </Scroll>
+          <Text class="text-xs text-muted-foreground">跳过：策略及登录凭据仅检测，不导入；未发现的数据不会导入。</Text>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消旧数据导入">取消</AlertDialogCancel>
+            <AlertDialogAction accessibilityLabel="最终确认旧数据导入" disabled={busy() || !valid()} onPress={doApply}>确认写入旧数据</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <If when={scanError()}>
         <Alert variant="destructive" icon="triangle-alert">
           <AlertTitle>
@@ -3216,6 +3324,11 @@ export function SettingsPage() {
   const initialSection = requestedSection();
   requestedSection.set("overview");
   const section = signal<SettingsSection>(initialSection);
+  const pageScroll = signal<ScrollRef | null>(null);
+  effect(() => {
+    section();
+    pageScroll()?.scrollTo({ y: 0, animated: false });
+  });
   const narrow = () => windowSize().width < NARROW_WIDTH;
   let seenRevision = requestedRevision();
   effect(() => {
@@ -3228,7 +3341,7 @@ export function SettingsPage() {
   });
 
   return (
-    <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
+    <Scroll ref={pageScroll} class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
       <PageHeader
         title="系统设置"
       />
