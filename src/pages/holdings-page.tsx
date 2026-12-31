@@ -41,9 +41,11 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  Tooltip,
   toast,
   type BadgeVariant,
-  type SelectItem,} from "nsh-ui";
+  type SelectItem,
+} from "nsh-ui";
 import { Button, Input, Select, Switch, TabsTrigger, Textarea } from "../components/ui";
 import {
   analyzePortfolioPosition,
@@ -779,7 +781,7 @@ function PositionsTab(props: {
             <View class="min-w-[260px] flex-1 gap-2 rounded-(--radius-md) border border-border bg-card p-3">
               <View class="flex-row items-center justify-between gap-2">
                 <View class="min-w-0 flex-1">
-                  <Text class="truncate text-sm font-semibold text-foreground" tooltip={account().account_name}>{account().account_name}</Text>
+                  <Text class="truncate text-sm font-semibold text-foreground" tooltip={<Tooltip>{account().account_name}</Tooltip>}>{account().account_name}</Text>
                 </View>
                 <View class="shrink-0 flex-row items-center gap-1">
                   <Badge variant="secondary">{account().base_currency}</Badge>

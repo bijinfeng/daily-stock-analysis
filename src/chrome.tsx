@@ -1,4 +1,5 @@
 import { Image, Scroll, Text, View, effect, resource, signal, windowSize, type JSX } from "nsh";
+import { titleBar } from "nsh/desktop";
 import { Head } from "nsh/web";
 import { Icon } from "nsh-icon";
 import {
@@ -54,6 +55,7 @@ import { fmtClock, pluginStateLabel } from "./format";
 import { openSettingsSection } from "./pages/settings-page";
 import { discoveredUpdate } from "./updater";
 import { Contract } from "dsa-native";
+import { titleBarPadding } from "./titlebar";
 
 const NATIVE_SUMMARY = Contract.summary();
 const NATIVE_NAVIGATION = Contract.navigation();
@@ -301,7 +303,10 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
   });
   const enabledAlerts = () => (alerts()?.items ?? []).filter((rule) => rule.enabled).length;
   return (
-    <View class="h-12 shrink-0 flex-row items-center gap-3 border-b border-border bg-background px-3 md:px-4">
+    <View
+      class="h-12 shrink-0 flex-row items-center gap-3 border-b border-border bg-background px-3 md:px-4"
+      style={titleBarPadding(titleBar())}
+    >
       <If when={compact()}>
         <Button variant="ghost" iconOnly accessibilityLabel="打开导航" onPress={() => setMobileNavOpen(true)}>
           <Icon icon={Menu} size={16} />

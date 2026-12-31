@@ -2,6 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { apiBase, errorMessage } from "./src/api";
 import { fmtDateTime } from "./src/format";
 import { formatUpdateProgress, updateProgressPercent } from "./src/updater";
+import { titleBarPadding } from "./src/titlebar";
 
 const API = "http://127.0.0.1:8000";
 
@@ -3873,6 +3874,15 @@ test("Round U: startup check shows update badge, downloads and restarts", async 
   expect(downloadCalls).toBe(1);
   expect(installRestarts).toBe(1);
   expect(quitCalls).toBe(0);
+});
+
+test("Round T: title bar insets reserve window controls without changing web layout", () => {
+  expect(titleBarPadding({ left: 0, right: 0 })).toEqual({});
+  expect(titleBarPadding(null)).toEqual({});
+  expect(titleBarPadding({ left: 0, right: 140 })).toEqual({ paddingRight: 148 });
+  expect(titleBarPadding({ left: 78, right: 0 })).toEqual({ paddingLeft: 86 });
+  expect(titleBarPadding({ left: 78, right: 140 })).toEqual({ paddingLeft: 86, paddingRight: 148 });
+  expect(titleBarPadding({ left: 2, right: 4 })).toEqual({ paddingLeft: 16, paddingRight: 16 });
 });
 
 test("Round U: progress helpers format downloaded bytes and percent", () => {
