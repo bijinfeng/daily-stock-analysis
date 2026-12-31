@@ -24,7 +24,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
   RUST_TOOLCHAIN: "1.97.1"
-  NSH_VERSION: "0.11.1"
+  NSH_VERSION: "0.12.0"
   REGISTRY: ghcr.io
   IMAGE_NAME: bijinfeng/daily-stock-analysis
 
@@ -66,7 +66,7 @@ jobs:
           echo "Release ${TAG} (build ${BUILD}), previous tag: ${PREV_TAG:-<none>}"
 
   desktop:
-    name: Desktop (${{ matrix.target }})
+    name: Desktop (${{ matrix.target }}-${{ matrix.arch }})
     needs: validate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -76,10 +76,17 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux
-          - os: macos-latest
+            arch: x86_64
+          - os: macos-15
             target: macos
+            arch: aarch64
+          # GitHub-hosted Intel runner; do not replace with an ARM macOS label.
+          - os: macos-15-intel
+            target: macos
+            arch: x86_64
           - os: windows-latest
             target: windows
+            arch: x86_64
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux dependencies
@@ -149,13 +156,37 @@ jobs:
               nsh package --target "${{ matrix.target }}"
               ;;
           esac
+      - name: Stage desktop artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-dist
+          mkdir -p release-dist
+          if [ "${{ matrix.target }}" = macos ]; then
+            # NSH 0.12.0 already names archives <name>-<version>-macos-<arch>.
+            # Keep that updater-owned name; do not append the arch a second time.
+            # Restrict the scan to .nsh/out's top level so archives embedded in
+            # an intermediate .app bundle are never uploaded as release assets.
+            while IFS= read -r -d '' archive; do
+              case "$archive" in
+                *.tar.gz|*.tar.zst|*.zip|*.dmg)
+                  cp "$archive" "release-dist/$(basename "$archive")" ;;
+              esac
+            done < <(find .nsh/out -maxdepth 1 -type f -print0)
+            if [ "$(find release-dist -type f | wc -l | tr -d ' ')" -eq 0 ]; then
+              echo "NSH produced no macOS archive in .nsh/out" >&2
+              exit 1
+            fi
+          else
+            cp -R .nsh/out/. release-dist/
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-${{ matrix.target }}
-          path: .nsh/out/
+          name: desktop-${{ matrix.target }}-${{ matrix.arch }}
+          path: release-dist/
           if-no-files-found: error
-      - name: Build server (macOS)
-        if: matrix.target == 'macos'
+      - name: Build server (macOS ARM only)
+        if: matrix.target == 'macos' && matrix.arch == 'aarch64'
         shell: bash
         env:
           VERSION: ${{ needs.validate.outputs.version }}
@@ -174,9 +205,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path server-dist | Out-Null
           Compress-Archive -Path target/release/dsa-server.exe -DestinationPath "server-dist/dsa-server-$env:VERSION-windows-x86_64.zip" -Force
       - uses: actions/upload-artifact@v4
-        if: matrix.target != 'linux'
+        if: matrix.target == 'windows' || (matrix.target == 'macos' && matrix.arch == 'aarch64')
         with:
-          name: server-${{ matrix.target }}
+          name: server-${{ matrix.target }}-${{ matrix.arch }}
           path: server-dist/
           if-no-files-found: error
 
