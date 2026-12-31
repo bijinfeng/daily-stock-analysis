@@ -124,7 +124,6 @@ import {
   clearServerOverride,
   getServerOverride,
   resolveServerBase,
-  serverAddressLabel,
   serverConfigRevision,
   serverSourceLabel,
   setServerOverride,
@@ -450,7 +449,7 @@ function OverviewPanel() {
           <View class="gap-3">
             <Text class="text-sm font-medium text-foreground">登录保护设置</Text>
             <If when={auth()!.authEnabled}>
-              <Field>
+              <Field class="max-w-[420px]">
                 <FieldLabel><Text>关闭登录保护 · 当前密码</Text></FieldLabel>
                 <Input
                   value={authActionPassword()}
@@ -492,7 +491,7 @@ function OverviewPanel() {
               </AlertDialog>
             </If>
             <If when={!auth()!.authEnabled && auth()!.passwordSet}>
-              <Field>
+              <Field class="max-w-[420px]">
                 <FieldLabel><Text>开启登录保护 · 当前密码</Text></FieldLabel>
                 <Input
                   value={authActionPassword()}
@@ -502,13 +501,13 @@ function OverviewPanel() {
                   autoComplete="current-password"
                 />
               </Field>
-              <Button variant="outline" size="sm" loading={authActionBusy()} onPress={() => setAuthEnabled(true)} accessibilityLabel="开启登录保护" class="self-start">
+              <Button size="sm" loading={authActionBusy()} onPress={() => setAuthEnabled(true)} accessibilityLabel="开启登录保护" class="self-start">
                 <Text class="text-sm text-current">开启登录保护</Text>
               </Button>
             </If>
             <If when={!auth()!.authEnabled && !auth()!.passwordSet}>
-              <Field>
-                <FieldLabel><Text>管理员密码</Text></FieldLabel>
+              <Field class="max-w-[420px]">
+                <FieldLabel><Text>管理员密码 *</Text></FieldLabel>
                 <Input
                   value={authActionPassword()}
                   onChange={({ value }) => { authActionPassword.set(value); if (authActionError()) authActionError.set(""); }}
@@ -516,10 +515,9 @@ function OverviewPanel() {
                   masked={true}
                   autoComplete="new-password"
                 />
-                <FieldDescription>密码至少 6 位。</FieldDescription>
               </Field>
-              <Field>
-                <FieldLabel><Text>确认密码</Text></FieldLabel>
+              <Field class="max-w-[420px]">
+                <FieldLabel><Text>确认密码 *</Text></FieldLabel>
                 <Input
                   value={authActionConfirm()}
                   onChange={({ value }) => { authActionConfirm.set(value); if (authActionError()) authActionError.set(""); }}
@@ -527,8 +525,9 @@ function OverviewPanel() {
                   masked={true}
                   autoComplete="new-password"
                 />
+                <FieldDescription>密码至少 6 位；两次输入需一致。</FieldDescription>
               </Field>
-              <Button variant="outline" size="sm" loading={authActionBusy()} onPress={() => setAuthEnabled(true)} accessibilityLabel="开启并设置密码" class="self-start">
+              <Button size="sm" loading={authActionBusy()} onPress={() => setAuthEnabled(true)} accessibilityLabel="开启并设置密码" class="self-start">
                 <Text class="text-sm text-current">开启并设置密码</Text>
               </Button>
             </If>
@@ -2416,8 +2415,9 @@ function ServerConnectionPanel() {
       return;
     }
     inputError.set("");
-    const target = checked.value;
-    const label = target || serverAddressLabel();
+    const target =
+      checked.value || (desktop() && embeddedRunning() ? embeddedServerUrl() : "");
+    const label = target || "当前站点同源";
     testState.set({ kind: "testing", text: "正在测试连接…" });
     const controller = new AbortController();
     let timedOut = false;

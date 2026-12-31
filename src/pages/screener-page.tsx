@@ -5,6 +5,7 @@ import {
   Braces,
   ChartColumn,
   ChevronDown,
+  Check,
   CircleAlert,
   CircleCheck,
   History,
@@ -660,7 +661,7 @@ function StrategyCatalog(props: {
                     onPress={() => props.onSelect(item().name)}
                     accessibilityLabel={`选用策略 ${item().display_name}`}
                   >
-                    <Icon icon={active() ? CircleCheck : Play} size={14} class="text-current" />
+                    <Icon icon={active() ? CircleCheck : Check} size={14} class="text-current" />
                     <Text class="text-sm text-current">{active() ? "已选用" : "选用"}</Text>
                   </Button>
                   <Button
@@ -1696,7 +1697,7 @@ function SavedViewsPanel(props: {
             accessibilityLabel="视图名称"
           />
         </Field>
-        <Button size="sm" onPress={save} loading={saving()} accessibilityLabel="保存当前视图">
+        <Button variant="outline" size="sm" onPress={save} loading={saving()} accessibilityLabel="保存当前视图">
           <Icon icon={Bookmark} size={14} class="text-current" />
           <Text class="text-sm text-current">保存视图</Text>
         </Button>

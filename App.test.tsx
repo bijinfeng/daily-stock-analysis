@@ -1,6 +1,6 @@
 import { expect, open, test, type StubResponse } from "nsh/test";
 import { apiBase, errorMessage } from "./src/api";
-import { fmtDateTime } from "./src/format";
+import { fmtDateTime, fmtMoney, fmtQty, fmtSigned, pnlTone } from "./src/format";
 import { formatUpdateProgress, updateProgressPercent } from "./src/updater";
 import { titleBarPadding } from "./src/titlebar";
 import {
@@ -28,7 +28,30 @@ test("formats timestamps in the local timezone", () => {
   const pad = (n: number) => String(n).padStart(2, "0");
   const expected = `${local.getFullYear()}-${pad(local.getMonth() + 1)}-${pad(local.getDate())} ${pad(local.getHours())}:${pad(local.getMinutes())}:00`;
   expect(fmtDateTime("2026-12-30T12:56:00Z")).toBe(expected);
+  // Offset suffix is parsed as an instant and converted to local time.
+  expect(fmtDateTime("2026-12-30T20:56:00+08:00")).toBe(expected);
+  expect(fmtDateTime("2026-12-30T20:56:00+0800")).toBe(expected);
+  // No suffix means naive UTC (backend tasks/signals/alerts/agent activity).
+  expect(fmtDateTime("2026-12-30T12:56:00")).toBe(expected);
+  expect(fmtDateTime("2026-12-30 12:56:00.123456")).toBe(expected);
+  // Invalid input degrades to a placeholder instead of leaking raw text.
+  expect(fmtDateTime("not-a-timestamp")).toBe("—");
+  expect(fmtDateTime("")).toBe("—");
   expect(fmtDateTime("2026-12-30")).toBe("2026-12-30");
+});
+
+test("formats money, quantity and PnL with one convention", () => {
+  expect(fmtMoney(192800)).toBe("192,800.00");
+  expect(fmtMoney(-1234.5)).toBe("-1,234.50");
+  expect(fmtMoney(null)).toBe("—");
+  expect(fmtSigned(8745)).toBe("+8,745.00");
+  expect(fmtSigned(-8745)).toBe("-8,745.00");
+  expect(fmtSigned(0)).toBe("0.00");
+  expect(fmtQty(1500)).toBe("1,500");
+  expect(fmtQty(12.5)).toBe("12.5");
+  expect(pnlTone(1)).toBe("up");
+  expect(pnlTone(-1)).toBe("down");
+  expect(pnlTone(0)).toBe("flat");
 });
 
 test("maps backend English errors to readable Chinese", () => {
@@ -162,6 +185,40 @@ test("renders the decision workspace shell on desktop", async () => {
   await app.waitFor("75 分");
 });
 
+test("loads quotes for every watchlist symbol and retries failures", async () => {
+  const second = {
+    ...quote,
+    stock_code: "600036",
+    stock_name: "招商银行",
+    current_price: 36.5,
+    change_percent: 1.2,
+  };
+  let retries = 0;
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/v1/stocks/watchlist`]: {
+        body: { stock_codes: ["600519", "600036", "000001"], message: "当前自选 3 只股票" },
+      },
+      [`GET ${API}/api/v1/stocks/600036/quote`]: { body: second },
+      [`GET ${API}/api/v1/stocks/000001/quote`]: () => {
+        retries += 1;
+        return { status: 500, body: { error: "quote_unavailable" } };
+      },
+    }),
+  });
+  await app.waitFor("重点自选");
+  await app.waitFor("36.50");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("1,728.00");
+  expect(text).toContain("36.50");
+  expect(text).toContain("暂无行情");
+  await app.press("label:重试 000001 行情");
+  await app.waitFor("重点自选");
+  expect(retries).toBeGreaterThan(1);
+});
+
 test("quick analysis calls the real analyze API and refreshes recent analyses", async () => {
   let posted: Record<string, unknown> | null = null;
   let historyCalls = 0;
@@ -281,7 +338,7 @@ test("loads quote and history in the data center", async () => {
   });
   await app.press("label:数据中心");
   await app.waitFor("贵州茅台");
-  expect(app.texts()).toContain("1728.00");
+  expect(app.texts()).toContain("1,728.00");
   expect(app.texts()).toContain("2 条记录");
   // Negative percentage keeps its minus sign and uses the down colour.
   expect(app.texts()).toContain("-1.06%");
@@ -304,7 +361,7 @@ test("shows a loading state while the data center request is pending", async () 
   await app.press("label:数据中心");
   await app.waitFor("label:正在加载行情");
   await app.waitFor("贵州茅台");
-  expect(app.texts()).toContain("1728.00");
+  expect(app.texts()).toContain("1,728.00");
 });
 
 test("shows an error state and retries the data center request", async () => {
@@ -331,7 +388,7 @@ test("shows an error state and retries the data center request", async () => {
   expect(app.texts()).toContain("暂无可用的行情数据源");
   await app.press("重试");
   await app.waitFor("贵州茅台");
-  expect(app.texts()).toContain("1728.00");
+  expect(app.texts()).toContain("1,728.00");
 });
 
 test("requests a new range when the history period changes", async () => {
@@ -346,7 +403,7 @@ test("requests a new range when the history period changes", async () => {
   await app.press("近 90 日");
   await app.waitFor("label:历史区间");
   expect(app.texts()).toContain("近 90 日");
-  expect(app.texts()).toContain("1728.00");
+  expect(app.texts()).toContain("1,728.00");
 });
 
 test("renders the data center in a narrow window", async () => {
@@ -359,7 +416,7 @@ test("renders the data center in a narrow window", async () => {
   await app.press("label:数据中心");
   await app.waitFor("贵州茅台");
   expect(app.texts()).toContain("历史日线");
-  expect(app.texts()).toContain("1728.00");
+  expect(app.texts()).toContain("1,728.00");
 });
 
 test("shows the empty state when the history has no bars", async () => {
@@ -438,7 +495,7 @@ test("lists alert rules with readable trigger condition", async () => {
   await app.press("label:提醒");
   await app.waitFor("茅台跌破 1600");
   const text = app.texts().join(" ");
-  expect(text).toContain("价格穿越 · 600519 · 下穿 1600.00");
+  expect(text).toContain("价格穿越 · 600519 · 下穿 1,600.00");
   expect(text).toContain("共  1  条");
 });
 
@@ -1198,7 +1255,10 @@ test("renders holdings, risk report and account summary", async () => {
   await app.waitFor("华泰主账户");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("总权益");
-  expect(text).toContain("19.28 万");
+  expect(text).toContain("192,800.00");
+  expect(text).toContain("+12,800.00");
+  expect(text).toContain("FIFO 先进先出");
+  expect(text).toContain("账户快照 · 截至 2026-12-28");
   expect(text).toContain("600519");
   expect(text).toContain("风险报告");
   expect(text).toContain("集中度高：600519");
@@ -1492,8 +1552,9 @@ const parameterizedResult = {
   ],
   monthly_returns: { "2026-11": 3.2, "2026-12": 9.1 },
   assumptions: [
-    { key: "成交价", value: "次日开盘价加减滑点" },
-    { key: "手续费", value: "按成交金额收取双边佣金" },
+    { key: "execution_price", value: "next_open" },
+    { key: "corporate_actions", value: "adjusted_or_unadjusted_eod_as_supplied" },
+    { key: "future_enum", value: "some_new_enum_value" },
   ],
   warnings: [],
 };
@@ -1593,7 +1654,13 @@ test("loads bars and runs a parameterized backtest", async () => {
   expect(text).toContain("2026-12-21");
   expect(text).toContain("窗口结束");
   expect(text).toContain("基准：买入持有");
-  expect(text).toContain("次日开盘价加减滑点");
+  expect(text).toContain("公司行为");
+  expect(text).toContain("按所提供复权/未复权日线");
+  expect(text).not.toContain("corporate_actions");
+  expect(text).not.toContain("adjusted_or_unadjusted");
+  expect(text).not.toContain("future_enum");
+  expect(text).toContain("其他参数");
+  expect(text).toContain("其他");
   const body = posted as Record<string, unknown> | null;
   expect((body?.bars as unknown[]).length).toBe(3);
   expect((body?.params as Record<string, unknown>)?.strategy).toBe("ma_cross");
@@ -1647,7 +1714,7 @@ test("shows archived evaluation performance and expands a result", async () => {
   const detail = app.texts().join(" ").replace(/\s+/g, " ");
   expect(detail).toContain("窗口结束");
   expect(detail).toContain("方向正确");
-  expect(detail).toContain("1605.00");
+  expect(detail).toContain("1,605.00");
 });
 
 test("runs archived evaluation and reports processed counts", async () => {
@@ -1819,11 +1886,21 @@ test("renders an A2UI activity surface inside the assistant turn", async () => {
     createSurface: {
       surfaceId: "s_agent",
       catalogId: "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
-      dataModel: { title: "回测结果卡片", summary: "年化收益 12.5%" },
+      dataModel: {
+        title: "回测结果卡片",
+        summary: "年化收益 12.5%",
+        strategy: "多头趋势",
+        stock: "600519",
+        backend: "openai/gpt-4o-mini",
+        tokens: "Tokens: 12 in / 24 out / 36 total",
+      },
       components: [
-        { id: "root", component: "Column", children: ["t_title", "t_summary"] },
+        { id: "root", component: "Column", children: ["t_title", "t_summary", "t_strategy", "t_backend", "t_tokens"] },
         { id: "t_title", component: "Text", text: { "@path": "/title" }, variant: "body" },
         { id: "t_summary", component: "Text", text: { "@path": "/summary" }, variant: "caption" },
+        { id: "t_strategy", component: "Text", text: { "@path": "/strategy" }, variant: "caption" },
+        { id: "t_backend", component: "Text", text: { "@path": "/backend" }, variant: "caption" },
+        { id: "t_tokens", component: "Text", text: { "@path": "/tokens" }, variant: "caption" },
       ],
     },
   };
@@ -1848,6 +1925,10 @@ test("renders an A2UI activity surface inside the assistant turn", async () => {
   await app.waitFor("回测结果卡片");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("年化收益 12.5%");
+  expect(text).toContain("方向 多头趋势");
+  expect(text).toContain("模型 gpt-4o-mini");
+  expect(text).toContain("Token 输入 12 / 输出 24 / 合计 36");
+  expect(text).not.toContain("Tokens:");
   expect(text).toContain("会话 sess-a2ui");
 });
 
@@ -2233,7 +2314,7 @@ test("loads usage summary, models and recent calls from the API", async () => {
   expect(text).not.toContain("analysis");
   expect(text).not.toContain("Tokens");
   expect(text).toContain("420 ms");
-  expect(text).toContain("2026-12-30 10:15:00");
+  expect(text).toContain(fmtDateTime("2026-12-30T10:15:00"));
   expect(text).toContain("600519");
   expect(text).toContain("成功");
 });
@@ -4370,6 +4451,8 @@ test("Round W: desktop app uses embedded URL for first request and settings show
   await app.waitFor("当前生效地址");
   await app.waitFor("来源：内嵌服务端");
   await app.waitFor(`运行中 ${embedded}`);
+  await app.press("label:测试连接");
+  await app.waitFor("服务正常 · 版本 0.1.0 · 运行时长 1 时 0 分 0 秒");
 });
 
 test("Round W: embedded startup failure shows reason, retry button and settings error", async () => {

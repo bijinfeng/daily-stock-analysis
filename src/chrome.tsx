@@ -7,6 +7,7 @@ import {
   BellRing,
   Bot,
   Briefcase,
+  ChevronLeft,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -552,8 +553,8 @@ function StatusBar() {
   const statusLabel = () => {
     if (embeddedServerStarting()) return "内嵌服务端启动中…";
     if (embeddedServerFailed()) return `内嵌服务端启动失败：${embeddedServerError()}`;
-    if (connected()) return "连接正常";
     if (health.error()) return "未连接";
+    if (connected()) return "连接正常";
     if (health()) return `服务状态 ${health()!.status}`;
     return "连接中…";
   };
@@ -737,8 +738,8 @@ export function RightContextPanel() {
     <>
       <If when={!panelOpen()}>
         <View class="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-card pt-3 min-[1280px]:flex">
-          <Button variant="ghost" size="xs" iconOnly onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
-            <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
+          <Button variant="ghost" size="xs" iconOnly expanded={false} onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
+            <Icon icon={ChevronLeft} size={14} class="text-muted-foreground" />
           </Button>
         </View>
       </If>
@@ -746,7 +747,7 @@ export function RightContextPanel() {
         <View class="hidden w-80 shrink-0 flex-col border-l border-border bg-card min-[1280px]:flex">
       <View class="flex-row items-center justify-between gap-2 border-b border-border px-3 py-1">
         <Text class="text-xs font-medium text-muted-foreground">上下文</Text>
-        <Button variant="ghost" size="xs" onPress={() => panelOpen.set(false)} accessibilityLabel="收起右侧面板">
+        <Button variant="ghost" size="xs" expanded={true} onPress={() => panelOpen.set(false)} accessibilityLabel="收起右侧面板">
           <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
           <Text class="text-xs text-current">收起</Text>
         </Button>

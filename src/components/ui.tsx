@@ -24,8 +24,13 @@ const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus
 const FIELD_RING =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring";
 
+// Single-line form controls share one height so inputs, selects, number
+// fields and default buttons line up in the same row.
+export const CONTROL_H = "h-11";
+
 export function Button(props: ButtonProps) {
-  return <NshButton {...props} class={`${FOCUS_RING} ${props.class ?? ""}`} />;
+  const height = !props.size || props.size === "md" ? CONTROL_H : "";
+  return <NshButton {...props} class={`${FOCUS_RING} ${height} ${props.class ?? ""}`} />;
 }
 
 export function ToggleGroupItem(props: ToggleGroupItemProps) {
@@ -33,7 +38,8 @@ export function ToggleGroupItem(props: ToggleGroupItemProps) {
 }
 
 export function Input(props: InputProps) {
-  return <NshInput {...props} class={`${FIELD_RING} ${props.class ?? ""}`} />;
+  const height = !props.size || props.size === "md" ? CONTROL_H : "";
+  return <NshInput {...props} class={`${FIELD_RING} ${height} ${props.class ?? ""}`} />;
 }
 
 export function Textarea(props: TextareaProps) {
@@ -44,13 +50,14 @@ export function NumberInput(props: NumberInputProps) {
   return (
     <NshNumberInput
       {...props}
-      class={`${FIELD_RING} w-full min-w-0 ${props.class ?? ""}`}
+      class={`${FIELD_RING} ${CONTROL_H} w-full min-w-0 ${props.class ?? ""}`}
       inputClass={`min-w-0 ${props.inputClass ?? ""}`}
     />
   );
 }
 
 export function Select(props: SelectProps) {
+  const height = !props.size || props.size === "md" ? CONTROL_H : "";
   return (
     <NshSelect
       {...props}
@@ -58,7 +65,7 @@ export function Select(props: SelectProps) {
       placeholder={props.placeholder ?? "请选择"}
       searchPlaceholder={props.searchPlaceholder ?? "搜索"}
       empty={props.empty ?? <Text class="text-xs text-muted-foreground">没有匹配项</Text>}
-      triggerClass={`${FOCUS_RING} ${props.triggerClass ?? ""}`}
+      triggerClass={`${FOCUS_RING} ${height} ${props.triggerClass ?? ""}`}
       contentStyle={{ maxWidth: 360, maxHeight: 300, ...(typeof props.contentStyle === "object" && props.contentStyle && !Array.isArray(props.contentStyle) ? props.contentStyle : {}) }}
     />
   );

@@ -66,7 +66,7 @@ import {
   SignedNumber,
   StatTile,
 } from "../components";
-import { actionLabel, fmtAmount, fmtDateTime, fmtPrice } from "../format";
+import { actionLabel, fmtAmount, fmtDateTime, fmtPrice, fmtQty, fmtSigned } from "../format";
 
 const PAGE_SIZE = 20;
 
@@ -152,6 +152,7 @@ const ASSUMPTION_KEY_LABEL: Record<string, string> = {
   risk_free_rate_pct: "无风险利率",
   initial_cash: "初始资金",
   execution_price: "成交价格",
+  corporate_actions: "公司行为",
 };
 
 const ASSUMPTION_VALUE_LABEL: Record<string, string> = {
@@ -162,10 +163,15 @@ const ASSUMPTION_VALUE_LABEL: Record<string, string> = {
   buy_and_hold_same_symbol: "买入持有",
   buy_and_hold: "买入持有",
   equal_weight: "等权",
+  adjusted_or_unadjusted_eod_as_supplied: "按所提供复权/未复权日线",
+  adjusted: "复权日线",
+  unadjusted: "未复权日线",
 };
 
+const RAW_ENUM_RE = /^[a-z][a-z0-9_]*$/i;
+
 function assumptionLabel(key: string): string {
-  return ASSUMPTION_KEY_LABEL[key] ?? key;
+  return ASSUMPTION_KEY_LABEL[key] ?? "其他参数";
 }
 
 function assumptionValue(key: string, value: string): string {
@@ -178,12 +184,12 @@ function assumptionValue(key: string, value: string): string {
     if (key === "risk_free_rate_pct") return `${numeric.toFixed(2)}%`;
     if (key === "initial_cash") return `¥${numeric.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
-  return value;
+  // Never leak an untranslated backend enum token to the UI.
+  return RAW_ENUM_RE.test(raw) ? "其他" : raw;
 }
 
 function fmtSignedYuan(value: number): string {
-  const sign = value >= 0 ? "+" : "-";
-  return `${sign}${Math.abs(value).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return fmtSigned(value);
 }
 
 function downsample<T>(items: T[], limit: number): T[] {
@@ -318,7 +324,7 @@ function ParameterizedResultPanel(props: { result: ParameterizedResult; strategi
         meta={`${result().symbol || "—"} · ${strategyName(result().strategy, props.strategies)} · ${result().start_date ?? "—"} → ${result().end_date ?? "—"}`}
       />
 
-      <View class="grid grid-cols-2 gap-3 xl:grid-cols-4">
+      <View class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
         <StatTile
           label="总收益"
           signed={result().total_return_pct}
@@ -347,9 +353,6 @@ function ParameterizedResultPanel(props: { result: ParameterizedResult; strategi
           hint="相对基准"
           icon={Target}
         />
-      </View>
-
-      <View class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
         <StatTile
           label="最大回撤"
           value={`${result().max_drawdown_pct.toFixed(2)}%`}
@@ -465,7 +468,7 @@ function TradeRow(props: { trade: ParameterizedTrade }) {
         <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(trade().exit_price)}</Text>
       </TableCell>
       <TableCell class="w-[84px] flex-none items-end px-2">
-        <Text class="font-mono text-sm tabular-nums text-foreground">{trade().quantity.toFixed(0)}</Text>
+        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtQty(trade().quantity)}</Text>
       </TableCell>
       <TableCell class="w-[104px] flex-none items-end px-2">
         <Text
@@ -1104,8 +1107,8 @@ function EvaluationTab() {
       </If>
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
-        <View class="flex-row flex-wrap items-end gap-2">
-          <Field class="min-w-0">
+        <View class="grid grid-cols-2 items-end gap-3 lg:grid-cols-[minmax(0,1fr)_140px_180px_auto_auto]">
+          <Field class="col-span-2 min-w-0 lg:col-span-1">
             <FieldLabel><Text>股票代码</Text></FieldLabel>
             <Input
               value={runCode()}
@@ -1114,7 +1117,7 @@ function EvaluationTab() {
               accessibilityLabel="股票代码"
             />
           </Field>
-          <Field class="w-[140px] flex-none">
+          <Field class="min-w-0">
             <FieldLabel><Text>评估窗口</Text></FieldLabel>
             <NumberInput
               value={runWindow()}
