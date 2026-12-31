@@ -2338,7 +2338,11 @@ test("loads usage summary, models and recent calls from the API", async () => {
   expect(text).not.toContain("analysis");
   expect(text).not.toContain("Tokens");
   expect(text).toContain("420 ms");
-  expect(text).toContain("2026-12-31 13:22:43");
+  // Calls are displayed in the user's local timezone, including on UTC CI runners.
+  const calledAt = new Date(usageDashboard.recent_calls[0].called_at);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const localCalledAt = `${calledAt.getFullYear()}-${pad(calledAt.getMonth() + 1)}-${pad(calledAt.getDate())} ${pad(calledAt.getHours())}:${pad(calledAt.getMinutes())}:${pad(calledAt.getSeconds())}`;
+  expect(text).toContain(localCalledAt);
   expect(text).toContain("600519");
   expect(text).toContain("成功");
   expect(text).toContain("失败原因：网络连接失败");
