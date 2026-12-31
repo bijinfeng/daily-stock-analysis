@@ -53,7 +53,11 @@
     "dsa-native": {
       "path": "ext/dsa-native"
     },
-    "nsh-ui": "^0.2.0",
+    "nsh-ui": {
+      "github": "native-shell/nsh-ui",
+      "tag": "v0.3.0",
+      "version": "^0.3.0"
+    },
     "nsh-icon": "^0.2.6",
     "nsh-icon-lucide": "^0.2.6"
   },

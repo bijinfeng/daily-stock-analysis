@@ -53,6 +53,7 @@ const ACCESSIBILITY_ROLES: Record<AccessibilityRole, true> = {
   keyboardkey: true,
   text: true,
   adjustable: true,
+  splitter: true,
   header: true,
   summary: true,
   alert: true,
