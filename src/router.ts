@@ -95,19 +95,38 @@ export function initRouter() {
   if (url) follow(url);
 }
 
+let pendingUrl: string | null = null;
+
+/** Pushes the address of a navigation made while the mobile sheet was open,
+ * after the sheet's modal layer has unwound its own history entry. */
+export function flushPendingNavigation() {
+  const target = pendingUrl;
+  pendingUrl = null;
+  if (!target) return;
+  const current = UrlScheme.url();
+  if (current && current !== target) {
+    UrlScheme.setUrl(target, { history: "push" });
+  }
+}
+
 /** Shows page `id`, as a new entry of the browser's history on the web. */
 export function navigate(id: RouteId) {
   unknownSignal.set(false);
   if (id !== route()) routeSignal.set(id);
-  const current = UrlScheme.url();
   const target = urlOf(id);
+  if (mobileNavOpen()) {
+    // The sheet is a modal layer that pushes a history entry of its own and
+    // unwinds it with history.go(-1) when it closes; pushing the page address
+    // before that would be undone. Close the sheet and push on its onClose.
+    pendingUrl = target;
+    mobileNavSignal.set(false);
+    return;
+  }
+  const current = UrlScheme.url();
   // Always mirror the route into the address, even when the in-memory page
-  // already changed (e.g. mobile sheet navigation): otherwise a reload
-  // falls back to the old path.
+  // already changed: otherwise a reload falls back to the old path.
   if (current && current !== target) {
     UrlScheme.setUrl(target, { history: "push" });
   }
-  // Close the mobile sheet only after the URL is pushed. Closing first can
-  // unmount the sheet (and its handler tree) before the address update runs.
   mobileNavSignal.set(false);
 }

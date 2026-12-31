@@ -10,6 +10,7 @@
       "radius-xl": "8px",
       "control-height": "32px",
       "control-height-touch": "44px",
+      "input-border-width": "0px",
       "titlebar-height": "40px",
       "sidebar-width": "224px",
       "content-max": "1120px",
@@ -27,8 +28,9 @@
       "dialog-close-opacity": "1",
       "toast-close-button-visible": "1",
       "toast-duration": "3500",
+      "toast-offset": "40px",
       "tabs-trigger-font-weight": "400",
-      "tabs-trigger-selected-font-weight": "600"
+      "tabs-trigger-selected-font-weight": "500"
     },
     "light": {
       "background": "#f7f8fa",

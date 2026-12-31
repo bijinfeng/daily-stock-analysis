@@ -66,7 +66,7 @@ import {
   SignedNumber,
   StatTile,
 } from "../components";
-import { actionLabel, fmtAmount, fmtDateTime, fmtPrice, fmtQty, fmtSigned } from "../format";
+import { actionLabel, fmtAmount, fmtDateTime, fmtPrice, fmtSigned } from "../format";
 
 const PAGE_SIZE = 20;
 
@@ -468,7 +468,7 @@ function TradeRow(props: { trade: ParameterizedTrade }) {
         <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(trade().exit_price)}</Text>
       </TableCell>
       <TableCell class="w-[84px] flex-none items-end px-2">
-        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtQty(trade().quantity)}</Text>
+        <Text class="font-mono text-sm tabular-nums text-foreground">{fmtPrice(trade().quantity)}</Text>
       </TableCell>
       <TableCell class="w-[104px] flex-none items-end px-2">
         <Text

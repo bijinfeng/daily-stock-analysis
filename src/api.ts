@@ -2543,7 +2543,9 @@ function translateErrorText(raw: string): string | null {
 
 export function isNetworkFailure(error: unknown): boolean {
   if (!error) return false;
-  if (error instanceof ApiError) return false;
+  if (error instanceof ApiError) {
+    return error.status === 502 || error.status === 504 || error.code === "proxy_error";
+  }
   const name = error instanceof Error ? error.name : "";
   if (name === "AbortError") return false;
   const raw =
@@ -2575,14 +2577,7 @@ export function errorMessage(error: unknown, detail?: unknown): string {
     if (mapped) return mapped;
     if (/[\u4e00-\u9fff]/.test(raw)) return raw;
   }
-  const code =
-    error instanceof ApiError
-      ? error.code && !error.code.startsWith("http_")
-        ? error.code
-        : `HTTP ${error.status}`
-      : error instanceof Error && error.name === "AbortError"
-        ? "已取消"
-        : "";
+  if (error instanceof Error && error.name === "AbortError") return "已取消";
   console.error("[api] raw error:", detail ?? error);
-  return code ? `操作失败，请稍后重试（${code}）` : "操作失败，请稍后重试";
+  return "操作失败，请稍后重试";
 }

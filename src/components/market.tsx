@@ -37,6 +37,9 @@ export function SignedNumber(props: {
     return props.percent ? `${sign}${text}%` : `${sign}${text}`;
   };
   const size = () => (props.size === "lg" ? "px-2 py-1" : "px-1.5 py-0.5");
+  if (props.value === null || props.value === undefined || !Number.isFinite(props.value)) {
+    return <Text class="font-mono text-sm tabular-nums text-foreground">—</Text>;
+  }
   return (
     <View class={`flex-row items-center gap-1 rounded-(--radius-sm) ${tint()} ${size()}`}>
       <If when={direction() !== "flat"}>

@@ -24,6 +24,11 @@ const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus
 const FIELD_RING =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring";
 
+// Single-line controls take their height from `control-height` / `h-11`. The
+// theme zeroes `input-border-width` so an Input/NumberInput's inner field is
+// the full 44 (a 1px layout border made it 42 inside a 44 frame); the field's
+// own shadow still draws the edge.
+
 // Single-line form controls share one height so inputs, selects, number
 // fields and default buttons line up in the same row.
 export const CONTROL_H = "h-11";

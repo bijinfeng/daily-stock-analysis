@@ -342,10 +342,6 @@ function OverviewPanel() {
           </View>
           <View class="flex-row flex-wrap gap-3">
             <View class="min-w-[148px] flex-1 gap-1">
-              <Text class="text-xs text-muted-foreground">版本</Text>
-              <Text class="font-mono text-sm text-foreground">{health()!.version || "—"}</Text>
-            </View>
-            <View class="min-w-[148px] flex-1 gap-1">
               <View class="flex-row items-center gap-1.5">
                 <Icon icon={Clock} size={12} class="text-muted-foreground" />
                 <Text class="text-xs text-muted-foreground">运行时长</Text>
@@ -2890,10 +2886,6 @@ function AboutPanel() {
         </View>
 
         <View class="flex-row flex-wrap gap-3">
-          <View class="min-w-[148px] flex-1 gap-1">
-            <Text class="text-xs text-muted-foreground">版本</Text>
-            <Text class="font-mono text-sm text-foreground">{version()}</Text>
-          </View>
           <View class="min-w-[148px] flex-1 gap-1">
             <Text class="text-xs text-muted-foreground">开源许可</Text>
             <Text class="text-sm text-foreground">MIT License</Text>

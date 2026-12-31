@@ -1,4 +1,4 @@
-import { Image, Scroll, Text, View, effect, resource, signal, windowSize, type JSX } from "nsh";
+import { Image, Scroll, Text, View, resource, signal, windowSize, type JSX } from "nsh";
 import { titleBar } from "nsh/desktop";
 import { Head } from "nsh/web";
 import { Icon } from "nsh-icon";
@@ -42,6 +42,8 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
   Badge,
+  Sheet,
+  SheetContent,
   ToggleGroup,
   Tooltip,
   toast,
@@ -49,7 +51,7 @@ import {
 import { Button, ToggleGroupItem, Input } from "./components/ui";
 import brandIcon from "../assets/icon.svg";
 import { ROUTE_TITLES, NAV_SECTIONS, type NavIcon, type RouteId } from "./routes";
-import { mobileNavOpen, navigate, route, setMobileNavOpen, unknownRoute } from "./router";
+import { flushPendingNavigation, mobileNavOpen, navigate, route, setMobileNavOpen, unknownRoute } from "./router";
 import { appearance, setAppearance } from "./store";
 import { fetchAlertRules, fetchHealth, fetchPlugins, isNetworkFailure, type Health, type PluginStatus } from "./api";
 import { fmtClock, pluginStateLabel } from "./format";
@@ -303,99 +305,7 @@ function WindowDragArea() {
 
 function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled?: boolean; onLogout?: () => void }) {
   const compact = () => windowSize().width < 1050;
-  effect(() => {
-    if (!mobileNavOpen()) return;
-    const scope = globalThis as {
-      document?: any;
-      setTimeout?: (handler: () => void, timeout?: number) => any;
-      clearTimeout?: (id: any) => void;
-      addEventListener?: (type: string, listener: (event: any) => void, capture?: boolean) => void;
-      removeEventListener?: (type: string, listener: (event: any) => void, capture?: boolean) => void;
-    };
-    const doc = scope.document;
-    const opener = doc?.activeElement ?? null;
-    const findDialog = (): any => doc?.querySelector?.('[role="dialog"][aria-label="主导航"]') ?? null;
-    const focusables = (dialog: any): any[] => {
-      if (!dialog?.querySelectorAll) return [];
-      return Array.from(dialog.querySelectorAll(
-        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      ) as ArrayLike<any>).filter((el: any) => el.getClientRects?.().length > 0 || el.offsetParent !== null);
-    };
-    let inerted: any[] = [];
-    const setup = () => {
-      const dialog = findDialog();
-      if (!dialog) return;
-      dialog.setAttribute("aria-modal", "true");
-      const nextInerted: any[] = [];
-      let node = dialog;
-      while (node && node !== doc?.body) {
-        const parent = node.parentElement;
-        if (!parent) break;
-        for (const sibling of Array.from(parent.children) as any[]) {
-          const tag = String(sibling.tagName ?? "").toUpperCase();
-          if (sibling === node || tag === "SCRIPT" || tag === "STYLE") continue;
-          if (!sibling.hasAttribute("inert")) {
-            sibling.setAttribute("inert", "");
-            sibling.setAttribute("aria-hidden", "true");
-            nextInerted.push(sibling);
-          }
-        }
-        node = parent;
-      }
-      inerted = nextInerted;
-      const list = focusables(dialog);
-      (list[0] ?? dialog).focus?.();
-    };
-    const onKeyDown = (event: any) => {
-      if (event.key === "Escape" || event.key === "escape") {
-        event.preventDefault?.();
-        setMobileNavOpen(false);
-        return;
-      }
-      if (event.key !== "Tab") return;
-      const dialog = findDialog();
-      if (!dialog) return;
-      const list = focusables(dialog);
-      if (list.length === 0) {
-        event.preventDefault?.();
-        return;
-      }
-      const first = list[0];
-      const last = list[list.length - 1];
-      const active = doc?.activeElement;
-      const inside = dialog.contains?.(active) ?? false;
-      if (event.shiftKey) {
-        if (!inside || active === first) {
-          event.preventDefault?.();
-          last.focus?.();
-        }
-      } else if (!inside || active === last) {
-        event.preventDefault?.();
-        first.focus?.();
-      }
-    };
-    setup();
-    const timer = scope.setTimeout?.(() => {
-      if (!findDialog()) return;
-      const dialog = findDialog();
-      if (dialog && !dialog.contains?.(doc?.activeElement)) {
-        const list = focusables(dialog);
-        (list[0] ?? dialog).focus?.();
-      }
-    }, 0);
-    scope.addEventListener?.("keydown", onKeyDown, true);
-    return () => {
-      if (timer !== undefined) scope.clearTimeout?.(timer);
-      scope.removeEventListener?.("keydown", onKeyDown, true);
-      for (const el of inerted) {
-        el.removeAttribute("inert");
-        el.removeAttribute("aria-hidden");
-      }
-      inerted = [];
-      findDialog()?.removeAttribute("aria-modal");
-      if (opener && typeof opener.focus === "function") opener.focus();
-    };
-  });
+  const navOpenerRef = signal<any>(null);
   const alerts = resource(() => "topbar-alerts", async (_key, { signal: abort }) => {
     try {
       return await fetchAlertRules({ page_size: 100 }, abort);
@@ -410,38 +320,37 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
       style={titleBarPadding(titleBar())}
     >
       <If when={compact()}>
-        <Button variant="ghost" iconOnly accessibilityLabel="打开导航" onPress={() => setMobileNavOpen(true)}>
+        <Button ref={navOpenerRef} variant="ghost" iconOnly accessibilityLabel="打开导航" onPress={() => setMobileNavOpen(true)}>
           <Icon icon={Menu} size={16} />
         </Button>
-        {/* A plain overlay drawer, not a modal Sheet: NSH's modal layers push
-            history entries of their own and unwind them with history.go on
-            close, which races with the router's pushState on navigation. */}
-        <If when={mobileNavOpen()}>
-          <View
-            class="fixed inset-0 z-50"
-            captureKeys={["escape"]}
-            onKeyDown={(e) => {
-              if (e.key === "Escape" || e.key === "escape") setMobileNavOpen(false);
-            }}
+        <Sheet
+          open={mobileNavOpen()}
+          onOpenChange={({ open }) => {
+            if (!open) setMobileNavOpen(false);
+          }}
+          onClose={() => {
+            flushPendingNavigation();
+            navOpenerRef()?.focus?.();
+          }}
+        >
+          <SheetContent
+            side="left"
+            closeButton={false}
+            accessibilityLabel="主导航"
+            class="w-72 max-w-[288px] gap-0 border-r border-sidebar-border bg-sidebar p-0 text-sidebar-foreground"
+            overlayClass="bg-black/50"
           >
-            <View class="absolute inset-0 bg-black/50" onPress={() => setMobileNavOpen(false)} />
-            <View
-              class="absolute inset-y-0 left-0 w-72 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground shadow-lg"
-              role="dialog"
-              accessibilityLabel="主导航"
-            >
-              <View class="flex-row items-center justify-between border-b border-sidebar-border px-3 py-2">
-                <Text class="text-sm font-semibold text-sidebar-foreground">导航</Text>
-                <Button variant="ghost" size="sm" iconOnly accessibilityLabel="关闭导航" onPress={() => setMobileNavOpen(false)}>
-                  <Icon icon={X} size={16} />
-                </Button>
-              </View>
-              <View class="min-h-0 flex-1">
-                <SidebarNav authEnabled={props.authEnabled} onLogout={props.onLogout} />
-              </View>
+            <View class="flex-row items-center justify-between border-b border-sidebar-border px-3 py-2">
+              <Text class="text-sm font-semibold text-sidebar-foreground">导航</Text>
+              <Button variant="ghost" size="sm" iconOnly accessibilityLabel="关闭导航" onPress={() => setMobileNavOpen(false)}>
+                <Icon icon={X} size={16} />
+              </Button>
             </View>
-          </View>
-        </If>
+            <View class="min-h-0 flex-1">
+              <SidebarNav authEnabled={props.authEnabled} onLogout={props.onLogout} />
+            </View>
+          </SheetContent>
+        </Sheet>
       </If>
 
       <View class="min-w-0 flex-row items-baseline gap-2">
@@ -739,7 +648,7 @@ export function RightContextPanel() {
       <If when={!panelOpen()}>
         <View class="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-card pt-3 min-[1280px]:flex">
           <Button variant="ghost" size="xs" iconOnly expanded={false} onPress={() => panelOpen.set(true)} accessibilityLabel="展开右侧面板">
-            <Icon icon={ChevronLeft} size={14} class="text-muted-foreground" />
+            <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
           </Button>
         </View>
       </If>
@@ -748,7 +657,7 @@ export function RightContextPanel() {
       <View class="flex-row items-center justify-between gap-2 border-b border-border px-3 py-1">
         <Text class="text-xs font-medium text-muted-foreground">上下文</Text>
         <Button variant="ghost" size="xs" expanded={true} onPress={() => panelOpen.set(false)} accessibilityLabel="收起右侧面板">
-          <Icon icon={ChevronRight} size={14} class="text-muted-foreground" />
+          <Icon icon={ChevronLeft} size={14} class="text-muted-foreground" />
           <Text class="text-xs text-current">收起</Text>
         </Button>
       </View>

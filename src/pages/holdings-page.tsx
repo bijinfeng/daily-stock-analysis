@@ -658,7 +658,7 @@ function PositionRow(props: {
         />
       </TableCell>
       <TableCell class="w-[104px] flex-none items-end px-2 text-right">
-        <SignedNumber value={position().unrealized_pnl_pct} percent={true} size="sm" />
+        <SignedNumber value={position().price_available ? position().unrealized_pnl_pct : null} percent={true} size="sm" />
       </TableCell>
       <TableCell class="w-[76px] flex-none items-start px-2">
         <Badge variant={position().price_available ? (position().price_stale ? "warning" : "success") : "secondary"}>

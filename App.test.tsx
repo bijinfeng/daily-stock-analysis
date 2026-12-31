@@ -1,5 +1,5 @@
 import { expect, open, test, type StubResponse } from "nsh/test";
-import { apiBase, errorMessage } from "./src/api";
+import { ApiError, apiBase, errorMessage, isNetworkFailure } from "./src/api";
 import { fmtDateTime, fmtMoney, fmtQty, fmtSigned, pnlTone } from "./src/format";
 import { formatUpdateProgress, updateProgressPercent } from "./src/updater";
 import { titleBarPadding } from "./src/titlebar";
@@ -59,6 +59,15 @@ test("maps backend English errors to readable Chinese", () => {
   expect(errorMessage(new Error("invalid stock code"))).toBe("股票代码格式无效，请输入如 600519 的代码");
   expect(errorMessage(new Error("something exploded"))).toBe("操作失败，请稍后重试");
   expect(errorMessage(new Error("已有中文错误"))).toBe("已有中文错误");
+  const proxy = new ApiError(502, "proxy_error", "connect ECONNREFUSED 127.0.0.1:18000");
+  expect(isNetworkFailure(proxy)).toBe(true);
+  expect(errorMessage(proxy)).toMatch(/^无法连接到服务端 /);
+  expect(isNetworkFailure(new ApiError(503, "service_unavailable", "down"))).toBe(false);
+  expect(isNetworkFailure(new ApiError(504, "gateway_timeout", "timeout"))).toBe(true);
+  expect(isNetworkFailure(new ApiError(404, "not_found", "missing"))).toBe(false);
+  const notFound = new ApiError(404, "not_found", "missing");
+  expect(errorMessage(notFound)).toBe("操作失败，请稍后重试");
+  expect(errorMessage(notFound)).not.toContain("not_found");
 });
 
 const quote = {
@@ -1538,7 +1547,7 @@ const parameterizedResult = {
       exit_date: "2026-12-23",
       entry_price: 1700,
       exit_price: 1728,
-      quantity: 58,
+      quantity: 62.3,
       pnl: 12500,
       return_pct: 12.5,
       holding_days: 2,
@@ -1653,6 +1662,7 @@ test("loads bars and runs a parameterized backtest", async () => {
   expect(text).toContain("交易明细");
   expect(text).toContain("2026-12-21");
   expect(text).toContain("窗口结束");
+  expect(text).toContain("62.30");
   expect(text).toContain("基准：买入持有");
   expect(text).toContain("公司行为");
   expect(text).toContain("按所提供复权/未复权日线");
@@ -2622,7 +2632,8 @@ test("shows legacy import scan errors inline", async () => {
   await app.waitFor("旧版工作区路径");
   await app.press("label:扫描旧数据");
   await app.waitFor("扫描失败");
-  expect(app.texts().join(" ")).toContain("操作失败，请稍后重试（not_found）");
+  expect(app.texts().join(" ")).toContain("操作失败，请稍后重试");
+  expect(app.texts().join(" ")).not.toContain("not_found");
 });
 
 // ---------------------------------------------------------------------------
@@ -3882,6 +3893,8 @@ test("narrow settings switch sections through a dropdown instead of clipped tabs
   await app.press("关于");
   await app.waitFor("开源许可");
   expect(app.texts().join(" ")).toContain("Daily Stock Analysis");
+  const versionHits = (app.texts().join(" ").match(/版本 0\.1\.0/g) || []).length;
+  expect(versionHits).toBe(1);
 });
 
 test("notifications guide configuration when no channel is configured", async () => {
