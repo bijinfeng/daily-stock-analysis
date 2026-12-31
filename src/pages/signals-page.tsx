@@ -83,19 +83,6 @@ function normalizeTriggerSource(value: string): string {
   const text = value.trim();
   return TRIGGER_SOURCE_VALUES[text] ?? text;
 }
-function normalizeTimestamp(value: string | null | undefined): string {
-  const text = (value ?? "").trim();
-  if (!text) return "";
-  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
-  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)) {
-    return `${text.replace(" ", "T")}Z`;
-  }
-  return text;
-}
-function fmtLocalDateTime(value: string | null | undefined): string {
-  return fmtDateTime(normalizeTimestamp(value));
-}
-
 const PAGE_SIZE = 12;
 
 const MARKET_ITEMS: SelectItem[] = [
@@ -483,7 +470,7 @@ function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
             <Text class="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
               {signal().stock_code} · {MARKET_LABEL[signal().market] ?? signal().market}
             </Text>
-            <Text class="shrink-0 text-xs text-muted-foreground">{fmtLocalDateTime(signal().created_at)}</Text>
+            <Text class="shrink-0 text-xs text-muted-foreground">{fmtDateTime(signal().created_at)}</Text>
           </View>
         </View>
       </View>
@@ -647,7 +634,7 @@ function SignalDetailSheet(props: {
               <SheetDescription>
                 {props.signal?.stock_code} · {MARKET_LABEL[props.signal?.market ?? ""] ?? props.signal?.market} ·
                 画像 {PROFILE_LABEL[props.signal?.decision_profile ?? "unknown"] ?? "未知"} · 创建于{" "}
-                {fmtLocalDateTime(props.signal?.created_at)}
+                {fmtDateTime(props.signal?.created_at)}
               </SheetDescription>
             </SheetHeader>
 

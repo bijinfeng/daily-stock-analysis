@@ -95,19 +95,6 @@ const SEVERITY_ITEMS: SelectItem[] = [
 const MARKET_LABEL: Record<string, string> = { cn: "A 股", hk: "港股", us: "美股" };
 const LIGHT_STATUS_LABEL: Record<string, string> = { red: "红灯", yellow: "黄灯", green: "绿灯" };
 
-function normalizeTimestamp(value: string | null | undefined): string {
-  const text = (value ?? "").trim();
-  if (!text) return "";
-  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
-  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)) {
-    return `${text.replace(" ", "T")}Z`;
-  }
-  return text;
-}
-function fmtLocalDateTime(value: string | null | undefined): string {
-  return fmtDateTime(normalizeTimestamp(value));
-}
-
 function alertTargetLabel(rule: AlertRule): string {
   const target = (rule.target ?? "").trim();
   if (rule.target_scope === "market" || MARKET_TYPES.includes(rule.alert_type)) {
@@ -833,7 +820,7 @@ function RuleRow(props: {
             <View class="flex-row items-center gap-1">
               <Icon icon={Clock} size={12} class="text-muted-foreground" />
               <Text class="text-xs text-muted-foreground">
-                最近触发 {fmtLocalDateTime(rule().last_triggered_at)}
+                最近触发 {fmtDateTime(rule().last_triggered_at)}
               </Text>
             </View>
           </If>
@@ -885,7 +872,7 @@ function TriggerRow(props: { trigger: AlertTrigger }) {
   return (
     <View class="flex-row flex-wrap items-center gap-3 border-b border-border px-4 py-2.5 last:border-b-0">
       <Text class="w-[132px] shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-        {fmtLocalDateTime(trigger().triggered_at)}
+        {fmtDateTime(trigger().triggered_at)}
       </Text>
       <Text class="w-[88px] shrink-0 font-mono text-xs text-foreground">{MARKET_LABEL[trigger().target] ?? trigger().target}</Text>
       <Badge
@@ -908,7 +895,7 @@ function NotificationRow(props: { item: AlertNotification }) {
   return (
     <View class="flex-row flex-wrap items-center gap-3 border-b border-border px-4 py-2.5 last:border-b-0">
       <Text class="w-[132px] shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-        {fmtLocalDateTime(item().created_at)}
+        {fmtDateTime(item().created_at)}
       </Text>
       <Badge variant="secondary">{item().channel}</Badge>
       <Badge variant={item().success ? "success" : "destructive"}>

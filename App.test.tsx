@@ -1040,7 +1040,7 @@ test("opens a persisted screening run from history", async () => {
   await app.press("label:智能选股");
   await app.waitFor("双低选股");
   await app.press("text:历史记录");
-  await app.waitFor("2026-12-28 15:00:00");
+  await app.waitFor(fmtDateTime("2026-12-28T15:00:00"));
   await app.waitFor("run-1");
   await app.press("label:查看选股运行 run-1");
   await app.waitFor("示例银行");
@@ -4348,7 +4348,7 @@ test("Round 2: data center rejects invalid stock code without exposing service_u
   const text = app.texts().join(" ");
   expect(text).not.toContain("service_unavailable");
   expect(text).toContain("贵州茅台");
-  expect(text).toContain("1728.00");
+  expect(text).toContain("1,728.00");
 });
 
 test("Round 2: offline banner opens server connection section from inside settings", async () => {
