@@ -60,16 +60,16 @@ nsh keygen keys/update
 
 3. `.github/workflows/release.yml` 自动执行：
    - `validate`：校验 tag（`vX.Y.Z`）与 `nsh.json` `version` 一致，并找出上一个版本 tag。
-   - `desktop`（matrix：ubuntu/macos/windows）：`nsh package --target linux|macos|windows`；Windows job 先安装 Inno Setup 6，产物包含 `<Name>-setup.exe` 一键安装包（及 `<Name>.iss`）；macOS 有签名 secrets 用 Developer ID，否则 `--sign -` ad-hoc。macOS / Windows job 同时构建服务端二进制并上传 `dsa-server-<version>-macos-aarch64.tar.gz` / `dsa-server-<version>-windows-x86_64.zip`。
+   - `desktop`：ubuntu（linux）、`macos-15` 原生 ARM（aarch64）、`macos-15-intel` 原生 Intel（x86_64）和 windows 四个矩阵项，分别运行 `nsh package --target linux|macos|windows`。两个 macOS 项都走相同的证书导入和签名流程；NSH 0.11.1 已按 `macos-aarch64` / `macos-x86_64` 生成 updater 归档名，CI 保留该标准名，只上传 `.nsh/out` 顶层的最终归档（不上传 `.app` 目录及其内部资源）。Windows job 先安装 Inno Setup 6，产物包含 `<Name>-setup.exe` 一键安装包（及 `<Name>.iss`）。服务端只在 ARM macOS 项构建（避免重复构建），并上传 `dsa-server-<version>-macos-aarch64.tar.gz`；Windows 上传 `dsa-server-<version>-windows-x86_64.zip`。
    - `server`：`cargo build --release --locked -p dsa-server`（standard 档）+ `nsh package --target web`，打包 `dsa-server-<version>-linux-x86_64.tar.gz` 与 `dsa-web-<version>.tar.gz`。
    - `docker`：构建并推送 `ghcr.io/bijinfeng/daily-stock-analysis`（`latest`、semver 版本 tag、sha 短 tag，`DSA_FEATURES=standard`，`linux/amd64`）。
-   - `release`：写入签名私钥，生成/读取 `CHANGES.md`（缺省用上一 tag 的 `git log`），下载上一版本归档并生成差分补丁，运行 `nsh update-manifest`（只接收桌面归档，排除 `dsa-server-*` / `dsa-web-*`），用 `gh` 创建 GitHub Release 并上传桌面归档、Windows `<Name>-setup.exe`/`.iss`、三平台服务端二进制、补丁、`latest.json`、`latest.json.sig`、`notes*.md`。
+   - `release`：写入签名私钥，生成/读取 `CHANGES.md`（缺省用上一 tag 的 `git log`），下载上一版本归档并生成差分补丁，运行 `nsh update-manifest`（只接收桌面归档，排除 `dsa-server-*` / `dsa-web-*`），用 `gh` 创建 GitHub Release 并上传桌面归档、Windows `<Name>-setup.exe`/`.iss`、三平台服务端二进制、补丁、`latest.json`、`latest.json.sig`、`notes*.md`。desktop artifact 名称按 target+arch 唯一；macOS 归档文件名也带架构，因此 `merge-multiple` 和 updater 清单不会互相覆盖。
 
 也可在 Actions 页面手动触发 `workflow_dispatch`：可指定 `tag`（默认 `v<nsh.json version>`）与 `push`（是否推送 GHCR 镜像，默认否）。
 
 ## 差分更新（Smaller downloads）
 
-`release` job 在生成清单前，先用 `gh release download <prev_tag> -p '<AppName>-<prev_version>-*' -D previous` 拉取上一版本归档，然后：
+`release` job 在生成清单前，先用 `gh release download <prev_tag> -p '*-<prev_version>-*' -D previous` 拉取上一版本归档，然后：
 
 ```sh
 nsh update-manifest <本次 archives> \
@@ -96,7 +96,7 @@ nsh update-manifest .nsh/out/* \
 桌面客户端通过 `dsa-native` 的 `EmbeddedServer` 在进程内自动启动 `dsa-server`（随机本地端口，数据目录下 `dsa.db`），开箱即用，无需手动运行服务端；仍可在客户端「设置 → 服务器连接」改为远程/局域网 `dsa-server`（独立服务端默认 `http://127.0.0.1:8000`）。
 
 - **Windows 客户端**：下载并运行 Release 中的 `Daily Stock Analysis-setup.exe`（Inno Setup 6 生成，安装到当前用户 `%LOCALAPPDATA%\Programs\Daily Stock Analysis`，无需管理员权限；新版本安装包可原地升级并保留数据）。未签名 exe 可能触发 SmartScreen，需选择「仍要运行」。
-- **macOS 客户端**：ad-hoc 签名（`--sign -`）的 `.app` 首次打开可能被 Gatekeeper 拦截，可右键 → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/Daily\ Stock\ Analysis.app`；生产分发需 Developer ID 签名 + notarization。
+- **macOS 客户端**：Release 同时提供 ARM（aarch64）和 Intel（x86_64）归档；下载与 Mac CPU 架构匹配的文件。ad-hoc 签名（`--sign -`）的 `.app` 首次打开可能被 Gatekeeper 拦截，可右键 → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/Daily\ Stock\ Analysis.app`；生产分发需 Developer ID 签名 + notarization。
 - **启动服务端**（三选一）：
   1. 下载 Release 对应平台服务端包并运行：
      - Linux：`dsa-server-<version>-linux-x86_64.tar.gz`
