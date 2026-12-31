@@ -11,12 +11,15 @@ base64.workspace = true
 chrono.workspace = true
 dsa-service-api = { path = "../dsa-service-api" }
 dsa-service-config = { path = "../dsa-service-config" }
+market-core = { path = "../../plugins/market-core" }
 portfolio-core = { path = "../../plugins/portfolio-core" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+dsa-plugin-api = { path = "../dsa-plugin-api" }
 dsa-plugin-host = { path = "../dsa-plugin-host" }
 dsa-service-storage = { path = "../dsa-service-storage" }
 dsa-ui-api = { path = "../dsa-ui-api" }

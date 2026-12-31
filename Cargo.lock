@@ -1160,15 +1160,18 @@ dependencies = [
 name = "dsa-service-portfolio-api"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",
+ "dsa-plugin-api",
  "dsa-plugin-host",
  "dsa-service-api",
  "dsa-service-config",
  "dsa-service-storage",
  "dsa-ui-api",
  "http-body-util",
+ "market-core",
  "portfolio-core",
  "serde",
  "serde_json",

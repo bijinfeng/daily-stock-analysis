@@ -625,8 +625,10 @@ function PositionRow(props: {
   position: PortfolioPosition;
   onAnalyze: (symbol: string) => void;
   analyzing: boolean;
+  loading: boolean;
 }) {
   const position = () => props.position;
+  const pricePending = () => !position().price_available && props.loading;
   return (
     <TableRow>
       <TableCell class="w-[128px] flex-none px-3">
@@ -643,7 +645,7 @@ function PositionRow(props: {
       </TableCell>
       <TableCell class="w-[92px] flex-none items-end px-2 text-right">
         <Text class="font-mono text-sm tabular-nums text-foreground">
-          {position().price_available ? fmtPrice(position().last_price) : "—"}
+          {position().price_available ? fmtPrice(position().last_price) : pricePending() ? "…" : "—"}
         </Text>
       </TableCell>
       <TableCell class="w-[104px] flex-none items-end px-2 text-right">
@@ -662,7 +664,9 @@ function PositionRow(props: {
       </TableCell>
       <TableCell class="w-[76px] flex-none items-start px-2">
         <Badge variant={position().price_available ? (position().price_stale ? "warning" : "success") : "secondary"}>
-          {position().price_available ? (position().price_stale ? "估值过期" : "已估值") : "无价格"}
+          {position().price_available
+            ? (position().price_stale ? "估值过期" : "已估值")
+            : pricePending() ? "加载中" : "无价格"}
         </Badge>
       </TableCell>
       <TableCell class="w-[76px] flex-none items-start px-2">
@@ -685,6 +689,7 @@ function PositionsTab(props: {
   risk: RiskReport | null;
   accounts: PortfolioAccount[];
   analyzingSymbol: string;
+  loading: boolean;
   onAnalyze: (symbol: string) => void;
   onEditAccount: (account: PortfolioAccount) => void;
   onDeleteAccount: (account: PortfolioAccount) => void;
@@ -720,8 +725,10 @@ function PositionsTab(props: {
       <View class="flex-row flex-wrap gap-3">
         <StatTile
           label="总权益"
-          value={`${fmtMoney(totalEquity())} ${currency()}`}
-          hint={`现金 ${fmtMoney(totalCash())}`}
+          value={missingPriceCount() > 0 ? "—" : `${fmtMoney(totalEquity())} ${currency()}`}
+          hint={missingPriceCount() > 0
+            ? (props.loading ? "估值加载中，请稍候" : `${missingPriceCount()} 只持仓缺价，总权益暂不完整`)
+            : `现金 ${fmtMoney(totalCash())}`}
           icon={Wallet}
         />
         <StatTile
@@ -790,6 +797,7 @@ function PositionsTab(props: {
                     position={item()}
                     analyzing={props.analyzingSymbol === item().symbol}
                     onAnalyze={props.onAnalyze}
+                    loading={props.loading}
                   />
                 )}
               </Each>
@@ -1564,16 +1572,31 @@ export function HoldingsPage() {
             <TabsTrigger value="import">CSV 导入</TabsTrigger>
           </TabsList>
           <If when={tab() === "positions"}>
-            <Button variant="outline" size="sm" onPress={() => tradeDialog.set(true)} accessibilityLabel="快捷录入交易">
-              <Icon icon={Plus} size={14} class="text-current" />
-              <Text class="text-sm text-current">录入交易</Text>
-            </Button>
+            <View class="flex-row items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onPress={() => refresh()}
+                loading={snapshot.loading()}
+                accessibilityLabel="刷新持仓"
+              >
+                <Icon icon={RefreshCw} size={14} class="text-current" />
+                <Text class="text-sm text-current">刷新</Text>
+              </Button>
+              <Button variant="outline" size="sm" onPress={() => tradeDialog.set(true)} accessibilityLabel="快捷录入交易">
+                <Icon icon={Plus} size={14} class="text-current" />
+                <Text class="text-sm text-current">录入交易</Text>
+              </Button>
+            </View>
           </If>
         </View>
 
         <TabsContent value="positions" class="min-w-0 pt-3">
           <If when={snapshot.error() && !isServiceUnavailable(snapshot.error())}>
             <ErrorAlert title="无法加载持仓快照" error={snapshot.error()} onRetry={() => snapshot.refetch()} />
+          </If>
+          <If when={risk.error() && !snapshot.error() && !isServiceUnavailable(risk.error())}>
+            <ErrorAlert title="无法加载风险报告" error={risk.error()} onRetry={() => risk.refetch()} />
           </If>
           <If when={snapshot.loading() && !snapshot()}>
             <LoadingCard rows={4} label="正在加载持仓" />
@@ -1584,6 +1607,7 @@ export function HoldingsPage() {
               risk={risk() ?? null}
               accounts={accountList()}
               analyzingSymbol={analyzingSymbol()}
+              loading={snapshot.loading()}
               onAnalyze={doAnalyzePosition}
               onEditAccount={(account) => editingAccount.set(account)}
               onDeleteAccount={(account) => deletingAccount.set(account)}

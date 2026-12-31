@@ -615,6 +615,15 @@ pub const MIGRATIONS: &[Migration] = &[
               );\n\
               ALTER TABLE agent_runs ADD COLUMN content TEXT;",
     },
+    Migration {
+        version: 13,
+        name: "llm_usage_called_at_utc",
+        // Older builds stored Beijing local time as naive "YYYY-MM-DD HH:MM:SS".
+        // Convert those rows to UTC RFC3339 so the frontend parses them correctly.
+        sql: "UPDATE llm_usage\n\
+              SET called_at = strftime('%Y-%m-%dT%H:%M:%SZ', called_at, '-8 hours')\n\
+              WHERE length(called_at) = 19 AND substr(called_at, 11, 1) = ' ';",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

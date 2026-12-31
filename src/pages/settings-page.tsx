@@ -1725,18 +1725,39 @@ function providerDisplayName(value: string | null | undefined): string {
   return map[raw.toLowerCase()] ?? raw;
 }
 
+function modelDisplayName(value: string | null | undefined): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "（未命名模型）";
+  const map: Record<string, string> = {
+    "gpt-4o-mini": "GPT-4o mini",
+    "gpt-4o": "GPT-4o",
+    "gpt-4.1-mini": "GPT-4.1 mini",
+    "gpt-4.1": "GPT-4.1",
+    "o3-mini": "o3-mini",
+  };
+  const lower = raw.toLowerCase();
+  if (map[lower]) return map[lower];
+  if (lower.startsWith("gpt-")) return `GPT-${raw.slice(4)}`;
+  if (lower.startsWith("deepseek-")) return `DeepSeek-${raw.slice(9)}`;
+  if (lower.startsWith("claude-")) return `Claude-${raw.slice(7)}`;
+  if (lower.startsWith("gemini-")) return `Gemini-${raw.slice(7)}`;
+  return raw;
+}
+
 function llmStatusMessage(message: string | null | undefined): string {
   const text = (message ?? "").trim();
   if (!text) return "—";
   const ready = text.match(/^(\d+) provider\(s\) ready$/i);
   if (ready) return `${ready[1]} 个 LLM 服务可用`;
   if (text === "no enabled and configured LLM provider") return "尚未配置可用的 LLM 服务商";
+  const routed = text.match(/^([A-Za-z0-9_.-]+)\s*\/\s*(.+)$/);
+  if (routed) return `${providerDisplayName(routed[1])} · ${modelDisplayName(routed[2])}`;
   return text;
 }
 
 function ModelRow(props: { model: AgentModel }) {
   const model = () => props.model;
-  const modelName = () => model().model || "（未命名模型）";
+  const modelName = () => modelDisplayName(model().model);
   return (
     <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 last:border-b-0">
       <View class="min-w-[200px] flex-1 gap-0.5">

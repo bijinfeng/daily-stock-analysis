@@ -122,7 +122,10 @@ function usageErrorReason(code: string | null | undefined): string {
   if (/timeout|timed out/.test(lower)) return "请求超时";
   if (/rate.?limit|too many/.test(lower)) return "请求过于频繁";
   if (/auth|unauthor|api.?key|credential|forbidden/.test(lower)) return "鉴权失败，请检查密钥";
-  if (/connect|network|dns|tls/.test(lower)) return "网络连接失败";
+  if (/transport|socket|connection.?reset|unreachable|connect|network|dns|tls/.test(lower)) return "网络连接失败";
+  if (/upstream|proxy|gateway|server.?error/.test(lower)) return "模型服务暂时不可用";
+  if (/bad.?request|invalid.?request|parse.?error|invalid.?response|empty.?response/.test(lower)) return "模型响应异常";
+  if (/cancel/.test(lower)) return "调用已取消";
   if (/not.?config|no.?provider|unconfigured|missing/.test(lower)) return "模型服务未配置";
   if (/context|too long|token.?limit/.test(lower)) return "上下文长度超限";
   if (/quota|balance|insufficient/.test(lower)) return "额度不足";
