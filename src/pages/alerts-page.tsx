@@ -90,6 +90,35 @@ const SEVERITY_ITEMS: SelectItem[] = [
   { value: "critical", title: "严重" },
 ];
 
+const MARKET_LABEL: Record<string, string> = { cn: "A 股", hk: "港股", us: "美股" };
+const LIGHT_STATUS_LABEL: Record<string, string> = { red: "红灯", yellow: "黄灯", green: "绿灯" };
+
+function normalizeTimestamp(value: string | null | undefined): string {
+  const text = (value ?? "").trim();
+  if (!text) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)) {
+    return `${text.replace(" ", "T")}Z`;
+  }
+  return text;
+}
+function fmtLocalDateTime(value: string | null | undefined): string {
+  return fmtDateTime(normalizeTimestamp(value));
+}
+
+function alertTargetLabel(rule: AlertRule): string {
+  const target = (rule.target ?? "").trim();
+  if (rule.target_scope === "market" || MARKET_TYPES.includes(rule.alert_type)) {
+    return MARKET_LABEL[target] ?? target;
+  }
+  if (rule.target_scope === "portfolio_account") {
+    return target ? `账户 ${target}` : "默认账户";
+  }
+  if (rule.target_scope === "portfolio_holdings") return "持仓";
+  if (rule.target_scope === "watchlist") return "自选列表";
+  return target;
+}
+
 const SCOPE_LABEL: Record<string, string> = {
   single_symbol: "单只股票",
   watchlist: "自选列表",
@@ -140,6 +169,21 @@ function describeParameters(rule: AlertRule): string {
       return `CCI(${Number(params.period)}) ${params.direction === "below" ? "低于" : "高于"} ${fmtPrice(Number(params.threshold))}`;
     case "portfolio_stop_loss":
       return params.mode === "breach" ? "跌破止损线时提醒" : "接近止损线时提醒";
+    case "portfolio_concentration":
+      return "持仓集中度超过阈值";
+    case "portfolio_drawdown":
+      return "组合回撤超过阈值";
+    case "portfolio_price_stale":
+      return "持仓行情过期";
+    case "market_light_status": {
+      const statuses = Array.isArray(params.statuses) ? params.statuses.map(String) : [];
+      const labels = (statuses.length > 0 ? statuses : ["red", "yellow"]).map((item) => LIGHT_STATUS_LABEL[item] ?? item);
+      return labels.join("或");
+    }
+    case "market_light_score_drop": {
+      const minDrop = Number(params.min_drop);
+      return Number.isFinite(minDrop) ? `最小跌幅 ${fmtPrice(minDrop, 0)} 分` : "市场评分下跌";
+    }
     default:
       return "按规则参数触发";
   }
@@ -778,7 +822,7 @@ function RuleRow(props: {
           </If>
         </View>
         <Text class="min-w-0 max-w-full shrink truncate line-clamp-1 text-xs text-muted-foreground">
-          {alertTypeLabel(rule().alert_type)} · {rule().target} · {describeParameters(rule())}
+          {alertTypeLabel(rule().alert_type)} · {alertTargetLabel(rule())} · {describeParameters(rule())}
         </Text>
         <View class="flex-row flex-wrap items-center gap-1.5">
           <Badge variant="secondary">{SCOPE_LABEL[rule().target_scope] ?? rule().target_scope}</Badge>
@@ -787,7 +831,7 @@ function RuleRow(props: {
             <View class="flex-row items-center gap-1">
               <Icon icon={Clock} size={12} class="text-muted-foreground" />
               <Text class="text-xs text-muted-foreground">
-                最近触发 {fmtDateTime(rule().last_triggered_at)}
+                最近触发 {fmtLocalDateTime(rule().last_triggered_at)}
               </Text>
             </View>
           </If>
@@ -802,7 +846,7 @@ function RuleRow(props: {
           accessibilityLabel={`启用 ${rule().name}`}
         />
         <Button
-          variant="outline"
+          variant="ghost"
           size="sm"
           onPress={props.onTest}
           loading={props.busy}
@@ -837,9 +881,9 @@ function TriggerRow(props: { trigger: AlertTrigger }) {
   return (
     <View class="flex-row flex-wrap items-center gap-3 border-b border-border px-4 py-2.5 last:border-b-0">
       <Text class="w-[132px] shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-        {fmtDateTime(trigger().triggered_at)}
+        {fmtLocalDateTime(trigger().triggered_at)}
       </Text>
-      <Text class="w-[88px] shrink-0 font-mono text-xs text-foreground">{trigger().target}</Text>
+      <Text class="w-[88px] shrink-0 font-mono text-xs text-foreground">{MARKET_LABEL[trigger().target] ?? trigger().target}</Text>
       <Badge
         variant={
           trigger().status === "triggered" ? "destructive" : trigger().status === "skipped" ? "secondary" : "success"
@@ -860,7 +904,7 @@ function NotificationRow(props: { item: AlertNotification }) {
   return (
     <View class="flex-row flex-wrap items-center gap-3 border-b border-border px-4 py-2.5 last:border-b-0">
       <Text class="w-[132px] shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-        {fmtDateTime(item().created_at)}
+        {fmtLocalDateTime(item().created_at)}
       </Text>
       <Badge variant="secondary">{item().channel}</Badge>
       <Badge variant={item().success ? "success" : "destructive"}>
@@ -947,10 +991,12 @@ export function AlertsPage() {
             ? result.reason
             : "";
       const triggered = Boolean(result.triggered);
-      const isSkipped = status === "skipped" || status === "degraded" || status === "evaluation_error";
-      const ok = triggered || status === "triggered" || status === "not_triggered";
-      const statusLabel =
-        status === "evaluation_error"
+      const unsupported = /evaluated by its owning plugin|unsupported (runtime )?alert type/i.test(rawMessage);
+      const isSkipped = !unsupported && (status === "skipped" || status === "degraded" || status === "evaluation_error");
+      const ok = unsupported || triggered || status === "triggered" || status === "not_triggered";
+      const statusLabel = unsupported
+        ? "不支持试算"
+        : status === "evaluation_error"
           ? "试算出错"
           : isSkipped
             ? "已跳过"
@@ -962,13 +1008,15 @@ export function AlertsPage() {
         ok,
         statusLabel,
         tone:
-          status === "evaluation_error"
-            ? "destructive"
-            : isSkipped
-              ? "secondary"
-              : triggered || status === "triggered"
-                ? "destructive"
-                : "success",
+          unsupported
+            ? "secondary"
+            : status === "evaluation_error"
+              ? "destructive"
+              : isSkipped
+                ? "secondary"
+                : triggered || status === "triggered"
+                  ? "destructive"
+                  : "success",
         summary: readableAlertReason(rawMessage),
         raw: rawMessage || `试算状态：${status || "未知"}`,
         at: fmtDateTime(new Date().toISOString()),

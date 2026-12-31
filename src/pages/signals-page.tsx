@@ -67,6 +67,35 @@ import {
 } from "../components";
 import { actionLabel, fmtDateTime, fmtPct, fmtPrice, planQualityLabel, signalStatusLabel } from "../format";
 
+const TRIGGER_SOURCE_LABELS: Record<string, string> = {
+  manual: "手动",
+  premarket_scan: "盘前扫描",
+  intraday_scan: "盘中扫描",
+  close_scan: "收盘扫描",
+};
+const TRIGGER_SOURCE_VALUES: Record<string, string> = {
+  手动: "manual",
+  盘前扫描: "premarket_scan",
+  盘中扫描: "intraday_scan",
+  收盘扫描: "close_scan",
+};
+function normalizeTriggerSource(value: string): string {
+  const text = value.trim();
+  return TRIGGER_SOURCE_VALUES[text] ?? text;
+}
+function normalizeTimestamp(value: string | null | undefined): string {
+  const text = (value ?? "").trim();
+  if (!text) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)) {
+    return `${text.replace(" ", "T")}Z`;
+  }
+  return text;
+}
+function fmtLocalDateTime(value: string | null | undefined): string {
+  return fmtDateTime(normalizeTimestamp(value));
+}
+
 const PAGE_SIZE = 12;
 
 const MARKET_ITEMS: SelectItem[] = [
@@ -131,7 +160,7 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
   const stockName = signal("");
   const action = signal("hold");
   const sourceType = signal("manual");
-  const triggerSource = signal("manual");
+  const triggerSource = signal("手动");
   const horizon = signal("3d");
   const confidence = signal("");
   const score = signal("");
@@ -186,7 +215,7 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
         ...(stockName().trim() ? { stock_name: stockName().trim() } : {}),
         action: action(),
         source_type: sourceType(),
-        trigger_source: trigger,
+        trigger_source: normalizeTriggerSource(trigger),
         ...(horizon() ? { horizon: horizon() } : {}),
         ...(confidenceValue !== undefined ? { confidence: confidenceValue } : {}),
         ...(scoreValue !== undefined ? { score: scoreValue } : {}),
@@ -447,16 +476,16 @@ function SignalCard(props: { signal: DecisionSignal; onSelect: () => void }) {
               </Badge>
             </If>
           </View>
-          <View class="min-w-0 flex-row items-baseline gap-2">
-            <Text class="min-w-0 flex-1 truncate line-clamp-1 text-base font-semibold text-foreground">
-              {signal().stock_name || signal().stock_code}
-            </Text>
-            <Text class="shrink-0 font-mono text-xs text-muted-foreground">
+          <Text class="min-w-0 truncate line-clamp-2 text-base font-semibold text-foreground">
+            {signal().stock_name || signal().stock_code}
+          </Text>
+          <View class="min-w-0 flex-row items-baseline justify-between gap-2">
+            <Text class="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
               {signal().stock_code} · {MARKET_LABEL[signal().market] ?? signal().market}
             </Text>
+            <Text class="shrink-0 text-xs text-muted-foreground">{fmtLocalDateTime(signal().created_at)}</Text>
           </View>
         </View>
-        <Text class="shrink-0 text-xs text-muted-foreground">{fmtDateTime(signal().created_at)}</Text>
       </View>
 
       <View class="flex-row flex-wrap gap-3">
@@ -618,7 +647,7 @@ function SignalDetailSheet(props: {
               <SheetDescription>
                 {props.signal?.stock_code} · {MARKET_LABEL[props.signal?.market ?? ""] ?? props.signal?.market} ·
                 画像 {PROFILE_LABEL[props.signal?.decision_profile ?? "unknown"] ?? "未知"} · 创建于{" "}
-                {fmtDateTime(props.signal?.created_at)}
+                {fmtLocalDateTime(props.signal?.created_at)}
               </SheetDescription>
             </SheetHeader>
 

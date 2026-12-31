@@ -93,6 +93,21 @@ function fmtVolumeWithUnit(value: number | null | undefined): string {
   return value >= 10000 ? `${fmtVolume(value)}手` : `${fmtVolume(value)} 手`;
 }
 
+function localDateString(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+const MARKET_LABEL: Record<string, string> = { cn: "A 股", hk: "港股", us: "美股" };
+const MARKET_ITEMS = [
+  { value: "cn", title: "A 股" },
+  { value: "hk", title: "港股" },
+  { value: "us", title: "美股" },
+];
+const INTEL_TYPE_LABEL: Record<string, string> = { rss: "RSS", atom: "Atom", newsnow: "NewsNow", search: "搜索" };
+
 function dataErrorDetail(error: unknown): { summary: string; technical: string; internal: boolean } {
   const raw = errorMessage(error).trim();
   const lower = raw.toLowerCase();
@@ -106,6 +121,12 @@ function dataErrorDetail(error: unknown): { summary: string; technical: string; 
   }
   if (lower.includes("invalid date") || lower.includes("not-a-date")) {
     return { summary: "日期格式无效，请使用 YYYY-MM-DD", technical: raw, internal: true };
+  }
+  if (lower.includes("unknown symbol") || lower.includes("invalid stock code") || lower.includes("not_found") || lower.includes("not found") || lower.includes("stock not found")) {
+    return { summary: "未找到该股票代码对应的行情，请检查代码后重试", technical: raw, internal: true };
+  }
+  if (lower.includes("service_unavailable")) {
+    return { summary: "行情服务暂时不可用，请稍后重试", technical: raw, internal: true };
   }
   return { summary: raw || "请求失败", technical: raw, internal: false };
 }
@@ -233,7 +254,7 @@ function BarsTable(props: { history: StockHistory }) {
               <TableHead class={TABLE_COL.numeric}>最低</TableHead>
               <TableHead class={TABLE_COL.numeric}>收盘</TableHead>
               <TableHead class={TABLE_COL.change}>涨跌幅</TableHead>
-              <TableHead class={TABLE_COL.volume}>成交量</TableHead>
+              <TableHead class={TABLE_COL.volume}>成交量（手）</TableHead>
               <If when={hasAmount()}>
                 <TableHead class={TABLE_COL.volume}>成交额</TableHead>
               </If>
@@ -267,7 +288,7 @@ function BarsTable(props: { history: StockHistory }) {
                     </If>
                   </TableCell>
                   <TableCell class={TABLE_COL.volume}>
-                    <Text class="font-mono text-xs tabular-nums text-foreground">{fmtVolume(bar().volume)}</Text>
+                    <Text class="font-mono text-xs tabular-nums text-foreground">{fmtVolumeWithUnit(bar().volume)}</Text>
                   </TableCell>
                   <If when={hasAmount()}>
                     <TableCell class={TABLE_COL.volume}>
@@ -311,31 +332,25 @@ function SnapshotBody(props: { snapshot: MarketSnapshot; days: number }) {
 
 function providerLabel(id: string): string {
   const map: Record<string, string> = {
-    "market.efinance": "东方财富",
-    "market.akshare": "AKShare",
-    "market.sina": "新浪财经",
-    "market.tencent": "腾讯财经",
-    "market.tushare": "Tushare",
-    "market.baostock": "BaoStock",
-    "market.yfinance": "Yahoo Finance",
-    efinance: "东方财富",
     akshare: "AKShare",
-    sina: "新浪财经",
-    tencent: "腾讯财经",
-    tushare: "Tushare",
-    baostock: "BaoStock",
-    yfinance: "Yahoo Finance",
     alphavantage: "Alpha Vantage",
+    baostock: "BaoStock",
     eastmoney: "东方财富（东财接口）",
+    efinance: "东方财富",
     finnhub: "Finnhub",
     hithink: "同花顺",
     miaoxiang: "妙想",
+    sina: "新浪财经",
     stooq: "Stooq",
+    tencent: "腾讯财经",
     tickflow: "TickFlow",
     tickplus: "TickPlus",
+    tushare: "Tushare",
     tw_institutional: "台湾法人",
+    yfinance: "Yahoo Finance",
   };
-  return map[id] ?? id.replace(/^market\./, "");
+  const key = id.replace(/^market\./, "");
+  return map[key] ?? key;
 }
 
 function providerErrorMessage(message: string | null | undefined): string {
@@ -403,7 +418,7 @@ function DataOverviewPanel() {
           <If when={(data()!.providers ?? []).length === 0}>
             <Text class="text-xs text-muted-foreground">当前没有已注册的行情数据源。</Text>
           </If>
-          <View class="grid grid-cols-1 gap-2 md:grid-cols-2">
+          <View class="grid grid-cols-1 items-start gap-2 md:grid-cols-2">
             <Each of={data()!.providers ?? []} key={(provider) => provider.id}>
               {(provider) => (
                 <View class="gap-1.5 rounded-(--radius-sm) border border-border px-2.5 py-2">
@@ -620,9 +635,9 @@ function IntelligencePanel() {
             <FieldLabel><Text>类型</Text></FieldLabel>
             <Select items={INTEL_TYPE_ITEMS} value={sourceType()} onChange={({ value }) => { if (value) sourceType.set(value); }} accessibilityLabel="情报源类型" />
           </Field>
-          <Field class="w-[96px] flex-none">
+          <Field class="w-[128px] flex-none">
             <FieldLabel><Text>市场</Text></FieldLabel>
-            <Input value={sourceMarket()} onChange={({ value }) => sourceMarket.set(value)} placeholder="cn" accessibilityLabel="情报源市场" />
+            <Select items={MARKET_ITEMS} value={sourceMarket()} onChange={({ value }) => { if (value) sourceMarket.set(value); }} accessibilityLabel="情报源市场" />
           </Field>
         </View>
         <View class="flex-row flex-wrap items-center gap-2">
@@ -673,7 +688,7 @@ function IntelligencePanel() {
           {(source) => (
             <View class="min-w-0 flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
               <Badge variant={source().enabled ? "success" : "secondary"} class="max-w-[220px]">{source().name}</Badge>
-              <Badge variant="secondary">{source().source_type} · {source().market}</Badge>
+              <Badge variant="secondary">{INTEL_TYPE_LABEL[source().source_type] ?? source().source_type} · {MARKET_LABEL[source().market] ?? source().market}</Badge>
               <Text class="min-w-0 flex-1 truncate line-clamp-1 text-xs text-muted-foreground">{source().url}</Text>
               <If when={source().last_status}><Text class="text-xs text-muted-foreground">状态 {source().last_status}</Text></If>
               <If when={source().last_error}><Text class="text-xs text-destructive">{source().last_error}</Text></If>
@@ -746,8 +761,8 @@ function SnapshotSummary(props: { snapshot: SentimentSnapshot }) {
 }
 
 function SentimentPanel() {
-  const endDate = signal(new Date().toISOString().slice(0, 10));
-  const endDateInput = signal(new Date().toISOString().slice(0, 10));
+  const endDate = signal(localDateString());
+  const endDateInput = signal(localDateString());
   const dateError = signal("");
   const tick = signal(0);
   const narrativeDate = signal("");
@@ -818,9 +833,11 @@ function SentimentPanel() {
             placeholder="YYYY-MM-DD"
             accessibilityLabel="情绪截止日期"
           />
-          <FieldError>{dateError()}</FieldError>
+          <If when={dateError().length > 0}>
+            <FieldError>{dateError()}</FieldError>
+          </If>
         </Field>
-        <Button size="sm" onPress={commitDate} accessibilityLabel="加载市场情绪"><Text class="text-sm text-current">加载市场情绪</Text></Button>
+        <Button onPress={commitDate} accessibilityLabel="加载市场情绪"><Text class="text-sm text-current">加载市场情绪</Text></Button>
       </View>
 
       <If when={error()}>
@@ -905,9 +922,9 @@ function SentimentPanel() {
       </If>
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
-        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>生成情绪叙述</Text>
+        <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>生成情绪叙述（可选日期）</Text>
         <View class="flex-row flex-wrap gap-2">
-          <Input value={narrativeDate()} onChange={({ value }) => narrativeDate.set(value)} placeholder="交易日期 YYYY-MM-DD" accessibilityLabel="叙述交易日期" class="min-w-[160px] flex-1" />
+          <Input value={narrativeDate()} onChange={({ value }) => narrativeDate.set(value)} placeholder="交易日期 YYYY-MM-DD（留空用上方截止日期）" accessibilityLabel="叙述交易日期" class="min-w-[160px] flex-1" />
           <Input value={narrativeText()} onChange={({ value }) => narrativeText.set(value)} placeholder="可选：输入叙述文本，留空由服务端生成" accessibilityLabel="情绪叙述文本" class="min-w-[220px] flex-[2]" />
           <Button size="sm" loading={saving()} onPress={generateNarrative} accessibilityLabel="生成情绪叙述"><Text class="text-sm text-current">生成叙述</Text></Button>
         </View>
@@ -944,6 +961,10 @@ export function DataPage(props: { refreshTick?: number }) {
       validation.set("请输入有效的股票代码（例如 600519、HK00700、AAPL）");
       return;
     }
+    if (!/^(?:\d{6}|HK\d{5}|[A-Za-z]{1,5}(?:\.[A-Za-z]{1,2})?)$/i.test(value)) {
+      validation.set(`无法识别股票代码 ${value}，请检查输入（示例：600519、HK00700、AAPL）`);
+      return;
+    }
     validation.set("");
     code.set(value);
     refreshTick.set(refreshTick() + 1);
@@ -960,10 +981,10 @@ export function DataPage(props: { refreshTick?: number }) {
 
       <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
         <TabsList variant="line" size="sm" accessibilityLabel="数据中心视图">
-          <TabsTrigger value="market">行情查询</TabsTrigger>
-          <TabsTrigger value="overview">数据概览</TabsTrigger>
-          <TabsTrigger value="intelligence">情报</TabsTrigger>
-          <TabsTrigger value="sentiment">市场情绪</TabsTrigger>
+          <TabsTrigger value="market" class={tab() === "market" ? "font-medium text-foreground" : "text-muted-foreground"}>行情查询</TabsTrigger>
+          <TabsTrigger value="overview" class={tab() === "overview" ? "font-medium text-foreground" : "text-muted-foreground"}>数据概览</TabsTrigger>
+          <TabsTrigger value="intelligence" class={tab() === "intelligence" ? "font-medium text-foreground" : "text-muted-foreground"}>情报</TabsTrigger>
+          <TabsTrigger value="sentiment" class={tab() === "sentiment" ? "font-medium text-foreground" : "text-muted-foreground"}>市场情绪</TabsTrigger>
         </TabsList>
         <TabsContent value="market" class="min-w-0 gap-4 pt-3">
       <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">
@@ -979,7 +1000,9 @@ export function DataPage(props: { refreshTick?: number }) {
             accessibilityLabel="数据中心股票代码"
             cleanable={true}
           />
-          <FieldError>{validation()}</FieldError>
+          <If when={validation().length > 0}>
+            <FieldError>{validation()}</FieldError>
+          </If>
         </Field>
         <Field class="w-[132px]">
           <FieldLabel>

@@ -115,6 +115,20 @@ function usageStatusLabel(status: string): string {
   return status;
 }
 
+function usageErrorReason(code: string | null | undefined): string {
+  const raw = (code ?? "").trim();
+  if (!raw) return "";
+  const lower = raw.toLowerCase();
+  if (/timeout|timed out/.test(lower)) return "请求超时";
+  if (/rate.?limit|too many/.test(lower)) return "请求过于频繁";
+  if (/auth|unauthor|api.?key|credential|forbidden/.test(lower)) return "鉴权失败，请检查密钥";
+  if (/connect|network|dns|tls/.test(lower)) return "网络连接失败";
+  if (/not.?config|no.?provider|unconfigured|missing/.test(lower)) return "模型服务未配置";
+  if (/context|too long|token.?limit/.test(lower)) return "上下文长度超限";
+  if (/quota|balance|insufficient/.test(lower)) return "额度不足";
+  return raw;
+}
+
 function EmptyUsage(props: { range: UsagePeriod; onRetry: () => void }) {
   return (
     <Empty class="border border-dashed border-border">
@@ -271,7 +285,7 @@ export function UsagePage() {
 {RANGE_LABEL[range()]}
                   </Text>
                 </View>
-                <Text class="text-xs text-muted-foreground">共 {byModel().length} 个</Text>
+                <Text class="text-xs text-muted-foreground">共 {byModel().length} 个模型</Text>
               </View>
               <If when={byModel().length === 0}>
                 <Text class="text-xs text-muted-foreground">该时间范围内暂无按模型统计数据。</Text>
@@ -341,7 +355,7 @@ export function UsagePage() {
                     最近调用
                   </Text>
                   <Text class="truncate text-xs text-muted-foreground">
-                    最近 {RECENT_LIMIT} 条
+                    显示最近 {RECENT_LIMIT} 条
                   </Text>
                 </View>
               </View>
@@ -364,6 +378,11 @@ export function UsagePage() {
                             {callTypeLabel(item().call_type)} · {providerLabel(item().provider)}
                             {item().stock_code ? ` · ${item().stock_code}` : ""}
                           </Text>
+                          <If when={statusTone(item().status) === "destructive"}>
+                            <Text class="truncate line-clamp-1 text-xs text-destructive">
+                              失败原因：{usageErrorReason(item().error_code) || "未提供错误码"}
+                            </Text>
+                          </If>
                           <View class="flex-row items-center gap-1">
                             <Icon icon={Clock} size={12} class="text-muted-foreground" />
                             <Text class="truncate font-mono text-xs text-muted-foreground">

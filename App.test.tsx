@@ -983,7 +983,8 @@ test("opens a persisted screening run from history", async () => {
   await app.press("label:智能选股");
   await app.waitFor("双低选股");
   await app.press("text:历史记录");
-  await app.waitFor("run-1 · 2026-12-28 15:00:00");
+  await app.waitFor("2026-12-28 15:00:00");
+  await app.waitFor("run-1");
   await app.press("label:查看选股运行 run-1");
   await app.waitFor("示例银行");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
@@ -1015,6 +1016,7 @@ test("loads and deletes a saved screening view", async () => {
     }),
   });
   await app.press("label:智能选股");
+  await app.press("label:展开保存的视图");
   await app.waitFor("A 股双低稳健");
   expect(app.texts().join(" ")).toContain("双低选股");
   await app.press("label:载入视图 A 股双低稳健");
@@ -1051,6 +1053,7 @@ test("saves current screening settings as a view", async () => {
   });
   await app.press("label:智能选股");
   await app.waitFor("保存的视图");
+  await app.press("label:展开保存的视图");
   await app.type("label:视图名称", "我的选股视图");
   await app.press("label:保存当前视图");
   await app.waitFor("视图已保存");
@@ -2692,21 +2695,24 @@ test("shows real camelCase uptime and changes the admin password", async () => {
 test("sets the initial admin password when auth is enabled without a password", async () => {
   let settingsBody: Record<string, unknown> | null = null;
   let loginBody: Record<string, unknown> | null = null;
+  let passwordSet = false;
+  let loggedIn = false;
+  const adminStatus = () => ({
+    authEnabled: true,
+    loggedIn,
+    passwordSet,
+    passwordChangeable: true,
+    setupState: "enabled",
+  });
   const app = await open("./App.tsx", {
     width: 1440,
     height: 900,
     network: settingsBaseRoutes({
-      [`GET ${API}/api/v1/auth/status`]: {
-        body: {
-          authEnabled: true,
-          loggedIn: false,
-          passwordSet: false,
-          passwordChangeable: true,
-          setupState: "enabled",
-        },
-      },
+      [`GET ${API}/api/v1/auth/status`]: () => ({ body: adminStatus() }),
+      [`GET ${API}/api/auth/status`]: () => ({ body: adminStatus() }),
       [`POST ${API}/api/v1/auth/settings`]: (request: { body: string }) => {
         settingsBody = JSON.parse(request.body);
+        passwordSet = true;
         return {
           body: {
             authEnabled: true,
@@ -2719,6 +2725,7 @@ test("sets the initial admin password when auth is enabled without a password", 
       },
       [`POST ${API}/api/auth/login`]: (request: { body: string }) => {
         loginBody = JSON.parse(request.body);
+        loggedIn = true;
         return { body: { ok: true, authEnabled: true } };
       },
     }),
@@ -2728,6 +2735,8 @@ test("sets the initial admin password when auth is enabled without a password", 
   await app.type("label:确认密码", "setup-secret");
   await app.press("label:设置管理员密码");
   await app.waitFor("管理员密码已设置，登录成功");
+  await app.waitFor("今日概览");
+  expect(app.texts().join(" ")).not.toContain("当前会话已通过登录验证");
   const settings = settingsBody as Record<string, unknown> | null;
   expect(settings?.authEnabled).toBe(true);
   expect(settings?.password).toBe("setup-secret");
@@ -2771,6 +2780,7 @@ test("shows a clear Chinese message when a saved screening view name conflicts",
   });
   await app.press("label:智能选股");
   await app.waitFor("保存的视图");
+  await app.press("label:展开保存的视图");
   await app.type("label:视图名称", "重复视图");
   await app.press("label:保存当前视图");
   await app.waitFor("已存在同名视图，请更换名称后重试");
@@ -3467,7 +3477,7 @@ test("Round B: toggles auth protection off and on from settings overview", async
   await app.type("label:登录保护当前密码", "old-secret");
   await app.press("label:关闭登录保护");
   await app.waitFor("关闭登录保护？");
-  await app.press("确认关闭");
+  await app.press("label:确认关闭登录保护");
   await app.waitFor("登录保护已关闭");
   expect(bodies.length).toBe(1);
   expect(bodies[0]?.authEnabled).toBe(false);
@@ -3726,7 +3736,8 @@ test("overview shows a single login-protection state without capability badges",
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("正常");
   expect(text).toContain("未开启");
-  expect(text).toContain("登录保护未开启");
+  expect(text).toContain("登录保护");
+  expect(text).not.toContain("登录保护未开启");
   expect(text).not.toContain("已登录");
   expect(text).not.toContain("支持改密");
   expect(text).not.toContain("认证未开启");
@@ -3767,7 +3778,7 @@ test("login setup validates password length and reports mismatch on the confirm 
   await app.type("label:管理员密码", "abc");
   await app.type("label:确认密码", "abcdef");
   await app.press("label:设置管理员密码");
-  await app.waitFor("密码至少 6 位");
+  await app.waitFor("密码长度不足，至少需要 6 位");
   expect(called).toBe(0);
   await app.clear("label:管理员密码");
   await app.type("label:管理员密码", "abcdef");
@@ -3809,7 +3820,8 @@ test("notifications guide configuration when no channel is configured", async ()
   await app.waitFor("尚未配置任何通知渠道");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("邮件");
-  expect(text).toContain("需在服务端配置该渠道凭据后可用。");
+  expect(text).toContain("请在服务端配置文件中填写渠道凭据（如 SMTP、机器人 Webhook），重启后刷新即可测试。");
+  expect(text).not.toContain("需在服务端配置该渠道凭据后可用。");
 });
 
 // ---------------------------------------------------------------------------
@@ -4239,6 +4251,86 @@ test("Round W: web platform skips embedded server and keeps same-origin/custom m
   expect(app.texts().join(" ")).not.toContain("本机内嵌服务端（桌面默认）");
 });
 
+
+test("Round 2: data center rejects invalid stock code without exposing service_unavailable", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: dataRoutes(),
+  });
+  await app.press("label:数据中心");
+  await app.waitFor("贵州茅台");
+  await app.clear("label:数据中心股票代码");
+  await app.type("label:数据中心股票代码", "BADCODE");
+  await app.press("text:查询行情");
+  await app.waitFor("无法识别股票代码 BADCODE，请检查输入（示例：600519、HK00700、AAPL）");
+  const text = app.texts().join(" ");
+  expect(text).not.toContain("service_unavailable");
+  expect(text).toContain("贵州茅台");
+  expect(text).toContain("1728.00");
+});
+
+test("Round 2: offline banner opens server connection section from inside settings", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/health`]: { error: "connect ECONNREFUSED 127.0.0.1:8000" },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.waitFor("服务状态");
+  await app.press("label:配置服务器地址");
+  await app.waitFor("当前生效地址");
+  await app.waitFor("测试连接");
+});
+
+test("Round 2: plugin center uses unified terminology and Chinese core plugin names", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes({
+      [`GET ${API}/api/v1/plugins`]: {
+        body: {
+          statuses: [
+            {
+              id: "llm-core",
+              name: "LLM Core",
+              version: "0.1.0",
+              state: "running",
+              enabled: true,
+              capabilities: [],
+              requires: [],
+              provides: ["llm.service"],
+            },
+          ],
+          startup_order: ["llm-core"],
+        },
+      },
+    }),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[插件中心]");
+  await app.waitFor("插件由系统统一管理");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("LLM 服务");
+  expect(text).not.toContain("LLM Core");
+  expect(text).not.toContain("暂无可用模块");
+});
+
+test("Round 2: settings page shows single section description and overlined alert row", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: settingsBaseRoutes(),
+  });
+  await app.press("label:系统设置");
+  await app.press("role:tab[外观]");
+  await app.waitFor("当前：跟随系统。跟随系统时，界面会随操作系统的浅色/深色自动切换。");
+  const text = app.texts().join(" ");
+  expect(text).not.toContain("跟随系统会响应操作系统的浅色/深色切换");
+  expect(text).not.toContain("外观选择跟随系统时会响应");
+});
 
 function routesForBase(base: string, overrides: Record<string, StubResponse> = {}) {
   const shifted: Record<string, StubResponse> = {};

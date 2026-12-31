@@ -105,7 +105,7 @@ const SELECT_ITEMS: SelectItem[] = [
 function FoundationsTab() {
   return (
     <View class="gap-4">
-      <SectionHeading title="语义 token" meta="theme.json" />
+      <SectionHeading title="语义色板" />
       <View class="flex-row flex-wrap gap-2">
         <Each of={TOKENS} key={(item) => item.name}>
           {(item) => (
@@ -120,7 +120,7 @@ function FoundationsTab() {
         </Each>
       </View>
 
-      <SectionHeading title="按钮" meta="Button" />
+      <SectionHeading title="按钮" />
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
         <View class="flex-row flex-wrap items-center gap-2">
           <Button onPress={() => toast("主要操作", { kind: "success" })}>
@@ -133,7 +133,7 @@ function FoundationsTab() {
             <Text class="text-sm text-current">描边按钮</Text>
           </Button>
           <Button variant="ghost" onPress={() => {}}>
-            <Text class="text-sm text-current">幽灵按钮</Text>
+            <Text class="text-sm text-current">文字按钮</Text>
           </Button>
           <Button variant="destructive" onPress={() => {}}>
             <Text class="text-sm text-current">删除</Text>
@@ -144,16 +144,16 @@ function FoundationsTab() {
         </View>
         <View class="flex-row flex-wrap items-center gap-2">
           <Button size="xs" onPress={() => {}}>
-            <Text class="text-xs text-current">超小 xs</Text>
+            <Text class="text-xs text-current">超小</Text>
           </Button>
           <Button size="sm" onPress={() => {}}>
-            <Text class="text-xs text-current">紧凑 sm</Text>
+            <Text class="text-xs text-current">紧凑</Text>
           </Button>
           <Button size="md" onPress={() => {}}>
-            <Text class="text-sm text-current">默认 md</Text>
+            <Text class="text-sm text-current">默认</Text>
           </Button>
           <Button size="lg" onPress={() => {}}>
-            <Text class="text-base text-current">触屏 lg</Text>
+            <Text class="text-base text-current">触屏</Text>
           </Button>
           <Button loading onPress={() => {}}>
             <Text class="text-sm text-current">提交中</Text>
@@ -162,7 +162,7 @@ function FoundationsTab() {
             <Text class="text-sm text-current">已禁用</Text>
           </Button>
           <Button variant="outline" invalid onPress={() => {}}>
-            <Text class="text-sm text-current">校验失败</Text>
+            <Text class="text-sm text-current">校验错误</Text>
           </Button>
         </View>
         <View class="flex-row flex-wrap items-center gap-2">
@@ -182,7 +182,7 @@ function FoundationsTab() {
         </View>
       </View>
 
-      <SectionHeading title="徽章与状态" meta="Badge" />
+      <SectionHeading title="徽章与状态" />
       <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-md) border border-border bg-card p-3">
         <Badge>默认</Badge>
         <Badge variant="secondary">次要</Badge>
@@ -238,7 +238,7 @@ function FormsTab() {
 
   return (
     <View class="gap-4">
-      <SectionHeading title="输入控件" meta="Field + Input / Select / NumberInput" />
+      <SectionHeading title="输入控件" />
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
         <View class="flex-row flex-wrap items-start gap-3">
           <Field class="w-[180px] flex-none">
@@ -257,7 +257,7 @@ function FormsTab() {
             <FieldDescription>禁用状态保持可读对比度。</FieldDescription>
           </Field>
           <Field class="w-[180px] flex-none" invalid={true}>
-            <FieldLabel><Text>校验失败</Text></FieldLabel>
+            <FieldLabel><Text>校验错误</Text></FieldLabel>
             <Input value="6005" invalid={true} onChange={() => {}} accessibilityLabel="示例错误输入" />
             <FieldError>请输入 6 位股票代码</FieldError>
           </Field>
@@ -296,7 +296,7 @@ function FormsTab() {
         </Field>
       </View>
 
-      <SectionHeading title="选择控件" meta="Checkbox / Switch / RadioGroup" />
+      <SectionHeading title="选择控件" />
       <View class="flex-row flex-wrap items-center gap-x-6 gap-y-3 rounded-(--radius-md) border border-border bg-card p-3">
         <Checkbox
           checked={checked()}
@@ -328,7 +328,7 @@ function FormsTab() {
         </View>
       </View>
 
-      <SectionHeading title="滑块" meta="Slider" />
+      <SectionHeading title="滑块" />
       <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
         <View class="flex-row items-center justify-between gap-2">
           <Text class="text-sm text-foreground">单只股票集中度上限</Text>
@@ -355,7 +355,7 @@ function FormsTab() {
 function DataFeedbackTab() {
   return (
     <View class="gap-4">
-      <SectionHeading title="提示条" meta="Alert" />
+      <SectionHeading title="提示条" />
       <View class="gap-2">
         <Alert variant="info" icon="info" role="none">
           <AlertTitle>数据源已切换</AlertTitle>
@@ -375,7 +375,7 @@ function DataFeedbackTab() {
         </Alert>
       </View>
 
-      <SectionHeading title="进度与骨架" meta="Progress / Skeleton" />
+      <SectionHeading title="进度与骨架" />
       <View class="flex-row flex-wrap gap-3">
         <View class="min-w-[260px] flex-1 gap-2 rounded-(--radius-md) border border-border bg-card p-3">
           <View class="flex-row items-center justify-between gap-2">
@@ -393,7 +393,7 @@ function DataFeedbackTab() {
         </View>
       </View>
 
-      <SectionHeading title="状态组合" meta="src/components" />
+      <SectionHeading title="状态组合" />
       <View class="gap-2">
         <ErrorAlert
           title="无法加载行情数据"
@@ -414,7 +414,7 @@ function DataFeedbackTab() {
         />
       </View>
 
-      <SectionHeading title="指标与表格" meta="StatTile / MetricCell / Table" />
+      <SectionHeading title="指标与表格" />
       <View class="flex-row flex-wrap gap-3">
         <StatTile label="总权益" value="76.62万" hint="现金 8.66万" icon={Sparkles} />
         <StatTile label="今日涨跌" signed={1.86} percent={true} hint="相对昨收" icon={Bell} />
@@ -485,7 +485,7 @@ function OverlaysTab() {
 
   return (
     <View class="gap-4">
-      <SectionHeading title="浮层与菜单" meta="键盘可达：Tab / Enter / Escape" />
+      <SectionHeading title="浮层与菜单" meta="键盘可达：Tab / Enter / Esc" />
       <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-md) border border-border bg-card p-3">
         <Button variant="outline" onPress={() => dialogOpen.set(true)} accessibilityLabel="打开对话框">
           <Text class="text-sm text-current">打开对话框</Text>
@@ -565,7 +565,7 @@ function OverlaysTab() {
         </Button>
       </View>
 
-      <SectionHeading title="状态与图标" meta="nsh-icon-lucide" />
+      <SectionHeading title="状态与图标" />
       <View class="flex-row flex-wrap items-center gap-4 rounded-(--radius-md) border border-border bg-card p-3">
         <View class="flex-row items-center gap-2">
           <Icon icon={Check} size={16} class="text-success" />
@@ -583,7 +583,7 @@ function OverlaysTab() {
           <Icon icon={Trash2} size={16} class="text-destructive" />
           <Text class="text-xs text-muted-foreground">删除</Text>
         </View>
-        <Text class="text-xs text-muted-foreground">图标统一来自 nsh-icon-lucide，独立图标按钮均带可访问名称。</Text>
+        <Text class="text-xs text-muted-foreground">图标统一来自内置图标库，独立图标按钮均带可访问名称。</Text>
       </View>
 
       <Dialog open={dialogOpen()} onOpenChange={({ open }) => dialogOpen.set(open)}>

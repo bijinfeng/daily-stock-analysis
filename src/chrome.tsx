@@ -144,7 +144,7 @@ function isMarketPlugin(plugin: PluginStatus): boolean {
   );
 }
 
-const SEARCH_ROUTES: { keys: string[]; route: RouteId }[] = [
+const SEARCH_ROUTES: { keys: string[]; route: RouteId; section?: string }[] = [
   { keys: ["今日概览", "概览", "首页", "home", "overview"], route: "home" },
   { keys: ["策略问股", "问股", "agent", "策略", "chat"], route: "agent" },
   { keys: ["智能选股", "选股", "screener", "screen"], route: "screener" },
@@ -154,7 +154,17 @@ const SEARCH_ROUTES: { keys: string[]; route: RouteId }[] = [
   { keys: ["提醒", "alerts", "alert"], route: "alerts" },
   { keys: ["数据中心", "数据", "行情", "data", "quote"], route: "data" },
   { keys: ["token 用量", "用量", "usage", "token"], route: "usage" },
-  { keys: ["系统设置", "设置", "settings", "插件"], route: "settings" },
+  { keys: ["系统设置", "设置", "settings"], route: "settings" },
+  { keys: ["插件中心", "插件"], route: "settings", section: "plugins" },
+  { keys: ["系统配置", "配置"], route: "settings", section: "system-config" },
+  { keys: ["系统运维", "运维", "诊断"], route: "settings", section: "system-ops" },
+  { keys: ["外观", "主题", "appearance"], route: "settings", section: "appearance" },
+  { keys: ["服务器连接", "服务器", "server"], route: "settings", section: "server" },
+  { keys: ["通知渠道", "通知", "notifications"], route: "settings", section: "notifications" },
+  { keys: ["llm 与数据源", "llm", "数据源", "模型服务"], route: "settings", section: "integrations" },
+  { keys: ["旧数据导入", "旧数据", "导入", "legacy"], route: "settings", section: "legacy-import" },
+  { keys: ["关于", "版本", "about"], route: "settings", section: "about" },
+  { keys: ["组件画廊", "画廊", "gallery"], route: "gallery" },
   { keys: ["登录", "login"], route: "login" },
 ];
 
@@ -168,12 +178,15 @@ function runGlobalSearch(raw: string) {
     }),
   );
   if (match) {
-    if (match.route === "settings" && needle.includes("插件")) openSettingsSection("plugins");
+    if (match.route === "settings") {
+      const section = match.section ?? (needle.includes("插件") ? "plugins" : undefined);
+      if (section) openSettingsSection(section as Parameters<typeof openSettingsSection>[0]);
+    }
     navigate(match.route);
     searchQuery.set("");
     return;
   }
-  toast(`未找到与“${raw.trim()}”匹配的页面`, { kind: "info" });
+  toast("没有找到相关页面，试试：今日概览、提醒、系统设置", { kind: "info" });
 }
 
 function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
@@ -186,27 +199,6 @@ function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
       return null;
     }
   });
-  const health = resource(() => `sidebar-health-${healthKeySuffix()}`, async (_key, { signal: abort }) => {
-    try {
-      return await fetchHealth(abort);
-    } catch {
-      return null;
-    }
-  });
-  const sidebarHealthLabel = () => {
-    if (embeddedServerStarting()) return "启动中…";
-    if (embeddedServerFailed()) return "启动失败";
-    if (health()?.status === "ok") return "服务正常";
-    if (health()) return health()!.status;
-    if (health.error()) return "未连接";
-    return "连接中";
-  };
-  const sidebarHealthTone = () => {
-    if (embeddedServerFailed() || health.error()) return "destructive";
-    if (health()?.status === "ok") return "success";
-    if (embeddedServerStarting()) return "info";
-    return "secondary";
-  };
   const enabledAlerts = () => (alerts()?.items ?? []).filter((rule) => rule.enabled).length;
   return (
     <View class="flex-1 gap-4 overflow-hidden">
@@ -253,8 +245,8 @@ function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
         </Each>
       </Scroll>
 
-      <View class="gap-2 border-t border-sidebar-border p-3">
-        <If when={props.authEnabled && props.onLogout}>
+      <If when={props.authEnabled && props.onLogout}>
+        <View class="gap-2 border-t border-sidebar-border p-3">
           <Button
             variant="ghost"
             size="sm"
@@ -265,17 +257,8 @@ function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
             <Icon icon={LogOut} size={16} class="text-current" />
             <Text class="flex-1 text-left text-sm text-current">退出登录</Text>
           </Button>
-        </If>
-        <View class="flex-row items-center justify-between gap-2 px-1">
-          <Text class="text-xs text-muted-foreground">版本 {health()?.version || NATIVE_SUMMARY.apiVersion}</Text>
-          <Badge
-            variant={sidebarHealthTone()}
-            presentation="dot"
-          >
-            {sidebarHealthLabel()}
-          </Badge>
         </View>
-      </View>
+      </If>
       <AlertDialog
         open={confirmLogout()}
         onOpenChange={({ open, reason }) => {
@@ -285,7 +268,7 @@ function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
         <AlertDialogContent size="sm">
           <AlertDialogHeader>
             <AlertDialogTitle>退出登录？</AlertDialogTitle>
-            <AlertDialogDescription>退出后需要重新输入管理员密码才能进入工作台。</AlertDialogDescription>
+            <AlertDialogDescription>退出后需重新输入管理员密码才能进入工作台。</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel accessibilityLabel="取消退出登录">取消</AlertDialogCancel>
@@ -322,14 +305,95 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
   effect(() => {
     if (!mobileNavOpen()) return;
     const scope = globalThis as {
-      addEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
-      removeEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+      document?: any;
+      setTimeout?: (handler: () => void, timeout?: number) => any;
+      clearTimeout?: (id: any) => void;
+      addEventListener?: (type: string, listener: (event: any) => void, capture?: boolean) => void;
+      removeEventListener?: (type: string, listener: (event: any) => void, capture?: boolean) => void;
     };
-    const onKeyDown = (event: { key?: string }) => {
-      if (event.key === "Escape" || event.key === "escape") setMobileNavOpen(false);
+    const doc = scope.document;
+    const opener = doc?.activeElement ?? null;
+    const findDialog = (): any => doc?.querySelector?.('[role="dialog"][aria-label="主导航"]') ?? null;
+    const focusables = (dialog: any): any[] => {
+      if (!dialog?.querySelectorAll) return [];
+      return Array.from(dialog.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ) as ArrayLike<any>).filter((el: any) => el.getClientRects?.().length > 0 || el.offsetParent !== null);
     };
-    scope.addEventListener?.("keydown", onKeyDown);
-    return () => scope.removeEventListener?.("keydown", onKeyDown);
+    let inerted: any[] = [];
+    const setup = () => {
+      const dialog = findDialog();
+      if (!dialog) return;
+      dialog.setAttribute("aria-modal", "true");
+      const nextInerted: any[] = [];
+      let node = dialog;
+      while (node && node !== doc?.body) {
+        const parent = node.parentElement;
+        if (!parent) break;
+        for (const sibling of Array.from(parent.children) as any[]) {
+          const tag = String(sibling.tagName ?? "").toUpperCase();
+          if (sibling === node || tag === "SCRIPT" || tag === "STYLE") continue;
+          if (!sibling.hasAttribute("inert")) {
+            sibling.setAttribute("inert", "");
+            sibling.setAttribute("aria-hidden", "true");
+            nextInerted.push(sibling);
+          }
+        }
+        node = parent;
+      }
+      inerted = nextInerted;
+      const list = focusables(dialog);
+      (list[0] ?? dialog).focus?.();
+    };
+    const onKeyDown = (event: any) => {
+      if (event.key === "Escape" || event.key === "escape") {
+        event.preventDefault?.();
+        setMobileNavOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const dialog = findDialog();
+      if (!dialog) return;
+      const list = focusables(dialog);
+      if (list.length === 0) {
+        event.preventDefault?.();
+        return;
+      }
+      const first = list[0];
+      const last = list[list.length - 1];
+      const active = doc?.activeElement;
+      const inside = dialog.contains?.(active) ?? false;
+      if (event.shiftKey) {
+        if (!inside || active === first) {
+          event.preventDefault?.();
+          last.focus?.();
+        }
+      } else if (!inside || active === last) {
+        event.preventDefault?.();
+        first.focus?.();
+      }
+    };
+    setup();
+    const timer = scope.setTimeout?.(() => {
+      if (!findDialog()) return;
+      const dialog = findDialog();
+      if (dialog && !dialog.contains?.(doc?.activeElement)) {
+        const list = focusables(dialog);
+        (list[0] ?? dialog).focus?.();
+      }
+    }, 0);
+    scope.addEventListener?.("keydown", onKeyDown, true);
+    return () => {
+      if (timer !== undefined) scope.clearTimeout?.(timer);
+      scope.removeEventListener?.("keydown", onKeyDown, true);
+      for (const el of inerted) {
+        el.removeAttribute("inert");
+        el.removeAttribute("aria-hidden");
+      }
+      inerted = [];
+      findDialog()?.removeAttribute("aria-modal");
+      if (opener && typeof opener.focus === "function") opener.focus();
+    };
   });
   const alerts = resource(() => "topbar-alerts", async (_key, { signal: abort }) => {
     try {
@@ -381,7 +445,7 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
 
       <View class="min-w-0 flex-row items-baseline gap-2">
         <Text class="truncate text-base font-semibold text-foreground">
-          {unknownRoute() ? PRODUCT_TITLE : ROUTE_TITLES[route()]}
+          {unknownRoute() ? "页面未找到" : ROUTE_TITLES[route()]}
         </Text>
         <If when={!compact()}>
           <Text class="truncate text-xs text-muted-foreground">{todayLabel()}</Text>
@@ -396,7 +460,7 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
             value={searchQuery()}
             onChange={({ value }) => searchQuery.set(value)}
             onSubmit={() => runGlobalSearch(searchQuery())}
-            placeholder="搜索页面（如：提醒）"
+            placeholder="搜索页面，回车跳转（如：提醒）"
             accessibilityLabel="全局搜索"
             size="sm"
             class="min-w-0 flex-1"
@@ -524,10 +588,10 @@ function StatusBar() {
         <Icon icon={ShieldCheck} size={12} class={plugins() ? "text-success" : "text-muted-foreground"} />
         <Text class="text-xs text-current">
           {plugins()
-            ? `数据源 ${healthySources()}/${marketPlugins().length} 正常`
+            ? `行情插件 ${healthySources()}/${marketPlugins().length} 正常`
             : plugins.error()
-              ? "数据源不可用"
-              : "数据源检查中"}
+              ? "行情插件不可用"
+              : "行情插件检查中"}
         </Text>
       </View>
       <View class="flex-1" />
@@ -792,7 +856,7 @@ export function NotFoundPage() {
           你访问的页面不存在或已被移除。可以返回上一页，或从常用入口继续。
         </Text>
         <View class="flex-row flex-wrap items-center justify-center gap-2">
-          <Button variant="outline" onPress={() => navigate("home")}>返回今日概览</Button>
+          <Button onPress={() => navigate("home")}>返回今日概览</Button>
           <Button variant="ghost" onPress={() => navigate("agent")}>策略问股</Button>
           <Button variant="ghost" onPress={() => navigate("data")}>数据中心</Button>
         </View>

@@ -16,9 +16,14 @@ import {
   RefreshCw,
   Search,
   Server,
+  ShieldCheck,
   SlidersHorizontal,
 } from "nsh-icon-lucide";
 import {
+  Accordion,
+  AccordionItem,
+  AccordionPanel,
+  AccordionTrigger,
   Alert,
   AlertAction,
   AlertDescription,
@@ -181,13 +186,6 @@ function formatUptime(value: number | null | undefined): string {
   return parts.join(" ");
 }
 
-function shortVersion(value: string | null | undefined): string {
-  const text = (value ?? "").trim();
-  if (!text) return "—";
-  if (text.length <= 12) return text;
-  return `${text.slice(0, 10)}…`;
-}
-
 function setupStateLabel(value: string): string {
   return SETUP_STATE_LABEL[value] ?? (value || "未知");
 }
@@ -220,14 +218,6 @@ function OverviewPanel() {
   const authActionBusy = signal(false);
   const authActionError = signal("");
   const confirmCloseOpen = signal(false);
-
-  const authStatusText = () => {
-    const current = auth();
-    if (!current) return "";
-    if (current.authEnabled) return "管理员密码已设置";
-    if (current.passwordSet) return "登录保护未开启（已设置密码）";
-    return "登录保护未开启";
-  };
 
   const setAuthEnabled = async (target: boolean) => {
     if (authActionBusy()) return;
@@ -399,7 +389,6 @@ function OverviewPanel() {
               </View>
               <View class="gap-0.5">
                 <Text class="text-sm font-medium text-foreground">登录保护</Text>
-                <Text class="text-xs text-muted-foreground">{authStatusText()}</Text>
               </View>
             </View>
             <Badge variant={auth()!.authEnabled ? "success" : "secondary"} presentation="dot">
@@ -485,7 +474,7 @@ function OverviewPanel() {
                   <AlertDialogHeader>
                     <AlertDialogTitle>关闭登录保护？</AlertDialogTitle>
                     <AlertDialogDescription>
-                      关闭后任何访问者都无需密码即可进入工作台。
+                      关闭后，任何访问者无需密码即可进入工作台。
                     </AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>
@@ -493,9 +482,10 @@ function OverviewPanel() {
                     <AlertDialogAction
                       variant="destructive"
                       loading={authActionBusy()}
+                      accessibilityLabel="确认关闭登录保护"
                       onPress={() => setAuthEnabled(false)}
                     >
-                      确认关闭
+                      关闭登录保护
                     </AlertDialogAction>
                   </AlertDialogFooter>
                 </AlertDialogContent>
@@ -552,6 +542,27 @@ function OverviewPanel() {
   );
 }
 
+const CORE_PLUGIN_LABEL: Record<string, string> = {
+  "agent-core": "策略问股引擎",
+  "alert-core": "提醒引擎",
+  "analysis-core": "分析引擎",
+  "backtest-core": "回测引擎",
+  "bot-core": "机器人内核",
+  "decision-signals-core": "决策信号引擎",
+  "import-core": "旧数据导入",
+  "llm-core": "LLM 服务",
+  "market-core": "行情服务",
+  "notify-core": "通知服务",
+  "portfolio-core": "持仓服务",
+  "screening-core": "选股引擎",
+  "search-core": "搜索服务",
+  "usage-core": "用量统计",
+};
+
+function pluginDisplayName(plugin: { id: string; name?: string | null }): string {
+  return CORE_PLUGIN_LABEL[plugin.id] ?? plugin.name ?? plugin.id;
+}
+
 function PluginRow(props: { plugin: PluginStatus }) {
   const plugin = () => props.plugin;
   const failure = () => pluginFailureMessage(props.plugin.state);
@@ -565,13 +576,10 @@ function PluginRow(props: { plugin: PluginStatus }) {
       <View class="flex-row flex-wrap items-start justify-between gap-3">
         <View class="min-w-[180px] flex-1 gap-1">
           <View class="flex-row flex-wrap items-center gap-2">
-            <Text class="truncate text-sm font-medium text-foreground">{plugin().name || plugin().id}</Text>
+            <Text class="truncate text-sm font-medium text-foreground">{pluginDisplayName(plugin())}</Text>
             <Badge variant="secondary">v{plugin().version || "—"}</Badge>
             <Badge variant={stateTone()} presentation="dot">
               {pluginStateLabel(plugin().state)}
-            </Badge>
-            <Badge variant={plugin().enabled ? "success" : "secondary"}>
-              {plugin().enabled ? "启用" : "禁用"}
             </Badge>
           </View>
           <If when={failure()}>
@@ -585,7 +593,7 @@ function PluginRow(props: { plugin: PluginStatus }) {
           variant="ghost"
           size="xs"
           onPress={() => detailOpen.set(!detailOpen())}
-          accessibilityLabel={detailOpen() ? `收起 ${plugin().name || plugin().id} 技术详情` : `展开 ${plugin().name || plugin().id} 技术详情`}
+          accessibilityLabel={detailOpen() ? `收起 ${pluginDisplayName(plugin())} 技术详情` : `展开 ${pluginDisplayName(plugin())} 技术详情`}
         >
           <Text class="text-xs text-current">{detailOpen() ? "收起详情" : "技术详情"}</Text>
         </Button>
@@ -593,7 +601,12 @@ function PluginRow(props: { plugin: PluginStatus }) {
 
       <If when={detailOpen()}>
         <View class="gap-2 rounded-(--radius-sm) bg-muted px-3 py-2">
-          <Text class="font-mono text-xs text-muted-foreground">{plugin().id}</Text>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text class="font-mono text-xs text-muted-foreground">{plugin().id}</Text>
+            <Badge variant={plugin().enabled ? "success" : "secondary"}>
+              {plugin().enabled ? "启用" : "禁用"}
+            </Badge>
+          </View>
           <View class="flex-row flex-wrap gap-x-5 gap-y-2">
             <View class="min-w-[200px] flex-1 gap-1">
               <Text class="text-xs font-medium text-muted-foreground">提供</Text>
@@ -657,7 +670,9 @@ function PluginsPanel() {
     if (!needle) return rows;
     return rows.filter(
       (item) =>
-        item.id.toLowerCase().includes(needle) || (item.name ?? "").toLowerCase().includes(needle),
+        item.id.toLowerCase().includes(needle) ||
+        (item.name ?? "").toLowerCase().includes(needle) ||
+        pluginDisplayName(item).toLowerCase().includes(needle),
     );
   };
   const countBy = (predicate: (item: PluginStatus) => boolean) =>
@@ -672,14 +687,14 @@ function PluginsPanel() {
     <View class="gap-4">
       <SectionHeading
         title="插件中心"
-        description="查看各功能模块的运行状态与依赖关系。"
+        description="查看各插件的运行状态与依赖关系。"
         badge={<Badge variant="secondary">只读</Badge>}
       />
 
       <Alert variant="default" icon="info" role="none">
-        <AlertTitle>模块由系统统一管理</AlertTitle>
+        <AlertTitle>插件由系统统一管理</AlertTitle>
         <AlertDescription>
-          这里只展示各功能模块的当前状态；如需启用或停用模块，请联系管理员调整系统配置。
+          这里只展示各插件的当前状态；如需启用或停用插件，请联系管理员调整系统配置。
         </AlertDescription>
       </Alert>
 
@@ -724,7 +739,7 @@ function PluginsPanel() {
               <Text class="text-xs text-muted-foreground">启动顺序（{startupOrder().length} 个启用插件）</Text>
               <If when={startupOrder().length > 0}>
                 <Button variant="ghost" size="xs" onPress={() => startupOpen.set(!startupOpen())} accessibilityLabel={startupOpen() ? "收起启动顺序" : "展开启动顺序"}>
-                  <Text class="text-xs text-current">{startupOpen() ? "收起顺序" : "展开顺序"}</Text>
+                  <Text class="text-xs text-current">{startupOpen() ? "收起" : "展开"}</Text>
                 </Button>
               </If>
             </View>
@@ -749,7 +764,7 @@ function PluginsPanel() {
                 <Icon icon={Plug} size={20} class="text-muted-foreground" />
               </EmptyMedia>
               <EmptyTitle>暂无插件</EmptyTitle>
-              <EmptyDescription>暂无可用模块。</EmptyDescription>
+              <EmptyDescription>暂无可用插件。</EmptyDescription>
             </EmptyHeader>
             <EmptyContent>
               <Button
@@ -994,7 +1009,7 @@ function SystemConfigPanel() {
     <View class="gap-4">
       <SectionHeading
         title="系统配置"
-        description="查看并编辑系统键值配置，支持校验、保存、导出与导入。"
+        description="查看并编辑系统配置，支持校验、保存、导出与导入。"
         
       />
 
@@ -1014,7 +1029,7 @@ function SystemConfigPanel() {
         <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-sm font-medium text-foreground">配置项</Text>
-            <Badge variant="secondary">版本 {shortVersion(config()!.config_version)}</Badge>
+            <Text class="max-w-[260px] truncate font-mono text-xs text-muted-foreground" accessibilityLabel={`配置版本 ${config()!.config_version}`}>版本 {config()!.config_version}</Text>
           </View>
           <If when={items().length === 0}>
             <Text class="text-xs text-muted-foreground">当前没有已保存的系统配置，可在下方新增。</Text>
@@ -1038,7 +1053,7 @@ function SystemConfigPanel() {
                     issues.set([]);
                   }}
                   accessibilityLabel={`配置值 ${item().key}`}
-                  placeholder={item().is_masked ? "输入新值以覆盖已脱敏内容" : "配置值"}
+                  placeholder={item().is_masked ? "输入新值以覆盖已脱敏内容" : "输入配置值"}
                 />
                 <If when={schemaDescription(fields(), item().key).length > 0}>
                   <Text class="text-xs text-muted-foreground">
@@ -1056,14 +1071,14 @@ function SystemConfigPanel() {
             <Input
               value={addedKey()}
               onChange={({ value }) => addedKey.set(value)}
-              placeholder="配置项名称，例如 llm_provider（高级）"
+              placeholder="配置项名称，如 llm_provider"
               accessibilityLabel="新增配置键"
               class="min-w-[180px] flex-1"
             />
             <Input
               value={addedValue()}
               onChange={({ value }) => addedValue.set(value)}
-              placeholder="配置值"
+              placeholder="输入配置值（高级）"
               accessibilityLabel="新增配置值"
               class="min-w-[180px] flex-1"
             />
@@ -1075,9 +1090,7 @@ function SystemConfigPanel() {
             <Button size="sm" loading={busy() === "save"} onPress={save} accessibilityLabel="保存系统配置">
               <Text class="text-sm text-current">保存配置</Text>
             </Button>
-            <Button variant="outline" size="sm" loading={busy() === "export"} onPress={doExport} accessibilityLabel="导出系统配置">
-              <Text class="text-sm text-current">导出配置</Text>
-            </Button>
+            <View class="flex-1" />
             <Button variant="ghost" size="sm" onPress={() => { config.refetch(); schema.refetch(); }} accessibilityLabel="刷新系统配置">
               <Text class="text-sm text-current">刷新</Text>
             </Button>
@@ -1093,16 +1106,21 @@ function SystemConfigPanel() {
         </View>
 
         <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
-          <Text class="text-sm font-medium text-foreground">从 .env 导入配置</Text>
+          <Text class="text-sm font-medium text-foreground">导入与导出配置</Text>
           <Input
             value={importText()}
             onChange={({ value }) => importText.set(value)}
             placeholder="粘贴 .env 格式内容，例如 LLM_PROVIDER=openai"
             accessibilityLabel="导入配置内容"
           />
-          <Button variant="outline" size="sm" loading={busy() === "import"} onPress={doImport} accessibilityLabel="导入系统配置" class="self-start">
-            <Text class="text-sm text-current">导入</Text>
-          </Button>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" loading={busy() === "import"} onPress={doImport} accessibilityLabel="导入系统配置">
+              <Text class="text-sm text-current">导入</Text>
+            </Button>
+            <Button variant="outline" size="sm" loading={busy() === "export"} onPress={doExport} accessibilityLabel="导出系统配置">
+              <Text class="text-sm text-current">导出配置</Text>
+            </Button>
+          </View>
           <If when={exportResult()}>
             <View class="gap-1 border-t border-border pt-3">
               <Text class="text-xs font-medium text-muted-foreground">
@@ -1209,6 +1227,27 @@ function SystemOpsPanel() {
   const refreshTick = signal(0);
   const doctor = resource(refreshTick, async (_tick, { signal: abort }) => fetchSystemDoctor(abort));
   const scheduler = resource(refreshTick, async (_tick, { signal: abort }) => fetchSchedulerStatus(abort));
+  const notifyChannels = resource(refreshTick, async (_tick, { signal: abort }) => {
+    try {
+      return await fetchNotifyChannels(abort);
+    } catch {
+      return null;
+    }
+  });
+  const doctorView = (check: { id: string; status: string; message?: string | null }) => {
+    if (check.id === "notifications") {
+      const rows = notifyChannels()?.channels ?? [];
+      if (rows.length > 0) {
+        const configured = rows.filter((item) => item.configured).length;
+        return {
+          tone: (configured > 0 ? "success" : "warning") as BadgeVariant,
+          label: configured > 0 ? "正常" : "警告",
+          message: `已配置 ${configured}/${rows.length} 个通知渠道`,
+        };
+      }
+    }
+    return doctorRow(check);
+  };
   const running = signal(false);
   const runResult = signal<SchedulerRunResult | null>(null);
   const runError = signal("");
@@ -1267,9 +1306,9 @@ function SystemOpsPanel() {
           <Each of={doctor()!.checks ?? []} key={(check) => check.id}>
             {(check) => (
               <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
-                <Badge variant={doctorRow(check()).tone}>{doctorRow(check()).label}</Badge>
+                <Badge variant={doctorView(check()).tone}>{doctorView(check()).label}</Badge>
                 <Text class="w-[104px] text-xs font-medium text-foreground">{doctorCheckLabel(check().id)}</Text>
-                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">{doctorRow(check()).message}</Text>
+                <Text class="min-w-[200px] flex-1 text-xs text-muted-foreground">{doctorView(check()).message}</Text>
               </View>
             )}
           </Each>
@@ -1384,7 +1423,7 @@ function AppearancePanel() {
         badge={<Badge variant="secondary">本机偏好</Badge>}
       />
       <View class="gap-4 rounded-(--radius-md) border border-border bg-card p-4">
-        <Field class="max-w-[360px]">
+        <Field class="w-full">
           <FieldLabel>
             <Text>外观</Text>
           </FieldLabel>
@@ -1399,18 +1438,12 @@ function AppearancePanel() {
             accessibilityLabel="外观"
           />
           <FieldDescription>
-            当前：{APPEARANCE_LABEL[appearance()]}。跟随系统会响应操作系统的浅色/深色切换。
+            当前：{APPEARANCE_LABEL[appearance()]}。跟随系统时，界面会随操作系统的浅色/深色自动切换。
           </FieldDescription>
         </Field>
 
       </View>
 
-      <Alert variant="default" icon="info" role="none">
-        <AlertTitle>跟随系统</AlertTitle>
-        <AlertDescription>
-          外观选择跟随系统时会响应操作系统的浅色/深色切换；其余选项仅影响本应用。
-        </AlertDescription>
-      </Alert>
     </View>
   );
 }
@@ -1614,10 +1647,10 @@ function NotificationsPanel() {
           </Empty>
         </If>
         <If when={rows().length > 0 && configuredCount() === 0}>
-          <Alert variant="info" icon="info" role="none">
+          <Alert variant="warning" icon="info" role="none">
             <AlertTitle>尚未配置任何通知渠道</AlertTitle>
             <AlertDescription>
-              请在服务端配置文件中填写渠道凭据（例如邮箱 SMTP 或机器人 Webhook），重启后回到此处刷新即可发送测试通知。
+              请在服务端配置文件中填写渠道凭据（如 SMTP、机器人 Webhook），重启后刷新即可测试。
             </AlertDescription>
           </Alert>
         </If>
@@ -1635,9 +1668,6 @@ function NotificationsPanel() {
                         {item().configured ? "已配置" : "未配置"}
                       </Badge>
                     </View>
-                    <If when={!item().configured}>
-                      <Text class="text-xs text-muted-foreground">需在服务端配置该渠道凭据后可用。</Text>
-                    </If>
                   </View>
                   <Button
                     variant="outline"
@@ -1671,9 +1701,27 @@ function providerDisplayName(value: string | null | undefined): string {
     ollama: "Ollama",
     deepseek: "DeepSeek",
     qwen: "通义千问",
+    dashscope: "通义千问 DashScope",
     moonshot: "Moonshot",
     local_cli: "本地 CLI",
     custom: "自定义",
+    aihubmix: "AiHubMix",
+    bedrock: "Amazon Bedrock",
+    openrouter: "OpenRouter",
+    azure: "Azure OpenAI",
+    azure_openai: "Azure OpenAI",
+    groq: "Groq",
+    mistral: "Mistral",
+    xai: "xAI",
+    siliconflow: "硅基流动",
+    zhipu: "智谱",
+    minimax: "MiniMax",
+    stepfun: "阶跃星辰",
+    volcengine: "火山引擎",
+    vertex: "Google Vertex",
+    modelflare: "ModelFlare",
+    anspire: "Anspire",
+    requesty: "Requesty",
   };
   return map[raw.toLowerCase()] ?? raw;
 }
@@ -2138,6 +2186,7 @@ function LegacyImportPanel() {
             disabled={!scanResult() || scanning() || applying()}
             accessibilityLabel="校验旧数据导入"
           >
+            <Icon icon={ShieldCheck} size={16} class="text-current" />
             <Text class="text-sm text-current">校验</Text>
           </Button>
           <Button
@@ -2336,6 +2385,7 @@ function ServerConnectionPanel() {
     kind: "idle",
     text: "",
   });
+  const guideOpen = signal<string[]>([]);
 
   const displayBase = () => resolution().base || "当前站点同源";
   const sourceLabel = () => serverSourceLabel(resolution().source);
@@ -2433,11 +2483,16 @@ function ServerConnectionPanel() {
       return;
     }
     inputError.set("");
+    const unreachable = testState().kind === "error";
     try {
       const saved = setServerOverride(checked.value);
       draft.set(saved);
       testState.set({ kind: "idle", text: "" });
-      toast("服务器地址已保存", { kind: "success" });
+      if (unreachable) {
+        toast("服务器地址已保存", { kind: "warning", description: "当前地址暂时无法连接，请确认服务端已启动" });
+      } else {
+        toast("服务器地址已保存", { kind: "success" });
+      }
     } catch (err) {
       inputError.set(errorMessage(err));
     }
@@ -2466,18 +2521,20 @@ function ServerConnectionPanel() {
             <Text class="text-sm font-medium text-foreground">当前生效地址</Text>
             <Text class="font-mono text-sm text-foreground">{displayBase()}</Text>
           </View>
-          <Badge
-            variant={
-              resolution().source === "custom" || resolution().source === "embedded"
-                ? "info"
-                : "secondary"
-            }
-          >
-            {`来源：${sourceLabel()}`}
-          </Badge>
+          <If when={sourceLabel() !== displayBase()}>
+            <Badge
+              variant={
+                resolution().source === "custom" || resolution().source === "embedded"
+                  ? "info"
+                  : "secondary"
+              }
+            >
+              {`来源：${sourceLabel()}`}
+            </Badge>
+          </If>
         </View>
         <Text class="text-xs text-muted-foreground">
-          优先级：自定义地址 → 内嵌服务端（桌面） → 应用启动参数 → 环境变量 DSA_API_BASE → Web 同源地址 → 默认本机地址。
+          桌面端默认使用内嵌服务端；保存自定义地址后优先使用自定义地址。
         </Text>
       </View>
 
@@ -2590,13 +2647,21 @@ function ServerConnectionPanel() {
               autoComplete="url"
             />
             <FieldDescription>
-              必须以 http:// 或 https:// 开头；Web 版可留空使用当前站点同源地址，末尾多余斜杠会自动去除。
+              以 http:// 或 https:// 开头；留空使用当前站点同源地址，末尾斜杠会自动去除。
             </FieldDescription>
           </Field>
           <If when={inputError()}>
             <Text class="text-xs text-destructive" role="alert">{inputError()}</Text>
           </If>
           <View class="flex-row flex-wrap items-center gap-2">
+            <Button
+              variant="ghost"
+              onPress={restore}
+              accessibilityLabel="恢复默认服务器地址"
+            >
+              <Text class="text-sm text-current">恢复默认</Text>
+            </Button>
+            <View class="flex-1" />
             <Button
               variant="outline"
               onPress={runTest}
@@ -2608,13 +2673,6 @@ function ServerConnectionPanel() {
             </Button>
             <Button onPress={save} accessibilityLabel="保存服务器地址">
               <Text class="text-sm text-current">保存</Text>
-            </Button>
-            <Button
-              variant="ghost"
-              onPress={restore}
-              accessibilityLabel="恢复默认服务器地址"
-            >
-              <Text class="text-sm text-current">恢复默认</Text>
             </Button>
           </View>
           <If when={testState().kind === "ok"}>
@@ -2638,25 +2696,34 @@ function ServerConnectionPanel() {
         </View>
       </View>
 
-      <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
-        <Text class="text-sm font-medium text-foreground">如何启动服务端</Text>
-        <Text class="text-sm text-muted-foreground">
-          桌面客户端默认自动启动内嵌服务端，通常无需手动安装；仅在连接远程服务端或内嵌启动失败时参考以下方式：
-        </Text>
-        <Text class="text-sm text-muted-foreground">
-          本机手动运行：使用 Docker 启动服务端（默认监听 8000 端口）：
-        </Text>
-        <View class="rounded-(--radius-sm) bg-muted px-3 py-2">
-          <Text class="font-mono text-xs text-foreground">
-            docker run --rm -p 8000:8000 ghcr.io/bijinfeng/daily-stock-analysis:latest
-          </Text>
-        </View>
-        <Text class="text-sm text-muted-foreground">
-          也可以从 Release 下载 dsa-server 包，解压后直接运行，默认使用 8000 端口。
-        </Text>
-        <Text class="text-sm text-muted-foreground">
-          如果服务端运行在其他机器上，请在上方填写远程服务端地址，例如 http://192.168.1.10:8000。
-        </Text>
+      <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
+        <Text class="text-sm font-medium text-foreground">首次部署？</Text>
+        <Accordion value={guideOpen()} onChange={({ value }) => guideOpen.set(value)}>
+          <AccordionItem value="server-guide">
+            <AccordionTrigger>如何启动服务端</AccordionTrigger>
+            <AccordionPanel>
+              <View class="gap-3">
+                <Text class="text-sm text-muted-foreground">
+                  桌面客户端默认自动启动内嵌服务端，通常无需手动安装；仅在连接远程服务端或内嵌启动失败时参考以下方式：
+                </Text>
+                <Text class="text-sm text-muted-foreground">
+                  本机手动运行：使用 Docker 启动服务端（默认监听 8000 端口）：
+                </Text>
+                <View class="rounded-(--radius-sm) bg-muted px-3 py-2">
+                  <Text class="font-mono text-xs text-foreground">
+                    docker run --rm -p 8000:8000 ghcr.io/bijinfeng/daily-stock-analysis:latest
+                  </Text>
+                </View>
+                <Text class="text-sm text-muted-foreground">
+                  也可以从 Release 下载 dsa-server 包，解压后直接运行，默认使用 8000 端口。
+                </Text>
+                <Text class="text-sm text-muted-foreground">
+                  如果服务端运行在其他机器上，请在上方填写远程服务端地址，例如 http://192.168.1.10:8000。
+                </Text>
+              </View>
+            </AccordionPanel>
+          </AccordionItem>
+        </Accordion>
       </View>
     </View>
   );
@@ -2866,7 +2933,6 @@ function AboutPanel() {
         <View class="flex-row flex-wrap items-center justify-between gap-2">
           <View class="min-w-[180px] flex-1 gap-0.5">
             <Text class="text-sm font-semibold text-foreground">软件更新</Text>
-            <Text class="text-xs text-muted-foreground">当前版本 v{version()}</Text>
           </View>
           <Button
             variant="outline"
@@ -2888,9 +2954,6 @@ function AboutPanel() {
           </Text>
         </View>
 
-        <If when={phase() === "idle"}>
-          <Text class="text-xs text-muted-foreground">点击“检查更新”查看是否有新版本。</Text>
-        </If>
 
         <If when={phase() === "checking"}>
           <View class="flex-row items-center gap-2" accessibilityLiveRegion="polite">
@@ -3080,19 +3143,6 @@ const SECTION_GROUPS: { title: string; items: SectionItem[] }[] = [
 
 const ALL_SECTIONS: SectionItem[] = SECTION_GROUPS.flatMap((group) => group.items);
 
-const SECTION_DESCRIPTION: Record<SettingsSection, string> = {
-  overview: "服务运行状态与登录保护设置。",
-  plugins: "查看各功能模块的运行状态与依赖关系。",
-  "system-config": "查看并编辑系统配置，支持校验、保存、导出与导入。",
-  "system-ops": "查看自检诊断与定时调度状态，并手动触发一次分析。",
-  appearance: "外观偏好保存在本机，并立即应用到整个工作台。",
-  server: "配置客户端连接的服务端地址并测试连通性。",
-  notifications: "查看已配置的通知渠道并发送测试通知。",
-  integrations: "查看 LLM 服务状态、可用模型与行情数据源。",
-  "legacy-import": "从旧版 Python 工作区导入自选股票与设置；策略与登录凭据仅检测、不会导入。",
-  about: "应用信息与版本。",
-};
-
 const SECTION_OPTIONS: SelectItem[] = ALL_SECTIONS.map((item) => ({
   value: item.id,
   title: item.label,
@@ -3141,10 +3191,12 @@ function SectionPanel(props: { section: SettingsSection }) {
 }
 
 const requestedSection = signal<SettingsSection>("overview");
+const requestedRevision = signal(0);
 
 /** Lets the shell open a specific settings tab (e.g. 插件中心 → 插件中心). */
 export function openSettingsSection(next: SettingsSection) {
   requestedSection.set(next);
+  requestedRevision.set(requestedRevision() + 1);
 }
 
 export function SettingsPage() {
@@ -3152,20 +3204,26 @@ export function SettingsPage() {
   requestedSection.set("overview");
   const section = signal<SettingsSection>(initialSection);
   const narrow = () => windowSize().width < NARROW_WIDTH;
+  let seenRevision = requestedRevision();
+  effect(() => {
+    const revision = requestedRevision();
+    if (revision === seenRevision) return;
+    seenRevision = revision;
+    const next = requestedSection();
+    requestedSection.set("overview");
+    section.set(next);
+  });
 
   return (
     <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
       <PageHeader
         title="系统设置"
-        description={SECTION_DESCRIPTION[section()]}
       />
 
       <If when={narrow()}>
         <View class="w-full gap-4">
-          <Field class="max-w-[280px]">
-            <FieldLabel>
-              <Text>设置分组</Text>
-            </FieldLabel>
+          <Field class="w-full max-w-[320px]">
+            <Text class="text-xs font-medium text-muted-foreground">设置分组</Text>
             <Select
               items={SECTION_OPTIONS}
               value={section()}

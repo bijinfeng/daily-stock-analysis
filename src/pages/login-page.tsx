@@ -69,7 +69,6 @@ function PanelHeader(props: { title: string; icon: string; tone?: "default" | "s
         <Text class="truncate text-base font-semibold text-foreground" role="header" accessibilityLevel={2}>
           {props.title}
         </Text>
-        <Text class="truncate text-xs text-muted-foreground">股票智能分析</Text>
       </View>
     </View>
   );
@@ -101,21 +100,24 @@ function PasswordInput(props: {
   autoComplete: AutoComplete;
 }) {
   return (
-    <InputGroup>
-      <Input
-        value={props.value}
-        onChange={({ value }) => props.onChange(value)}
-        onSubmit={props.onSubmit}
-        placeholder={props.placeholder}
-        accessibilityLabel={props.accessibilityLabel}
-        masked={true}
-        autoComplete={props.autoComplete}
-        maxLength={256}
-      />
-      <InputGroupAddon align="inlineEnd">
-        <InputGroupPasswordToggle accessibilityLabel="显示或隐藏密码" />
-      </InputGroupAddon>
-    </InputGroup>
+    <View class="rounded-(--radius-md) focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring">
+      <InputGroup>
+        <Input
+          value={props.value}
+          onChange={({ value }) => props.onChange(value)}
+          onSubmit={props.onSubmit}
+          placeholder={props.placeholder}
+          accessibilityLabel={props.accessibilityLabel}
+          masked={true}
+          autoComplete={props.autoComplete}
+          maxLength={256}
+          class="focus-visible:outline-0 focus-within:outline-0"
+        />
+        <InputGroupAddon align="inlineEnd">
+          <InputGroupPasswordToggle accessibilityLabel="显示或隐藏密码" />
+        </InputGroupAddon>
+      </InputGroup>
+    </View>
   );
 }
 
@@ -264,7 +266,8 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
       if (isServiceUnavailable(error)) {
         loginDisabled.set(true);
       }
-      loginError.set(errorMessage(error));
+      const message = errorMessage(error);
+      loginError.set(/密码错误|密码不正确|invalid password|incorrect password/i.test(message) ? "密码不正确，请重试" : message);
     } finally {
       submitting.set(false);
     }
@@ -281,7 +284,7 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
       setupPasswordError.set("请输入要设置的管理员密码");
       invalid = true;
     } else if (value.length < PASSWORD_MIN_LENGTH) {
-      setupPasswordError.set(`密码至少 ${PASSWORD_MIN_LENGTH} 位`);
+      setupPasswordError.set(`密码长度不足，至少需要 ${PASSWORD_MIN_LENGTH} 位`);
       invalid = true;
     }
     if (!confirm) {
@@ -348,7 +351,7 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
             </View>
             <View class="min-w-0 flex-1 gap-0.5">
               <Text class="truncate text-xl font-semibold text-foreground" role="header" accessibilityLevel={1}>
-                {settingPassword() ? "设置管理员密码" : "登录"}
+                {settingPassword() ? "首次设置" : "登录"}
               </Text>
               <Text class="truncate text-sm text-muted-foreground">
                 {settingPassword() ? "首次使用，请先设置管理员密码" : "登录以进入工作台"}
@@ -385,7 +388,7 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
 
               <If when={status()!.authEnabled && !status()!.loggedIn && !status()!.passwordSet}>
                 <View class="gap-4">
-                  <PanelHeader title="设置管理员密码" icon={KeyRound} tone="warning" />
+                  <PanelHeader title="创建管理员密码" icon={KeyRound} tone="warning" />
                   <Text class="text-sm leading-5 text-muted-foreground">
                     登录保护已开启但尚未设置管理员密码。请先设置密码并完成登录。
                   </Text>
@@ -403,7 +406,9 @@ export function LoginPage(props: { onEnter?: () => void; onLogout?: () => void }
                       accessibilityLabel="管理员密码"
                       autoComplete="new-password"
                     />
-                    <FieldDescription>密码至少 6 位。</FieldDescription>
+                    <If when={setupPasswordError().length === 0}>
+                      <FieldDescription>密码至少 6 位。</FieldDescription>
+                    </If>
                     <FieldError>{setupPasswordError()}</FieldError>
                   </Field>
                   <Field invalid={setupConfirmError().length > 0}>

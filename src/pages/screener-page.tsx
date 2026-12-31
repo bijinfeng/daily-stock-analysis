@@ -4,6 +4,7 @@ import {
   Bookmark,
   Braces,
   ChartColumn,
+  ChevronDown,
   CircleAlert,
   CircleCheck,
   History,
@@ -358,12 +359,6 @@ function fieldLabel(name: string | null | undefined): string {
   return FIELD_LABEL[name] ?? name;
 }
 
-function rankingModeLabel(mode: string | null | undefined): string {
-  if (!mode || mode === "rule") return "按规则权重排序";
-  if (mode === "llm") return "LLM 智能重排";
-  return mode;
-}
-
 function snapshotSourceLabel(source: string | null | undefined): string {
   const map: Record<string, string> = {
     request: "调用方快照",
@@ -708,11 +703,16 @@ function StrategyCatalog(props: {
 function CheckRow(props: { check: ScreeningCheckItem }) {
   const check = () => props.check;
   const status = () => CHECK_STATUS[check().status] ?? { label: check().status, tone: "secondary" as BadgeVariant };
-  const formatValue = (value: unknown): string => {
+  const formatValue = (value: unknown, field?: string): string => {
     if (value === null || value === undefined) return "—";
     if (typeof value === "boolean") return value ? "是" : "否";
     if (Array.isArray(value)) return value.map((item) => String(item)).join("、");
     if (typeof value === "object") return JSON.stringify(value);
+    if (typeof value === "number" && Number.isFinite(value)) {
+      const key = (field ?? "").toLowerCase();
+      if (key.includes("amount") || key.includes("market_cap") || key.includes("total_mv")) return fmtAmount(value);
+      if (Math.abs(value) >= 10000) return value.toLocaleString("en-US");
+    }
     return String(value);
   };
   const note = () => {
@@ -734,10 +734,10 @@ function CheckRow(props: { check: ScreeningCheckItem }) {
         </If>
       </TableCell>
       <TableCell class="w-[112px] flex-none items-end px-2">
-        <Text class="truncate font-mono text-xs tabular-nums text-foreground">{formatValue(check().threshold)}</Text>
+        <Text class="truncate font-mono text-xs tabular-nums text-foreground">{formatValue(check().threshold, check().field)}</Text>
       </TableCell>
       <TableCell class="w-[112px] flex-none items-end px-2">
-        <Text class="truncate font-mono text-xs tabular-nums text-foreground">{formatValue(check().current_value)}</Text>
+        <Text class="truncate font-mono text-xs tabular-nums text-foreground">{formatValue(check().current_value, check().field)}</Text>
       </TableCell>
       <TableCell class="w-[96px] flex-none px-2">
         <Badge variant={status().tone} presentation="dot">{status().label}</Badge>
@@ -1043,10 +1043,10 @@ function ResultSummary(props: { result: ScreeningResult; strategyLabel?: string 
         <StatTile label="过滤后" value={String(result().after_filter_count)} icon={ListFilter} hint="通过硬过滤" />
         <StatTile label="候选结果" value={String(result().picks.length)} icon={ChartColumn} hint="最终输出" tone="success" />
         <StatTile
-          label="排序模式"
-          value={result().llm_ranked ? "LLM 重排" : "规则排序"}
+          label="排序方式"
+          value={result().llm_ranked ? "LLM 重排" : "规则权重"}
           icon={Sparkles}
-          hint={rankingModeLabel(result().ranking_mode)}
+          hint={result().llm_ranked ? "LLM 综合排序" : "按策略因子权重加权"}
         />
       </View>
       <View class="flex-row flex-wrap items-center gap-2">
@@ -1450,15 +1450,20 @@ function HistoryTab(props: {
                 return (
                   <View class={`flex-row items-center gap-2 border-b border-border px-3 py-2 last:border-b-0 ${active() ? "bg-accent" : ""}`}>
                     <View class="min-w-0 flex-1 gap-0.5">
-                      <View class="flex-row flex-wrap items-center gap-1.5">
+                      <View class="flex-row flex-wrap items-center justify-between gap-2">
                         <Text class="truncate text-sm font-medium text-foreground">
                           {strategyName(props.strategies, run().strategy)}
                         </Text>
-                        <Badge variant="secondary">{MARKET_LABEL[run().market] ?? run().market}</Badge>
+                        <Text class="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                          {fmtDateTime(run().created_at)}
+                        </Text>
                       </View>
-                      <Text class="truncate font-mono text-xs text-muted-foreground">
-                        {run().run_id} · {fmtDateTime(run().created_at)}
-                      </Text>
+                      <View class="flex-row flex-wrap items-center gap-1.5">
+                        <Badge variant="secondary">{MARKET_LABEL[run().market] ?? run().market}</Badge>
+                        <Text class="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
+                          {run().run_id}
+                        </Text>
+                      </View>
                     </View>
                     <View class="items-end gap-0.5">
                       <Text class="font-mono text-sm tabular-nums text-foreground">{run().candidate_count}</Text>
@@ -1611,6 +1616,7 @@ function SavedViewsPanel(props: {
   const saving = signal(false);
   const deleting = signal("");
   const pendingDelete = signal<ScreeningSavedView | null>(null);
+  const open = signal(false);
 
   const save = async () => {
     const trimmed = name().trim();
@@ -1655,10 +1661,30 @@ function SavedViewsPanel(props: {
 
   return (
     <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Button
+          variant="ghost"
+          size="sm"
+          onPress={() => open.set(!open())}
+          accessibilityLabel={open() ? "收起保存的视图" : "展开保存的视图"}
+        >
+          <Icon icon={Bookmark} size={14} class="text-current" />
+          <Text class="text-sm text-current">保存的视图</Text>
+          <If when={props.views.length > 0}>
+            <Badge variant="secondary">{props.views.length}</Badge>
+          </If>
+          <Icon icon={ChevronDown} size={14} class={`text-current ${open() ? "rotate-180" : ""}`} />
+        </Button>
+        <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+          视图仅保存策略与参数，载入后需重新运行选股。
+        </Text>
+      </View>
+      <If when={open()}>
+        <View class="gap-2">
       <View class="flex-row flex-wrap items-end gap-2">
         <Field class="min-w-[200px] flex-1">
           <FieldLabel>
-            <Text>保存的视图</Text>
+            <Text>视图名称</Text>
           </FieldLabel>
           <Input
             value={name()}
@@ -1729,7 +1755,8 @@ function SavedViewsPanel(props: {
             )}
           </Each>
         </View>
-        <Text class="text-xs text-muted-foreground">视图仅保存策略与参数，载入后需重新运行选股。</Text>
+      </If>
+        </View>
       </If>
 
       <AlertDialog
@@ -1943,11 +1970,14 @@ export function ScreenerPage() {
         <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
           <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
             <TabsList variant="line" size="sm" accessibilityLabel="智能选股视图">
-              <TabsTrigger value="strategies">策略库</TabsTrigger>
-              <TabsTrigger value="check">硬过滤检查</TabsTrigger>
-              <TabsTrigger value="run">运行选股</TabsTrigger>
-              <TabsTrigger value="history" count={history() ? String(runs().length) : undefined}>
-                历史记录
+              <TabsTrigger value="strategies" class={tab() === "strategies" ? "font-medium text-foreground" : "text-muted-foreground"}>策略库</TabsTrigger>
+              <TabsTrigger value="check" class={tab() === "check" ? "font-medium text-foreground" : "text-muted-foreground"}>硬过滤检查</TabsTrigger>
+              <TabsTrigger value="run" class={tab() === "run" ? "font-medium text-foreground" : "text-muted-foreground"}>运行选股</TabsTrigger>
+              <TabsTrigger value="history" class={tab() === "history" ? "font-medium text-foreground" : "text-muted-foreground"}>
+                <Text class="text-xs">历史记录</Text>
+                <If when={history()}>
+                  <Badge variant="secondary">{runs().length}</Badge>
+                </If>
               </TabsTrigger>
             </TabsList>
             <View class="flex-row items-center gap-2 pb-1">
