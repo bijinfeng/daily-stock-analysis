@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type StubResponse } from "nsh/test";
 import { apiBase, errorMessage } from "./src/api";
 import { fmtDateTime } from "./src/format";
 import { formatUpdateProgress, updateProgressPercent } from "./src/updater";
@@ -10,6 +10,16 @@ import {
   setServerOverride,
   validateServerBase,
 } from "./src/server-config";
+import {
+  embeddedServerError,
+  embeddedServerStatus,
+  embeddedServerSupported,
+  embeddedServerUrl,
+  resetEmbeddedServerState,
+  retryEmbeddedServer,
+  setEmbeddedServerAdapter,
+  startEmbeddedServer,
+} from "./src/embedded-server";
 
 const API = "http://127.0.0.1:8000";
 
@@ -4117,4 +4127,198 @@ test("Round V: saved server address restores before first request", async () => 
   await app.press("role:tab[服务器连接]");
   await app.waitFor("来源：自定义");
   expect(app.texts()).toContain(remote);
+});
+
+
+test("Round W: embedded server starts on desktop, exposes URL and prioritizes custom override", async () => {
+  const embedded = "http://127.0.0.1:54321";
+  const custom = "http://10.0.0.8:9000";
+  try {
+    resetEmbeddedServerState();
+    clearServerOverride();
+    let release: ((value: string) => void) | null = null;
+    setEmbeddedServerAdapter({
+      start: () =>
+        new Promise<string>((resolve) => {
+          release = resolve;
+        }),
+      runningUrl: () => "",
+      stop: () => {},
+    });
+    const pending = startEmbeddedServer({ os: "macos" });
+    expect(embeddedServerStatus()).toBe("starting");
+    expect(embeddedServerSupported("web")).toBe(false);
+    expect(embeddedServerSupported("macos")).toBe(true);
+    release!(`${embedded}/`);
+    await pending;
+    expect(embeddedServerStatus()).toBe("running");
+    expect(embeddedServerUrl()).toBe(embedded);
+    expect(apiBase()).toBe(embedded);
+    expect(errorMessage(new TypeError("Failed to fetch"))).toBe(`无法连接到服务端 ${embedded}`);
+
+    setServerOverride(`${custom}/`);
+    expect(apiBase()).toBe(custom);
+    expect(errorMessage(new TypeError("Failed to fetch"))).toBe(`无法连接到服务端 ${custom}`);
+
+    clearServerOverride();
+    expect(apiBase()).toBe(embedded);
+  } finally {
+    resetEmbeddedServerState();
+    clearServerOverride();
+  }
+});
+
+test("Round W: embedded server failure records Chinese reason and retry recovers", async () => {
+  const embedded = "http://127.0.0.1:54322";
+  try {
+    resetEmbeddedServerState();
+    clearServerOverride();
+    let fail = true;
+    setEmbeddedServerAdapter({
+      start: async () => {
+        if (fail) throw new Error("端口已被占用，无法启动内嵌服务端");
+        return embedded;
+      },
+      runningUrl: () => "",
+      stop: () => {},
+    });
+    await startEmbeddedServer({ os: "linux" }).catch(() => {});
+    expect(embeddedServerStatus()).toBe("failed");
+    expect(embeddedServerError()).toBe("端口已被占用，无法启动内嵌服务端");
+    expect(apiBase()).toBe("http://127.0.0.1:8000");
+
+    fail = false;
+    const url = await retryEmbeddedServer({ os: "linux" });
+    expect(url).toBe(embedded);
+    expect(embeddedServerStatus()).toBe("running");
+    expect(embeddedServerError()).toBe("");
+    expect(apiBase()).toBe(embedded);
+  } finally {
+    resetEmbeddedServerState();
+    clearServerOverride();
+  }
+});
+
+test("Round W: web platform never calls embedded start", async () => {
+  try {
+    resetEmbeddedServerState();
+    clearServerOverride();
+    let calls = 0;
+    setEmbeddedServerAdapter({
+      start: async () => {
+        calls += 1;
+        return "http://127.0.0.1:54323";
+      },
+      runningUrl: () => "",
+      stop: () => {},
+    });
+    const url = await startEmbeddedServer({ os: "web" });
+    expect(url).toBe("");
+    expect(calls).toBe(0);
+    expect(embeddedServerStatus()).toBe("disabled");
+    expect(embeddedServerUrl()).toBe("");
+  } finally {
+    resetEmbeddedServerState();
+    clearServerOverride();
+  }
+});
+
+test("Round W: web platform skips embedded server and keeps same-origin/custom modes", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    platform: "web",
+    network: homeRoutes(),
+  });
+  await app.waitFor("股票智能分析");
+  expect(app.texts().join(" ")).not.toContain("内嵌服务端启动失败");
+  await app.press("label:系统设置");
+  await app.press("role:tab[服务器连接]");
+  await app.waitFor("当前生效地址");
+  await app.waitFor("Web 版使用当前站点同源服务端或下方自定义地址，不支持内嵌服务端。");
+  expect(app.texts().join(" ")).not.toContain("本机内嵌服务端（桌面默认）");
+});
+
+
+function routesForBase(base: string, overrides: Record<string, StubResponse> = {}) {
+  const shifted: Record<string, StubResponse> = {};
+  for (const [key, value] of Object.entries(homeRoutes())) {
+    shifted[key.replaceAll(API, base)] = value as StubResponse;
+  }
+  return { ...shifted, ...overrides };
+}
+
+function embeddedModules(
+  start: (...args: unknown[]) => unknown,
+  runningUrl: () => string = () => "",
+) {
+  return {
+    "dsa-native": {
+      "EmbeddedServer.start": start,
+      "EmbeddedServer.runningUrl": runningUrl,
+      "EmbeddedServer.stop": () => {},
+    },
+  };
+}
+
+test("Round W: desktop app uses embedded URL for first request and settings shows running", async () => {
+  const embedded = "http://127.0.0.1:54324";
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    platform: "macos",
+    network: routesForBase(embedded),
+    modules: embeddedModules(() => embedded, () => embedded),
+  });
+  await app.waitFor("今日概览");
+  await app.waitFor("连接正常");
+  expect(app.texts().join(" ")).not.toContain("无法连接到服务端");
+  await app.press("label:系统设置");
+  await app.press("role:tab[服务器连接]");
+  await app.waitFor("当前生效地址");
+  await app.waitFor("来源：内嵌服务端");
+  await app.waitFor(`运行中 ${embedded}`);
+});
+
+test("Round W: embedded startup failure shows reason, retry button and settings error", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    platform: "macos",
+    network: homeRoutes(),
+    modules: embeddedModules(() => {
+      throw new Error("内嵌服务端可执行文件缺失");
+    }),
+  });
+  await app.waitFor("内嵌服务端启动失败：内嵌服务端可执行文件缺失");
+  expect(app.texts()).toContain("服务版本 未连接");
+  await app.press("label:配置服务器地址");
+  await app.waitFor("当前生效地址");
+  await app.waitFor("启动失败：内嵌服务端可执行文件缺失");
+  await app.waitFor("重试内嵌服务端");
+  await app.waitFor("切回本机内嵌");
+});
+
+test("Round W: custom saved address wins over running embedded server and can switch back", async () => {
+  const embedded = "http://127.0.0.1:54325";
+  const custom = "http://192.168.1.50:8000";
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    platform: "macos",
+    storage: { [SERVER_BASE_KEY]: custom },
+    network: { ...routesForBase(custom), ...routesForBase(embedded) },
+    modules: embeddedModules(() => embedded, () => embedded),
+  });
+  await app.waitFor("今日概览");
+  await app.press("label:系统设置");
+  await app.press("role:tab[服务器连接]");
+  await app.waitFor("当前生效地址");
+  await app.waitFor("来源：自定义");
+  await app.waitFor(`运行中 ${embedded}`);
+  await app.waitFor("当前使用");
+  await app.press("label:切回本机内嵌");
+  await app.waitFor("来源：内嵌服务端");
+  await app.waitUntil(() => !(SERVER_BASE_KEY in app.storage()));
+  expect(app.texts()).toContain(embedded);
 });

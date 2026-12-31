@@ -1,6 +1,6 @@
 import { Text, View, effect, mount, resource, signal } from "nsh";
 import { Head } from "nsh/web";
-import { Toaster, setTranslator, toast } from "nsh-ui";
+import { Progress, Toaster, setTranslator, toast } from "nsh-ui";
 import { NotFoundPage, Shell, PlaceholderPage } from "./src/chrome";
 import { HomePage } from "./src/workspace";
 import { DataPage } from "./src/data-page";
@@ -16,7 +16,13 @@ import { SignalsPage } from "./src/pages/signals-page";
 import { UsagePage } from "./src/pages/usage-page";
 import { initRouter, navigate, route, unknownRoute } from "./src/router";
 import { restorePreferences } from "./src/store";
-import { restoreServerConfig } from "./src/server-config";
+import { getServerOverride, restoreServerConfig } from "./src/server-config";
+import {
+  embeddedServerReadyTick,
+  embeddedServerStatus,
+  embeddedServerSupported,
+  startEmbeddedServer,
+} from "./src/embedded-server";
 import { fetchAuthStatus, errorMessage, logout } from "./src/api";
 import type { RouteId } from "./src/routes";
 import { checkForUpdate as checkAppUpdate, setDiscoveredUpdate } from "./src/updater";
@@ -65,6 +71,15 @@ function App() {
           .catch(() => {});
       })
       .catch(() => {});
+  });
+
+  let embeddedReadySeen = embeddedServerReadyTick();
+  effect(() => {
+    const tick = embeddedServerReadyTick();
+    if (tick === embeddedReadySeen) return;
+    embeddedReadySeen = tick;
+    authTick.set(authTick() + 1);
+    dataRefreshTick.set(dataRefreshTick() + 1);
   });
 
   const authPending = () => auth.loading() && auth() === undefined;
@@ -196,9 +211,51 @@ const TRANSLATIONS: Record<string, string> = {
 };
 setTranslator((key) => TRANSLATIONS[String(key)] ?? null);
 
+function StartupScreen() {
+  return (
+    <View class="flex-1 items-center justify-center gap-4 bg-background p-6">
+      <Head title="启动中 · 股票智能分析" />
+      <View class="w-full max-w-sm items-center gap-3 rounded-(--radius-lg) border border-border bg-card p-6">
+        <Progress indeterminate trackClass="w-40" accessibilityLabel="内嵌服务端启动中" />
+        <Text class="text-base font-medium text-foreground">内嵌服务端启动中…</Text>
+        <Text class="text-center text-sm text-muted-foreground">
+          正在准备本机服务端，首次启动可能需要几秒钟。
+        </Text>
+      </View>
+      <Toaster class="max-w-sm self-end" offset={{ top: 56, right: 16, bottom: null }} />
+    </View>
+  );
+}
+
+function Root() {
+  const blocking = () =>
+    embeddedServerStatus() === "starting" &&
+    getServerOverride() === null &&
+    embeddedServerSupported();
+  const ready = signal(!blocking());
+  effect(() => {
+    if (!ready() && !blocking()) ready.set(true);
+  });
+  return (
+    <View class="flex-1">
+      <If when={!ready()}>
+        <StartupScreen />
+      </If>
+      <If when={ready()}>
+        <App />
+      </If>
+    </View>
+  );
+}
+
 initRouter();
 restorePreferences();
-restoreServerConfig().then(
-  () => mount(App),
-  () => mount(App),
-);
+restoreServerConfig()
+  .then(() => {
+    void startEmbeddedServer().catch(() => {});
+    mount(Root);
+  })
+  .catch(() => {
+    void startEmbeddedServer().catch(() => {});
+    mount(Root);
+  });

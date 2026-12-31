@@ -1,9 +1,10 @@
 import { Storage, host, signal } from "nsh";
+import { embeddedServerStatus, embeddedServerUrl } from "./embedded-server";
 
 export const SERVER_BASE_KEY = "dsa.server-base.v1";
 const DEFAULT_API_BASE = "http://127.0.0.1:8000";
 
-export type ServerBaseSource = "custom" | "host" | "env" | "same-origin" | "default";
+export type ServerBaseSource = "custom" | "embedded" | "host" | "env" | "same-origin" | "default";
 
 export interface ServerBaseResolution {
   base: string;
@@ -62,10 +63,16 @@ function isHttpUrl(url: string | undefined | null): boolean {
   }
 }
 
-/** User override → host.params.apiBase → DSA_API_BASE → same-origin web → local sidecar. */
+/** User override → embedded server → host.params.apiBase → DSA_API_BASE → same-origin web → local sidecar. */
 export function resolveServerBase(): ServerBaseResolution {
   const override = overrideSignal();
   if (override !== null) return { base: override, source: "custom" };
+
+  const embeddedStatus = embeddedServerStatus();
+  const embeddedUrl = embeddedServerUrl();
+  if (embeddedStatus === "running" && embeddedUrl) {
+    return { base: normalizeServerBase(embeddedUrl), source: "embedded" };
+  }
 
   const fromHost = host.available() ? host.params.apiBase : undefined;
   if (fromHost) return { base: normalizeServerBase(String(fromHost)), source: "host" };
@@ -97,6 +104,8 @@ export function serverSourceLabel(source: ServerBaseSource): string {
   switch (source) {
     case "custom":
       return "自定义";
+    case "embedded":
+      return "内嵌服务端";
     case "host":
     case "env":
       return "环境变量";

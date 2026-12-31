@@ -125,6 +125,13 @@ import {
   setServerOverride,
   validateServerBase,
 } from "../server-config";
+import {
+  embeddedServerError,
+  embeddedServerStatus,
+  embeddedServerSupported,
+  embeddedServerUrl,
+  retryEmbeddedServer,
+} from "../embedded-server";
 
 type SettingsSection =
   | "overview"
@@ -2318,7 +2325,12 @@ function ServerConnectionPanel() {
     revision();
     return resolveServerBase();
   };
-  const draft = signal(getServerOverride() ?? resolution().base);
+  const defaultDraft = () => {
+    const override = getServerOverride();
+    if (override !== null) return override;
+    return resolution().source === "embedded" ? "" : resolution().base;
+  };
+  const draft = signal(defaultDraft());
   const inputError = signal("");
   const testState = signal<{ kind: "idle" | "testing" | "ok" | "error"; text: string }>({
     kind: "idle",
@@ -2327,6 +2339,24 @@ function ServerConnectionPanel() {
 
   const displayBase = () => resolution().base || "当前站点同源";
   const sourceLabel = () => serverSourceLabel(resolution().source);
+  const desktop = () => embeddedServerSupported();
+  const customActive = () => getServerOverride() !== null;
+  const embeddedRunning = () => desktop() && embeddedServerStatus() === "running";
+  const embeddedStarting = () => desktop() && embeddedServerStatus() === "starting";
+  const embeddedFailed = () => desktop() && embeddedServerStatus() === "failed";
+  const startEmbedded = () => {
+    void retryEmbeddedServer().catch(() => {});
+  };
+  const switchToEmbedded = () => {
+    clearServerOverride();
+    inputError.set("");
+    testState.set({ kind: "idle", text: "" });
+    draft.set("");
+    if (desktop() && embeddedServerStatus() !== "running") {
+      startEmbedded();
+    }
+    toast("已切回本机内嵌服务端", { kind: "success" });
+  };
 
   const runTest = async () => {
     const checked = validateServerBase(draft());
@@ -2417,7 +2447,7 @@ function ServerConnectionPanel() {
     clearServerOverride();
     inputError.set("");
     testState.set({ kind: "idle", text: "" });
-    draft.set(resolveServerBase().base);
+    draft.set(defaultDraft());
     toast("已恢复默认服务器地址", { kind: "success" });
   };
 
@@ -2427,7 +2457,7 @@ function ServerConnectionPanel() {
     <View class="gap-4">
       <SectionHeading
         title="服务器连接"
-        description="配置客户端连接的服务端地址，并测试连通性。"
+        description="选择服务模式，配置客户端连接的服务端地址并测试连通性。"
       />
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
@@ -2436,83 +2466,185 @@ function ServerConnectionPanel() {
             <Text class="text-sm font-medium text-foreground">当前生效地址</Text>
             <Text class="font-mono text-sm text-foreground">{displayBase()}</Text>
           </View>
-          <Badge variant={resolution().source === "custom" ? "info" : "secondary"}>
+          <Badge
+            variant={
+              resolution().source === "custom" || resolution().source === "embedded"
+                ? "info"
+                : "secondary"
+            }
+          >
             {`来源：${sourceLabel()}`}
           </Badge>
         </View>
         <Text class="text-xs text-muted-foreground">
-          优先级：自定义地址 → 应用启动参数 → 环境变量 DSA_API_BASE → Web 同源地址 → 默认本机地址。
+          优先级：自定义地址 → 内嵌服务端（桌面） → 应用启动参数 → 环境变量 DSA_API_BASE → Web 同源地址 → 默认本机地址。
         </Text>
       </View>
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
-        <Field>
-          <FieldLabel>
-            <Text>服务端地址</Text>
-          </FieldLabel>
-          <Input
-            value={draft()}
-            onChange={({ value }) => {
-              draft.set(value);
-              if (inputError()) inputError.set("");
-              if (testState().kind !== "idle") testState.set({ kind: "idle", text: "" });
-            }}
-            placeholder="http://127.0.0.1:8000 或 http://192.168.1.10:8000"
-            accessibilityLabel="服务端地址"
-            autoComplete="url"
-          />
-          <FieldDescription>
-            必须以 http:// 或 https:// 开头；Web 版可留空使用当前站点同源地址，末尾多余斜杠会自动去除。
-          </FieldDescription>
-        </Field>
-        <If when={inputError()}>
-          <Text class="text-xs text-destructive" role="alert">{inputError()}</Text>
-        </If>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            onPress={runTest}
-            disabled={testing()}
-            accessibilityLabel="测试连接"
-          >
-            <Icon icon={RefreshCw} size={14} class="text-current" />
-            <Text class="text-sm text-current">{testing() ? "测试中…" : "测试连接"}</Text>
-          </Button>
-          <Button onPress={save} accessibilityLabel="保存服务器地址">
-            <Text class="text-sm text-current">保存</Text>
-          </Button>
-          <Button
-            variant="ghost"
-            onPress={restore}
-            accessibilityLabel="恢复默认服务器地址"
-          >
-            <Text class="text-sm text-current">恢复默认</Text>
-          </Button>
-        </View>
-        <If when={testState().kind === "ok"}>
-          <Alert variant="success" icon="circle-check">
-            <AlertTitle>连接成功</AlertTitle>
-            <AlertDescription>{testState().text}</AlertDescription>
-          </Alert>
-        </If>
-        <If when={testState().kind === "error"}>
-          <Alert variant="destructive" icon="triangle-alert" role="alert">
-            <AlertTitle>连接失败</AlertTitle>
-            <AlertDescription>{testState().text}</AlertDescription>
-          </Alert>
-        </If>
-        <If when={testState().kind === "testing"}>
-          <View class="flex-row items-center gap-2">
-            <Progress indeterminate trackClass="w-32" accessibilityLabel="正在测试连接" />
-            <Text class="text-xs text-muted-foreground">{testState().text}</Text>
+        <Text class="text-sm font-medium text-foreground">服务模式</Text>
+        <If when={desktop()}>
+          <View class="gap-3 rounded-(--radius-sm) border border-border p-3">
+            <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <View class="gap-1">
+                <Text class="text-sm font-medium text-foreground">本机内嵌服务端（桌面默认）</Text>
+                <If when={embeddedRunning()}>
+                  <Text class="font-mono text-xs text-foreground">{`运行中 ${embeddedServerUrl()}`}</Text>
+                </If>
+                <If when={embeddedStarting()}>
+                  <Text class="text-xs text-muted-foreground">启动中…</Text>
+                </If>
+                <If when={embeddedFailed()}>
+                  <Text class="text-xs text-destructive" role="alert">
+                    {`启动失败：${embeddedServerError()}`}
+                  </Text>
+                </If>
+                <If when={!embeddedRunning() && !embeddedStarting() && !embeddedFailed()}>
+                  <Text class="text-xs text-muted-foreground">尚未启动</Text>
+                </If>
+              </View>
+              <Badge
+                variant={
+                  embeddedRunning()
+                    ? "success"
+                    : embeddedFailed()
+                      ? "destructive"
+                      : embeddedStarting()
+                        ? "info"
+                        : "secondary"
+                }
+                presentation="dot"
+              >
+                {embeddedRunning()
+                  ? "运行中"
+                  : embeddedFailed()
+                    ? "启动失败"
+                    : embeddedStarting()
+                      ? "启动中"
+                      : "未启动"}
+              </Badge>
+            </View>
+            <Text class="text-xs text-muted-foreground">
+              桌面客户端默认自动启动内嵌服务端，无需手动运行 dsa-server；保存自定义地址后优先使用远程服务端。
+            </Text>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <If when={embeddedFailed()}>
+                <Button
+                  variant="outline"
+                  onPress={startEmbedded}
+                  accessibilityLabel="重试内嵌服务端"
+                >
+                  <Icon icon={RefreshCw} size={14} class="text-current" />
+                  <Text class="text-sm text-current">重试启动</Text>
+                </Button>
+              </If>
+              <If when={!embeddedRunning() && !embeddedStarting() && !embeddedFailed()}>
+                <Button
+                  variant="outline"
+                  onPress={startEmbedded}
+                  accessibilityLabel="启动内嵌服务端"
+                >
+                  <Text class="text-sm text-current">启动内嵌服务端</Text>
+                </Button>
+              </If>
+              <Button
+                variant={customActive() ? "default" : "outline"}
+                onPress={switchToEmbedded}
+                disabled={!customActive() && !embeddedFailed()}
+                accessibilityLabel="切回本机内嵌"
+              >
+                <Text class="text-sm text-current">切回本机内嵌</Text>
+              </Button>
+            </View>
           </View>
         </If>
+        <If when={!desktop()}>
+          <View class="gap-1 rounded-(--radius-sm) border border-border p-3">
+            <Text class="text-sm font-medium text-foreground">当前站点同源</Text>
+            <Text class="text-xs text-muted-foreground">
+              Web 版使用当前站点同源服务端或下方自定义地址，不支持内嵌服务端。
+            </Text>
+          </View>
+        </If>
+
+        <View class="gap-3 rounded-(--radius-sm) border border-border p-3">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-sm font-medium text-foreground">自定义服务器地址</Text>
+            <Badge variant={customActive() ? "info" : "secondary"}>
+              {customActive() ? "当前使用" : "未启用"}
+            </Badge>
+          </View>
+          <Field>
+            <FieldLabel>
+              <Text>服务端地址</Text>
+            </FieldLabel>
+            <Input
+              value={draft()}
+              onChange={({ value }) => {
+                draft.set(value);
+                if (inputError()) inputError.set("");
+                if (testState().kind !== "idle") testState.set({ kind: "idle", text: "" });
+              }}
+              placeholder="http://127.0.0.1:8000 或 http://192.168.1.10:8000"
+              accessibilityLabel="服务端地址"
+              autoComplete="url"
+            />
+            <FieldDescription>
+              必须以 http:// 或 https:// 开头；Web 版可留空使用当前站点同源地址，末尾多余斜杠会自动去除。
+            </FieldDescription>
+          </Field>
+          <If when={inputError()}>
+            <Text class="text-xs text-destructive" role="alert">{inputError()}</Text>
+          </If>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              onPress={runTest}
+              disabled={testing()}
+              accessibilityLabel="测试连接"
+            >
+              <Icon icon={RefreshCw} size={14} class="text-current" />
+              <Text class="text-sm text-current">{testing() ? "测试中…" : "测试连接"}</Text>
+            </Button>
+            <Button onPress={save} accessibilityLabel="保存服务器地址">
+              <Text class="text-sm text-current">保存</Text>
+            </Button>
+            <Button
+              variant="ghost"
+              onPress={restore}
+              accessibilityLabel="恢复默认服务器地址"
+            >
+              <Text class="text-sm text-current">恢复默认</Text>
+            </Button>
+          </View>
+          <If when={testState().kind === "ok"}>
+            <Alert variant="success" icon="circle-check">
+              <AlertTitle>连接成功</AlertTitle>
+              <AlertDescription>{testState().text}</AlertDescription>
+            </Alert>
+          </If>
+          <If when={testState().kind === "error"}>
+            <Alert variant="destructive" icon="triangle-alert" role="alert">
+              <AlertTitle>连接失败</AlertTitle>
+              <AlertDescription>{testState().text}</AlertDescription>
+            </Alert>
+          </If>
+          <If when={testState().kind === "testing"}>
+            <View class="flex-row items-center gap-2">
+              <Progress indeterminate trackClass="w-32" accessibilityLabel="正在测试连接" />
+              <Text class="text-xs text-muted-foreground">{testState().text}</Text>
+            </View>
+          </If>
+        </View>
       </View>
 
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
         <Text class="text-sm font-medium text-foreground">如何启动服务端</Text>
         <Text class="text-sm text-muted-foreground">
-          本机运行：使用 Docker 启动服务端（默认监听 8000 端口）：
+          桌面客户端默认自动启动内嵌服务端，通常无需手动安装；仅在连接远程服务端或内嵌启动失败时参考以下方式：
+        </Text>
+        <Text class="text-sm text-muted-foreground">
+          本机手动运行：使用 Docker 启动服务端（默认监听 8000 端口）：
         </Text>
         <View class="rounded-(--radius-sm) bg-muted px-3 py-2">
           <Text class="font-mono text-xs text-foreground">

@@ -56,7 +56,29 @@ import { openSettingsSection } from "./pages/settings-page";
 import { discoveredUpdate } from "./updater";
 import { Contract } from "dsa-native";
 import { titleBarPadding } from "./titlebar";
-import { serverAddressLabel, serverConfigRevision } from "./server-config";
+import { getServerOverride, serverAddressLabel, serverConfigRevision } from "./server-config";
+import {
+  embeddedServerError,
+  embeddedServerStatus,
+  embeddedServerSupported,
+  embeddedServerUrl,
+  retryEmbeddedServer,
+} from "./embedded-server";
+
+const healthKeySuffix = () =>
+  `${serverConfigRevision()}-${embeddedServerStatus()}-${embeddedServerUrl()}`;
+
+function embeddedServerPrimary(): boolean {
+  return embeddedServerSupported() && getServerOverride() === null;
+}
+
+function embeddedServerStarting(): boolean {
+  return embeddedServerPrimary() && embeddedServerStatus() === "starting";
+}
+
+function embeddedServerFailed(): boolean {
+  return embeddedServerPrimary() && embeddedServerStatus() === "failed";
+}
 
 const NATIVE_SUMMARY = Contract.summary();
 const NATIVE_NAVIGATION = Contract.navigation();
@@ -164,13 +186,27 @@ function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
       return null;
     }
   });
-  const health = resource(() => "sidebar-health", async (_key, { signal: abort }) => {
+  const health = resource(() => `sidebar-health-${healthKeySuffix()}`, async (_key, { signal: abort }) => {
     try {
       return await fetchHealth(abort);
     } catch {
       return null;
     }
   });
+  const sidebarHealthLabel = () => {
+    if (embeddedServerStarting()) return "启动中…";
+    if (embeddedServerFailed()) return "启动失败";
+    if (health()?.status === "ok") return "服务正常";
+    if (health()) return health()!.status;
+    if (health.error()) return "未连接";
+    return "连接中";
+  };
+  const sidebarHealthTone = () => {
+    if (embeddedServerFailed() || health.error()) return "destructive";
+    if (health()?.status === "ok") return "success";
+    if (embeddedServerStarting()) return "info";
+    return "secondary";
+  };
   const enabledAlerts = () => (alerts()?.items ?? []).filter((rule) => rule.enabled).length;
   return (
     <View class="flex-1 gap-4 overflow-hidden">
@@ -233,10 +269,10 @@ function SidebarNav(props: { authEnabled?: boolean; onLogout?: () => void }) {
         <View class="flex-row items-center justify-between gap-2 px-1">
           <Text class="text-xs text-muted-foreground">版本 {health()?.version || NATIVE_SUMMARY.apiVersion}</Text>
           <Badge
-            variant={health()?.status === "ok" ? "success" : "secondary"}
+            variant={sidebarHealthTone()}
             presentation="dot"
           >
-            {health() ? (health()!.status === "ok" ? "服务正常" : health()!.status) : "连接中"}
+            {sidebarHealthLabel()}
           </Badge>
         </View>
       </View>
@@ -438,7 +474,7 @@ function TopBar(props: { onRefresh: () => void; refreshing: boolean; authEnabled
 
 function StatusBar() {
   const compact = () => windowSize().width < 1050;
-  const health = resource(() => `status-health-${serverConfigRevision()}`, async (_key, { signal: abort }) => {
+  const health = resource(() => `status-health-${healthKeySuffix()}`, async (_key, { signal: abort }) => {
     return await fetchHealth(abort);
   });
   const plugins = resource(() => "status-plugins", async (_key, { signal: abort }) => {
@@ -449,6 +485,14 @@ function StatusBar() {
     }
   });
   const connected = () => health()?.status === "ok";
+  const statusLabel = () => {
+    if (embeddedServerStarting()) return "内嵌服务端启动中…";
+    if (embeddedServerFailed()) return `内嵌服务端启动失败：${embeddedServerError()}`;
+    if (connected()) return "连接正常";
+    if (health.error()) return "未连接";
+    if (health()) return `服务状态 ${health()!.status}`;
+    return "连接中…";
+  };
   const marketPlugins = () => (plugins()?.statuses ?? []).filter(isMarketPlugin);
   const healthySources = () =>
     marketPlugins().filter((plugin) => plugin.state === "running" || plugin.state === "initialized").length;
@@ -458,11 +502,15 @@ function StatusBar() {
         <Icon
           icon={Wifi}
           size={12}
-          class={connected() ? "text-success" : health.error() ? "text-destructive" : "text-muted-foreground"}
+          class={
+            embeddedServerFailed() || (health.error() && !embeddedServerStarting())
+              ? "text-destructive"
+              : connected()
+                ? "text-success"
+                : "text-muted-foreground"
+          }
         />
-        <Text class="text-xs text-current">
-          {connected() ? "连接正常" : health.error() ? "未连接" : health() ? `服务状态 ${health()!.status}` : "连接中…"}
-        </Text>
+        <Text class="text-xs text-current">{statusLabel()}</Text>
       </View>
       <If when={!compact() && health()}>
         <View class="h-3 w-px bg-border" />
@@ -484,7 +532,9 @@ function StatusBar() {
       </View>
       <View class="flex-1" />
       <Text class="text-xs text-current">
-        {health.error() ? "服务版本 未连接" : `服务版本 ${NATIVE_SUMMARY.apiVersion}`}
+        {health.error() || embeddedServerStarting() || embeddedServerFailed()
+          ? "服务版本 未连接"
+          : `服务版本 ${NATIVE_SUMMARY.apiVersion}`}
       </Text>
     </View>
   );
@@ -499,34 +549,84 @@ export function titleOf(id: RouteId): string {
 }
 
 function ConnectionBanner() {
-  const health = resource(() => `shell-health-${serverConfigRevision()}`, async (_key, { signal: abort }) => {
+  const health = resource(() => `shell-health-${healthKeySuffix()}`, async (_key, { signal: abort }) => {
     return await fetchHealth(abort);
   });
   const offline = () => Boolean(health.error()) && isNetworkFailure(health.error());
+  const openServerSettings = () => {
+    openSettingsSection("server");
+    navigate("settings");
+  };
+  const retry = () => {
+    void retryEmbeddedServer().catch(() => {});
+  };
   return (
-    <If when={offline()}>
-      <View
-        class="flex-row flex-wrap items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2"
-        role="alert"
-      >
-        <Icon icon={CircleAlert} size={14} class="text-destructive" />
-        <Text class="flex-1 text-sm text-foreground">
-          无法连接到服务端 {serverAddressLabel()}
-        </Text>
-        <Button
-          variant="outline"
-          size="sm"
-          onPress={() => {
-            openSettingsSection("server");
-            navigate("settings");
-          }}
-          accessibilityLabel="配置服务器地址"
+    <>
+      <If when={embeddedServerFailed()}>
+        <View
+          class="flex-row flex-wrap items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2"
+          role="alert"
         >
-          <Icon icon={Settings} size={14} class="text-current" />
-          <Text class="text-sm text-current">配置服务器地址</Text>
-        </Button>
-      </View>
-    </If>
+          <Icon icon={CircleAlert} size={14} class="text-destructive" />
+          <Text class="flex-1 text-sm text-foreground">
+            {`内嵌服务端启动失败：${embeddedServerError()}`}
+          </Text>
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={retry}
+            accessibilityLabel="重试内嵌服务端"
+          >
+            <Icon icon={RefreshCw} size={14} class="text-current" />
+            <Text class="text-sm text-current">重试</Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={openServerSettings}
+            accessibilityLabel="配置服务器地址"
+          >
+            <Icon icon={Settings} size={14} class="text-current" />
+            <Text class="text-sm text-current">配置服务器地址</Text>
+          </Button>
+        </View>
+      </If>
+      <If when={embeddedServerStarting() && !embeddedServerFailed()}>
+        <View class="flex-row flex-wrap items-center gap-2 border-b border-border bg-muted px-4 py-2">
+          <Icon icon={RefreshCw} size={14} class="text-muted-foreground" />
+          <Text class="flex-1 text-sm text-foreground">内嵌服务端启动中…</Text>
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={openServerSettings}
+            accessibilityLabel="配置服务器地址"
+          >
+            <Icon icon={Settings} size={14} class="text-current" />
+            <Text class="text-sm text-current">配置服务器地址</Text>
+          </Button>
+        </View>
+      </If>
+      <If when={!embeddedServerFailed() && !embeddedServerStarting() && offline()}>
+        <View
+          class="flex-row flex-wrap items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2"
+          role="alert"
+        >
+          <Icon icon={CircleAlert} size={14} class="text-destructive" />
+          <Text class="flex-1 text-sm text-foreground">
+            无法连接到服务端 {serverAddressLabel()}
+          </Text>
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={openServerSettings}
+            accessibilityLabel="配置服务器地址"
+          >
+            <Icon icon={Settings} size={14} class="text-current" />
+            <Text class="text-sm text-current">配置服务器地址</Text>
+          </Button>
+        </View>
+      </If>
+    </>
   );
 }
 
@@ -551,7 +651,7 @@ export function Shell(props: { onRefresh: () => void; refreshing: boolean; authE
 }
 
 export function RightContextPanel() {
-  const health = resource(() => "right-health", async (_key, { signal: abort }) => {
+  const health = resource(() => `right-health-${healthKeySuffix()}`, async (_key, { signal: abort }) => {
     try {
       return await fetchHealth(abort);
     } catch {
