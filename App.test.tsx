@@ -2627,6 +2627,8 @@ test("runs the legacy import wizard: scan, validate, apply", async () => {
   expect(validate?.path).toBe("legacy");
 
   await app.press("label:确认导入旧数据");
+  await app.waitFor("role:alertdialog");
+  await app.press("label:最终确认旧数据导入");
   await app.waitFor("旧数据导入完成");
   text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("/tmp/backup-20261230");
@@ -2950,6 +2952,8 @@ test("localizes legacy import details, issues and skipped items", async () => {
   expect(text).not.toContain("no custom strategy store");
   expect(text).not.toContain("watchlist");
   await app.press("label:确认导入旧数据");
+  await app.waitFor("role:alertdialog");
+  await app.press("label:最终确认旧数据导入");
   await app.waitFor("旧数据导入完成");
   text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("登录凭据");
@@ -3029,6 +3033,8 @@ test("Round B: edits validates saves exports and imports system config", async (
   await app.waitFor("llm.model: gpt-x");
   await app.type("label:导入配置内容", "llm.model=other");
   await app.press("label:导入系统配置");
+  await app.waitFor("role:alertdialog");
+  await app.press("label:最终确认配置导入");
   await app.waitFor("已导入 1 项配置");
   const importedBody = imported as Record<string, unknown> | null;
   expect(importedBody?.content).toBe("llm.model=other");
@@ -3131,7 +3137,8 @@ test("Round B: data overview, intelligence sources fetch search and sentiment", 
   let created: Record<string, unknown> | null = null;
   let tested: Record<string, unknown> | null = null;
   let narrative: Record<string, unknown> | null = null;
-  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   const app = await open("./App.tsx", {
     width: 1440,
     height: 900,
@@ -3337,7 +3344,7 @@ test("Round B: analysis tasks, flow, report markdown and market review", async (
   expect(taskText).toContain("状态：已完成");
   expect(taskText).toContain("查看任务报告");
   await app.press("label:查看报告 1");
-  await app.waitFor("# 贵州茅台分析");
+  await app.waitFor("text:贵州茅台分析");
   const reportText = app.texts().join(" ").replace(/\s+/g, " ");
   expect(reportText).toContain("趋势向好，建议关注量能。");
   expect(reportText).toContain("建议 买入");

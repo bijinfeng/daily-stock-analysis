@@ -57,7 +57,37 @@ reference for components, props, variants, parts and theme tokens.
   the app. Do not use emoji, text arrows, or geometric Unicode glyphs as
   controls; a lone icon needs a `label` / `accessibilityLabel`.
 - **Density:** 4pt base spacing grid. Common steps are 4, 8, 12, 16, 24, and
-  32pt. Controls are 28/32/40pt on pointer surfaces and at least 44pt on touch.
+  32pt. Pointer controls use the compact theme scale: xs 24pt, sm/md 28pt,
+  and lg 32pt; touch uses a separate 48pt target scale.
+
+## Approved compact theme correction (user confirmed 2026-12-31)
+
+The approved minimum UI fix keeps the existing TSX + Rust extension structure,
+dependencies, palette, sidebar sizing, focus treatment, Chinese placeholders,
+width/min-width behavior, and interactions. `theme.json` is the single source
+for the compact control scale: `control-height: 28px`, explicit
+`control-height-xs: 24px`, `control-height-sm: 28px`, and `text-control: 14px`;
+md remains 28px and lg derives to 32px. The separate touch scale is 48pt for
+xs/sm/md (explicit `control-height-touch-xs/sm: 48px`, `touch-target: 48px`),
+with lg deriving to 56pt. This corrects the earlier 44pt touch target that
+missed the Android 48dp boundary. `NumberInput` uses 48×48pt steppers and
+end controls on phone/tablet idioms; desktop keeps its existing arrangement.
+The project-local `rust-toolchain.toml` selects the already installed Rust
+1.97.1 without changing the global default. `nsh check` and the compact
+regression tests pass. Real AppKit offscreen rendering verified both reminder
+buttons at 28pt, aligned form controls, light/dark appearances and the
+1280×820 and 960×640 layouts. The Select popup width cap was removed after a
+real render showed a 360pt popup below a 462pt trigger. Touch bounds were
+verified in NSH's iOS/Android platform simulation, not on physical devices;
+native text-field coordinate hit testing remains unverified. Detailed results
+and coverage limits are in `docs/reports/2026-12-31-compact-ui-acceptance.md`.
+
+`src/components/ui.tsx` must not force `h-11` on default Button, Input, Select,
+or NumberInput. It keeps only shared focus visibility, localized placeholders,
+width/min-width behavior, and existing interaction details. `CONTROL_H` has no
+remaining consumers and is removed rather than replaced with another fixed
+height. Existing explicit `size="sm"`/`size="xs"` uses remain unchanged; no
+page-specific size additions or sidebar changes are part of this fix.
 
 ## Semantic Token Map
 
@@ -89,10 +119,11 @@ label and icon/text context.
 - Base radius: `--radius = 8px`; compact controls use ` --radius-sm = 6px`.
 - `nsh-ui` derives component radii from the `radius` seed. `theme.json` pins
   `radius-xl` to `8px` so `card-radius` stays at 8px instead of the library
-  default of `radius + 4 = 12px`; `button-radius` is `radius-md = 6px`,
+  default of `radius + 4 = 12px`; `button-radius` follows the explicitly
+  configured `radius-md = 8px`,
   `dialog-radius` is `radius-lg = 8px`, and `popover-radius` is `radius-md`.
-- Standard controls: 28, 32, and 40pt classes. Icon buttons retain a square
-  frame and a stable focus ring.
+- Pointer control scale: xs 24pt, sm/md 28pt, lg 32pt. Icon buttons retain
+  a square frame and a stable focus ring; runtime bounds still require verification.
 - Sidebar width: 224pt, collapsible to 56pt. Title bar: 40pt visible content
   row, expanded by `TitleBar` where system controls require room.
 - Main workspace: flexible with a 640pt working minimum. Contextual panel:
@@ -171,10 +202,18 @@ component tokens (`button-radius`, `card-radius`, `dialog-radius`,
 
 - Project seed `radius` is `8px`, with `radius-xs/sm/md/lg/xl` pinned to
   `4/6/8/8/8px` so no surface exceeds the 8px radius rule.
-- `control-height` is `32px` (compact pointer size class); `control-height-touch`
-  is `44px` so touch targets meet the mobile minimum. Small and large classes
-  derive from these seeds (`24/28/32/36px` on pointer, `36/40/44/52px` on
-  touch for `xs` through `lg`).
+- `control-height` is `28px`; explicit `control-height-xs: 24px` and
+  `control-height-sm: 28px` preserve the existing small pointer controls.
+  The pointer scale is `24/28/28/32px` for `xs` through `lg`.
+  `text-control` is explicitly `14px`. The separate touch scale is
+  `48/48/48/56px` for `xs` through `lg`; `control-height-touch`,
+  `control-height-touch-xs`, `control-height-touch-sm` and `touch-target`
+  are all explicitly `48px`. This is a project override of the library's
+  smaller touch defaults, verified against the Android 48dp boundary.
+  Light/dark layout regressions confirm the desktop controls above; AppKit
+  offscreen screenshots cover the alerts page and form. Touch interaction
+  and boundary checks use platform simulation, not physical devices. See
+  `docs/reports/2026-12-31-compact-ui-acceptance.md` for measured results.
 - `duration` is the library's motion seed in milliseconds; `duration-fast` and
   `duration-slow` derive from it. The project's `duration-instant`,
   `duration-base`, `ease-*`, and `press-scale` tokens remain for app-level CSS,
@@ -263,6 +302,25 @@ the running app before completion.
 | Left sheet opens/closes | Native sheet slide/fade | Native immediate |
 | Tooltip, menu, popover | Native anchored overlay entrance/exit; UI layer sets shared surface styling | Native immediate |
 | Toast example | Static demonstration in the gallery; live toast usage inherits native `ToastStack` motion | Native immediate |
+
+## 2027-01-01 audit-fix motion inventory
+
+The compact pointer/touch size policy is unchanged. Domain-specific pre-code
+inventories are retained in the dated agent, research, settings, shared and
+portfolio fix notes under `docs/reports/`. The combined policy is:
+
+| Changed interaction | Motion / owner | Reduced motion |
+| --- | --- | --- |
+| Agent sidebar on a narrow viewport | Library `Sheet` entrance/exit, focus returns to its opener; no whole-page slide | Library immediate path; focus behavior unchanged |
+| Schema controls change | Existing Switch/NumberInput/Input state feedback, no simulated saving ceremony | Immediate state, no decorative transform |
+| Config and legacy import final decision | Library `AlertDialog`; cancel preserves draft/preview | Immediate open/close, same decision/focus contract |
+| Wide portfolio/backtest table scrolling | Scroll follows input; no added animation or resize of peer cells | Same direct scrolling |
+| Markdown report arrives / scrolls | Semantic TextView with immediate data refresh; no per-line entrance or ticker | Same static readable document |
+| Disclosure and Tabs state | Library transition and selected/expanded state; control owns focus | Immediate style, semantics preserved |
+| Risk status and value text | Static semantic colors plus explicit normal/near/triggered labels, no pulse | Identical |
+
+Execution evidence and any unverified animation/accessibility items belong in
+`docs/reports/2027-01-01-ui-fixes.md`; an inventory is not a passing result.
 
 ## Verification
 

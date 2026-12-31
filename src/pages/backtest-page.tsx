@@ -407,7 +407,8 @@ function ParameterizedResultPanel(props: { result: ParameterizedResult; strategi
       </If>
       <If when={trades().length > 0}>
         <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-          <Table size="sm" accessibilityLabel="回测交易明细">
+          <Scroll horizontal class="w-full" accessibilityLabel="回测交易横向滚动">
+          <Table class="min-w-[844px]" size="sm" accessibilityLabel="回测交易明细">
             <TableHeader>
               <TableRow>
                 <TableHead class="w-[104px] flex-none px-3">入场日</TableHead>
@@ -427,6 +428,7 @@ function ParameterizedResultPanel(props: { result: ParameterizedResult; strategi
               </Each>
             </TableBody>
           </Table>
+          </Scroll>
         </View>
       </If>
 
@@ -1284,7 +1286,8 @@ function EvaluationTab() {
           <Text class="text-xs text-muted-foreground">第 {page()} / {pages()} 页</Text>
         </View>
         <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-          <Table size="sm" accessibilityLabel="后验结果">
+          <Scroll horizontal class="w-full" accessibilityLabel="后验横向滚动">
+          <Table class="min-w-[730px]" size="sm" accessibilityLabel="后验结果">
             <TableHeader>
               <TableRow>
                 <TableHead class="w-[104px] flex-none px-3">分析日期</TableHead>
@@ -1311,6 +1314,7 @@ function EvaluationTab() {
               </Each>
             </TableBody>
           </Table>
+          </Scroll>
         </View>
       </If>
 
@@ -1430,7 +1434,7 @@ export function BacktestPage() {
     strategies.error() && !isServiceUnavailable(strategies.error()) ? strategies.error() : null;
 
   return (
-    <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
+    <Scroll accessibilityLabel="回测页面滚动" class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
       <PageHeader
         title="历史回测"
         description="参数化策略回测与 AI 决策建议后验评估。"

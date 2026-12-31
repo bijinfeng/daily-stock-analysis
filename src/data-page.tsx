@@ -14,6 +14,7 @@ import {
   Badge,
   Field,
   FieldError,
+  FieldDescription,
   FieldLabel,
   Tabs,
   TabsContent,
@@ -921,7 +922,11 @@ function SentimentPanel() {
       <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
         <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>生成情绪叙述（可选日期）</Text>
         <View class="flex-row flex-wrap gap-2">
-          <Input value={narrativeDate()} onChange={({ value }) => narrativeDate.set(value)} placeholder="交易日期 YYYY-MM-DD（留空用上方截止日期）" accessibilityLabel="叙述交易日期" class="min-w-[160px] flex-1" />
+          <Field class="min-w-[180px] flex-1">
+            <FieldLabel><Text>叙述交易日期（可选）</Text></FieldLabel>
+            <Input value={narrativeDate()} onChange={({ value }) => narrativeDate.set(value)} placeholder="YYYY-MM-DD" accessibilityLabel="叙述交易日期" />
+            <FieldDescription>格式 YYYY-MM-DD；留空优先使用最新情绪快照的交易日期，无快照时使用上方截止日期。</FieldDescription>
+          </Field>
           <Input value={narrativeText()} onChange={({ value }) => narrativeText.set(value)} placeholder="可选：输入叙述文本，留空由服务端生成" accessibilityLabel="情绪叙述文本" class="min-w-[220px] flex-[2]" />
           <Button size="sm" loading={saving()} onPress={generateNarrative} accessibilityLabel="生成情绪叙述"><Text class="text-sm text-current">生成叙述</Text></Button>
         </View>

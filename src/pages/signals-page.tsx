@@ -648,8 +648,13 @@ function SignalDetailSheet(props: {
 
               <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
                 <Text class="text-xs font-medium text-muted-foreground">交易计划</Text>
+                <View class="gap-0.5">
+                  <Text class="text-xs text-muted-foreground">入场区间</Text>
+                  <Text accessibilityLabel="信号详情入场区间" class="font-mono text-sm font-semibold tabular-nums text-foreground">
+                    {entryRange(props.signal ?? ({} as DecisionSignal))}
+                  </Text>
+                </View>
                 <View class="flex-row flex-wrap gap-3">
-                  <MetricCell label="入场区间" value={entryRange(props.signal ?? ({} as DecisionSignal))} />
                   <MetricCell label="止损" value={fmtPrice(props.signal?.stop_loss ?? null)} tone="destructive" />
                   <MetricCell label="目标价" value={fmtPrice(props.signal?.target_price ?? null)} tone="success" />
                 </View>

@@ -548,6 +548,10 @@ function RiskCounts(props: { report: RiskReport }) {
   };
   const triggered = (key: "concentration" | "drawdown" | "stop_loss"): boolean =>
     section(key).triggered === true;
+  const stopBreached = () => triggered("stop_loss") || items("stop_loss").some((item) => item.status === "breach");
+  const stopNear = () => items("stop_loss").some((item) => item.status === "near");
+  const stopTone = (): BadgeVariant => stopBreached() ? "destructive" : stopNear() ? "warning" : "success";
+  const stopLabel = () => stopBreached() ? "已触发" : stopNear() ? "接近阈值" : "正常";
   const drawdownValue = () => {
     const raw = section("drawdown").max_drawdown_pct;
     return typeof raw === "number" ? raw : null;
@@ -573,10 +577,10 @@ function RiskCounts(props: { report: RiskReport }) {
         />
         <StatTile
           label="止损"
-          value={`${items("stop_loss").length} 项接近/跌破`}
+          value={`${items("stop_loss").length} 项${stopLabel()}`}
           hint={`阈值 ${section("stop_loss").alert_pct ?? "—"}%`}
           icon={ShieldAlert}
-          tone={triggered("stop_loss") ? "destructive" : "success"}
+          tone={stopTone()}
         />
       </View>
       <View class="flex-row flex-wrap items-center gap-2">
@@ -586,8 +590,8 @@ function RiskCounts(props: { report: RiskReport }) {
         <Badge variant={tone("drawdown")} presentation="dot">
           回撤 {triggered("drawdown") ? "已触发" : "正常"}
         </Badge>
-        <Badge variant={tone("stop_loss")} presentation="dot">
-          止损 {triggered("stop_loss") ? "已触发" : "正常"}
+        <Badge variant={stopTone()} presentation="dot">
+          {`止损 ${stopLabel()}`}
         </Badge>
         <Text class="text-xs text-muted-foreground">成本法 {costMethodLabel(report().cost_method)} · 截至 {fmtDateTime(report().as_of)}</Text>
       </View>
@@ -609,7 +613,7 @@ function RiskCounts(props: { report: RiskReport }) {
                 <Text class="text-sm text-foreground">
                   止损{item().status === "breach" ? "跌破" : "接近"}：{String(item().symbol)}
                 </Text>
-                <Text class="font-mono text-sm tabular-nums text-warning">
+                <Text class={`font-mono text-sm tabular-nums ${item().status === "breach" ? "text-destructive" : "text-warning"}`}>
                   回撤 {Number(item().drawdown_pct ?? 0).toFixed(2)}%
                 </Text>
               </View>
@@ -723,14 +727,20 @@ function PositionsTab(props: {
   return (
     <View class="gap-4">
       <View class="flex-row flex-wrap gap-3">
-        <StatTile
-          label="总权益"
-          value={missingPriceCount() > 0 ? "—" : `${fmtMoney(totalEquity())} ${currency()}`}
-          hint={missingPriceCount() > 0
-            ? (props.loading ? "估值加载中，请稍候" : `${missingPriceCount()} 只持仓缺价，总权益暂不完整`)
-            : `现金 ${fmtMoney(totalCash())}`}
-          icon={Wallet}
-        />
+        <View class="min-w-[150px] flex-1 gap-1.5 rounded-(--radius-md) border border-border bg-card px-3 py-3">
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-xs text-muted-foreground">总权益</Text>
+            <Text accessibilityLabel="总权益币种" class="text-xs text-muted-foreground">{currency()}</Text>
+          </View>
+          <Text accessibilityLabel="总权益金额" class="font-mono text-xl font-semibold tabular-nums text-foreground">
+            {missingPriceCount() > 0 ? "—" : fmtMoney(totalEquity())}
+          </Text>
+          <Text class="text-xs text-muted-foreground">
+            {missingPriceCount() > 0
+              ? (props.loading ? "估值加载中，请稍候" : `${missingPriceCount()} 只持仓缺价，总权益暂不完整`)
+              : `现金 ${fmtMoney(totalCash())}`}
+          </Text>
+        </View>
         <StatTile
           label="总市值"
           value={fmtMoney(totalMarketValue())}
@@ -776,7 +786,8 @@ function PositionsTab(props: {
       </If>
       <If when={positions().length > 0}>
         <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-          <Table size="sm" accessibilityLabel="持仓明细">
+          <Scroll horizontal class="w-full" accessibilityLabel="持仓横向滚动">
+          <Table class="min-w-[872px]" size="sm" accessibilityLabel="持仓明细">
             <TableHeader>
               <TableRow>
                 <TableHead class="w-[128px] flex-none px-3">股票</TableHead>
@@ -803,6 +814,7 @@ function PositionsTab(props: {
               </Each>
             </TableBody>
           </Table>
+          </Scroll>
         </View>
       </If>
 
@@ -982,7 +994,8 @@ function TradesTab(props: {
           <Text class="text-xs text-muted-foreground">第 {page()} / {pages()} 页</Text>
         </View>
         <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-          <Table size="sm" accessibilityLabel="交易记录">
+          <Scroll horizontal class="w-full" accessibilityLabel="交易横向滚动">
+          <Table class="min-w-[760px]" size="sm" accessibilityLabel="交易记录">
             <TableHeader>
               <TableRow>
                 <TableHead class="w-[120px] flex-none px-3">日期</TableHead>
@@ -1040,6 +1053,7 @@ function TradesTab(props: {
               </Each>
             </TableBody>
           </Table>
+          </Scroll>
         </View>
       </If>
       <If when={total() > PAGE_SIZE}>
@@ -1486,7 +1500,7 @@ export function HoldingsPage() {
 
   const scrollRef = signal<ScrollRef | null>(null);
   return (
-    <Scroll ref={scrollRef} class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
+    <Scroll accessibilityLabel="持仓页面滚动" ref={scrollRef} class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
       <PageHeader
         title="真实持仓"
         description="账户、交易流水、FIFO 成本、风险与券商 CSV 导入。"

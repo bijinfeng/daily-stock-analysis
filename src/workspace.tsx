@@ -1,5 +1,6 @@
 import { Scroll, Text, View, resource, signal, type JSX } from "nsh";
 import { Icon } from "nsh-icon";
+import { TextView } from "nsh/base";
 import {
   Activity,
   Calendar,
@@ -989,13 +990,11 @@ export function HomePage(props: {
                           </If>
                           <If when={reportMarkdown()}>
                             <Text class="text-xs font-medium text-muted-foreground">Markdown</Text>
-                            <View class="max-h-64 min-w-0 gap-0 overflow-hidden rounded-(--radius-sm) bg-muted p-2">
-                              <Scroll class="max-h-60" contentClass="gap-0">
-                                <Each of={reportMarkdown()!.content.split("\n")} key={(line, index) => `${index}-${line}`}>
-                                  {(line) => <Text class="min-w-0 truncate select-text font-mono text-xs text-foreground">{line() || " "}</Text>}
-                                </Each>
-                              </Scroll>
-                            </View>
+                            <TextView
+                              markdown={reportMarkdown()!.content}
+                              selectable
+                              class="min-w-0 rounded-(--radius-sm) bg-muted p-3 text-foreground"
+                            />
                           </If>
                         </View>
                       </If>
