@@ -1092,9 +1092,9 @@ export function AlertsPage() {
       <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0 flex-1">
         <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
           <TabsList variant="line" size="sm" accessibilityLabel="提醒视图">
-            <TabsTrigger value="rules">规则</TabsTrigger>
-            <TabsTrigger value="triggers">触发历史</TabsTrigger>
-            <TabsTrigger value="notifications">通知记录</TabsTrigger>
+            <TabsTrigger value="rules" selected={tab() === "rules"}>规则</TabsTrigger>
+            <TabsTrigger value="triggers" selected={tab() === "triggers"}>触发历史</TabsTrigger>
+            <TabsTrigger value="notifications" selected={tab() === "notifications"}>通知记录</TabsTrigger>
           </TabsList>
           <View class="flex-row flex-wrap items-center gap-2 pb-1">
             <If when={tab() === "rules"}>

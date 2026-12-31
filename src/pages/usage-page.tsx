@@ -62,6 +62,21 @@ function fmtCount(value: number | null | undefined): string {
   return value.toLocaleString("en-US");
 }
 
+function localDateString(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function usageRangeHint(period: UsagePeriod, summary: UsageSummary): string {
+  const now = new Date();
+  const today = localDateString(now);
+  if (period === "today") return `${today} 至 ${today}`;
+  if (period === "month") return `${localDateString(new Date(now.getFullYear(), now.getMonth(), 1))} 至 ${today}`;
+  return `${summary.from_date || "—"} 至 ${summary.to_date || "—"}`;
+}
+
 function fmtLatency(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   return `${value.toLocaleString("en-US")} ms`;
@@ -253,7 +268,7 @@ export function UsagePage() {
               <StatTile
                 label="总调用次数"
                 value={fmtCount(summary()!.total_calls)}
-                hint={`${summary()!.from_date || "—"} 至 ${summary()!.to_date || "—"}`}
+                hint={usageRangeHint(range(), summary()!)}
                 icon={Activity}
               />
               <StatTile

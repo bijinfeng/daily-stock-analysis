@@ -22,12 +22,12 @@ import {
 // build; add an explicit focus-visible outline on top of their own styles.
 const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
 const FIELD_RING =
-  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring";
+  "outline-1 -outline-offset-1 outline-input focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring";
 
 // Single-line controls take their height from `control-height` / `h-11`. The
-// theme zeroes `input-border-width` so an Input/NumberInput's inner field is
-// the full 44 (a 1px layout border made it 42 inside a 44 frame); the field's
-// own shadow still draws the edge.
+// theme zeroes `input-border-width` so Input/NumberInput roots and inner
+// fields are both 44px; FIELD_RING draws a 1px inset outline at rest for a
+// clear edge in both themes, with the 2px focus ring replacing it on focus.
 
 // Single-line form controls share one height so inputs, selects, number
 // fields and default buttons line up in the same row.
@@ -70,7 +70,7 @@ export function Select(props: SelectProps) {
       placeholder={props.placeholder ?? "请选择"}
       searchPlaceholder={props.searchPlaceholder ?? "搜索"}
       empty={props.empty ?? <Text class="text-xs text-muted-foreground">没有匹配项</Text>}
-      triggerClass={`${FOCUS_RING} ${height} ${props.triggerClass ?? ""}`}
+      triggerClass={`${FIELD_RING} ${height} ${props.triggerClass ?? ""}`}
       contentStyle={{ maxWidth: 360, maxHeight: 300, ...(typeof props.contentStyle === "object" && props.contentStyle && !Array.isArray(props.contentStyle) ? props.contentStyle : {}) }}
     />
   );
@@ -80,6 +80,10 @@ export function Switch(props: SwitchProps) {
   return <NshSwitch {...props} class={`${FOCUS_RING} ${props.class ?? ""}`} />;
 }
 
-export function TabsTrigger(props: TabsTriggerProps) {
-  return <NshTabsTrigger {...props} class={`${FOCUS_RING} ${props.class ?? ""}`} />;
+export function TabsTrigger(props: TabsTriggerProps & { selected?: boolean }) {
+  return (
+    <Text class={props.selected ? "text-foreground" : "text-muted-foreground"}>
+      <NshTabsTrigger {...props} class={`${FOCUS_RING} ${props.class ?? ""}`} />
+    </Text>
+  );
 }

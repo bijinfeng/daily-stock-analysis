@@ -1567,9 +1567,9 @@ export function HoldingsPage() {
       <Tabs value={tab()} onChange={({ value }) => { tab.set(value); scrollRef()?.scrollTo({ y: 0, animated: false }); }} class="min-h-0">
         <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
           <TabsList variant="line" size="sm" accessibilityLabel="持仓视图">
-            <TabsTrigger value="positions">持仓与风险</TabsTrigger>
-            <TabsTrigger value="trades">交易流水</TabsTrigger>
-            <TabsTrigger value="import">CSV 导入</TabsTrigger>
+            <TabsTrigger value="positions" selected={tab() === "positions"}>持仓与风险</TabsTrigger>
+            <TabsTrigger value="trades" selected={tab() === "trades"}>交易流水</TabsTrigger>
+            <TabsTrigger value="import" selected={tab() === "import"}>CSV 导入</TabsTrigger>
           </TabsList>
           <If when={tab() === "positions"}>
             <View class="flex-row items-center gap-2">

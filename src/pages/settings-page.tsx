@@ -3262,7 +3262,7 @@ export function SettingsPage() {
                   <TabsList variant="line" size="sm" accessibilityLabel={`${group().title}分组`}>
                     <Each of={group().items} key={(item) => item.id}>
                       {(item) => (
-                        <TabsTrigger value={item().id} class="w-full justify-start">
+                        <TabsTrigger value={item().id} selected={section() === item().id} class="w-full justify-start">
                           <Icon icon={item().icon} size={14} class="shrink-0" />
                           <Text class="truncate">{item().label}</Text>
                         </TabsTrigger>

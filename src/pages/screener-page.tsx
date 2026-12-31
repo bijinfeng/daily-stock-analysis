@@ -1971,10 +1971,10 @@ export function ScreenerPage() {
         <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
           <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
             <TabsList variant="line" size="sm" accessibilityLabel="智能选股视图">
-              <TabsTrigger value="strategies" class={tab() === "strategies" ? "font-medium text-foreground" : "text-muted-foreground"}>策略库</TabsTrigger>
-              <TabsTrigger value="check" class={tab() === "check" ? "font-medium text-foreground" : "text-muted-foreground"}>硬过滤检查</TabsTrigger>
-              <TabsTrigger value="run" class={tab() === "run" ? "font-medium text-foreground" : "text-muted-foreground"}>运行选股</TabsTrigger>
-              <TabsTrigger value="history" class={tab() === "history" ? "font-medium text-foreground" : "text-muted-foreground"}>
+              <TabsTrigger value="strategies" selected={tab() === "strategies"}>策略库</TabsTrigger>
+              <TabsTrigger value="check" selected={tab() === "check"}>硬过滤检查</TabsTrigger>
+              <TabsTrigger value="run" selected={tab() === "run"}>运行选股</TabsTrigger>
+              <TabsTrigger value="history" selected={tab() === "history"}>
                 <Text class="text-xs">历史记录</Text>
                 <If when={history()}>
                   <Badge variant="secondary">{runs().length}</Badge>

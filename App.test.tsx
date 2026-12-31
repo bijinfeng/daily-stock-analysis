@@ -2343,6 +2343,10 @@ test("loads usage summary, models and recent calls from the API", async () => {
   expect(text).toContain("成功");
   expect(text).toContain("失败原因：网络连接失败");
   expect(text).not.toContain("transport_error");
+  const now = new Date();
+  const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  expect(text).toContain(`${localToday} 至 ${localToday}`);
+  expect(text).not.toContain("2026-12-30 至 2026-12-30");
 });
 
 test("shows the usage empty state", async () => {
@@ -4230,6 +4234,28 @@ test("Round V: offline prompt appears and jumps to server settings", async () =>
   await app.waitFor("当前生效地址");
   await app.waitFor("来源：默认");
   await app.waitFor("测试连接");
+});
+
+test("Round 4: offline home summary shows placeholders instead of zero counts", async () => {
+  const app = await open("./App.tsx", {
+    width: 1440,
+    height: 900,
+    network: homeRoutes({
+      [`GET ${API}/api/v1/history?limit=5`]: { error: "connect ECONNREFUSED 127.0.0.1:8000" },
+      [`GET ${API}/api/v1/stocks/watchlist`]: { error: "connect ECONNREFUSED 127.0.0.1:8000" },
+      [`GET ${API}/api/v1/alerts/rules?page_size=100`]: { error: "connect ECONNREFUSED 127.0.0.1:8000" },
+      [`GET ${API}/api/health`]: { error: "connect ECONNREFUSED 127.0.0.1:8000" },
+    }),
+  });
+  await app.waitFor("无法加载首页概览");
+  const text = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(text).toContain("启用中的提醒规则： —");
+  expect(text).toContain("自选股票： —");
+  expect(text).toContain("分析历史： —");
+  expect(text).not.toContain("0 条启用提醒");
+  expect(text).not.toContain("0 只自选");
+  expect(text).not.toContain("共 0 只");
+  expect(text).not.toContain("共 0 条");
 });
 
 test("Round V: saved server address restores before first request", async () => {

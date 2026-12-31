@@ -1459,8 +1459,8 @@ export function BacktestPage() {
       <If when={strategies() && !strategies.error()}>
         <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
           <TabsList variant="line" size="sm" accessibilityLabel="回测视图">
-            <TabsTrigger value="parameterized">参数回测</TabsTrigger>
-            <TabsTrigger value="evaluation">建议后验</TabsTrigger>
+            <TabsTrigger value="parameterized" selected={tab() === "parameterized"}>参数回测</TabsTrigger>
+            <TabsTrigger value="evaluation" selected={tab() === "evaluation"}>建议后验</TabsTrigger>
           </TabsList>
           <TabsContent value="parameterized" class="min-w-0 pt-3">
             <ParameterizedTab strategies={strategies()!} />

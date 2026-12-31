@@ -15,12 +15,9 @@ import {
   Field,
   FieldError,
   FieldLabel,
-  Input,
-  Select,
   Tabs,
   TabsContent,
   TabsList,
-  TabsTrigger,
   Table,
   toast,
   TableBody,
@@ -29,7 +26,7 @@ import {
   TableHeader,
   TableRow,
 } from "nsh-ui";
-import { Button } from "./components/ui";
+import { Button, Input, Select, TabsTrigger } from "./components/ui";
 import {
   type IntelligenceItem,
   type IntelligenceSearchResult,
@@ -981,10 +978,10 @@ export function DataPage(props: { refreshTick?: number }) {
 
       <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
         <TabsList variant="line" size="sm" accessibilityLabel="数据中心视图">
-          <TabsTrigger value="market" class={tab() === "market" ? "font-medium text-foreground" : "text-muted-foreground"}>行情查询</TabsTrigger>
-          <TabsTrigger value="overview" class={tab() === "overview" ? "font-medium text-foreground" : "text-muted-foreground"}>数据概览</TabsTrigger>
-          <TabsTrigger value="intelligence" class={tab() === "intelligence" ? "font-medium text-foreground" : "text-muted-foreground"}>情报</TabsTrigger>
-          <TabsTrigger value="sentiment" class={tab() === "sentiment" ? "font-medium text-foreground" : "text-muted-foreground"}>市场情绪</TabsTrigger>
+          <TabsTrigger value="market" selected={tab() === "market"}>行情查询</TabsTrigger>
+          <TabsTrigger value="overview" selected={tab() === "overview"}>数据概览</TabsTrigger>
+          <TabsTrigger value="intelligence" selected={tab() === "intelligence"}>情报</TabsTrigger>
+          <TabsTrigger value="sentiment" selected={tab() === "sentiment"}>市场情绪</TabsTrigger>
         </TabsList>
         <TabsContent value="market" class="min-w-0 gap-4 pt-3">
       <View class="flex-row flex-wrap items-end gap-2 rounded-(--radius-md) border border-border bg-card p-3">

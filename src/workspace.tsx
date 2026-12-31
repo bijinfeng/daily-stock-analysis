@@ -178,11 +178,13 @@ function SummaryOverview(props: {
   onOpenHistory: () => void;
   onRetry: () => void;
 }) {
+  const unavailable = () => !!props.error || props.loading;
+  const offlineNote = () => props.loading ? "正在加载首页概览。" : "离线或服务不可用，暂无法统计；恢复连接后重试。";
   return (
     <View class="gap-2">
       <SectionHeader
         title="需要处理"
-        meta={props.loading ? "正在汇总" : `${props.alertCount} 条启用提醒 · ${props.watchCount} 只自选`}
+        meta={props.loading ? "正在汇总" : props.error ? "离线，暂无法统计" : `${props.alertCount} 条启用提醒 · ${props.watchCount} 只自选`}
       />
       <If when={props.error}>
         <ErrorAlert title="无法加载首页概览" error={props.error} onRetry={props.onRetry} />
@@ -193,8 +195,8 @@ function SummaryOverview(props: {
             <Icon icon={CircleAlert} size={16} class="text-warning" />
           </ItemMedia>
           <ItemContent>
-            <ItemTitle>启用中的提醒规则：{props.alertCount} 条</ItemTitle>
-            <ItemDescription>{props.alertCount > 0 ? `${props.alertCount} 条规则将在触发时通知你。` : "暂无启用中的提醒，可随时创建价格提醒。"}</ItemDescription>
+            <ItemTitle>启用中的提醒规则：{unavailable() ? "—" : `${props.alertCount} 条`}</ItemTitle>
+            <ItemDescription>{unavailable() ? offlineNote() : props.alertCount > 0 ? `${props.alertCount} 条规则将在触发时通知你。` : "暂无启用中的提醒，可随时创建价格提醒。"}</ItemDescription>
           </ItemContent>
           <ItemActions>
             <Button variant="outline" size="xs" onPress={props.onOpenAlerts}>查看提醒</Button>
@@ -206,8 +208,8 @@ function SummaryOverview(props: {
             <Icon icon={Star} size={16} class="text-info" />
           </ItemMedia>
           <ItemContent>
-            <ItemTitle>自选股票：{props.watchCount} 只</ItemTitle>
-            <ItemDescription>{props.watchCount > 0 ? `正在关注 ${props.watchCount} 只股票，点击查看最新行情。` : "还没有自选股票，去数据中心添加关注。"}</ItemDescription>
+            <ItemTitle>自选股票：{unavailable() ? "—" : `${props.watchCount} 只`}</ItemTitle>
+            <ItemDescription>{unavailable() ? offlineNote() : props.watchCount > 0 ? `正在关注 ${props.watchCount} 只股票，点击查看最新行情。` : "还没有自选股票，去数据中心添加关注。"}</ItemDescription>
           </ItemContent>
           <ItemActions>
             <Button variant="outline" size="xs" onPress={props.onOpenData}>查看行情</Button>
@@ -219,8 +221,8 @@ function SummaryOverview(props: {
             <Icon icon={Calendar} size={16} class="text-muted-foreground" />
           </ItemMedia>
           <ItemContent>
-            <ItemTitle>分析历史：{props.historyCount} 条</ItemTitle>
-            <ItemDescription>{props.historyCount > 0 ? `已保存 ${props.historyCount} 份分析报告，可随时回看。` : "完成一次快速分析后，报告会保存在这里。"}</ItemDescription>
+            <ItemTitle>分析历史：{unavailable() ? "—" : `${props.historyCount} 条`}</ItemTitle>
+            <ItemDescription>{unavailable() ? offlineNote() : props.historyCount > 0 ? `已保存 ${props.historyCount} 份分析报告，可随时回看。` : "完成一次快速分析后，报告会保存在这里。"}</ItemDescription>
           </ItemContent>
           <ItemActions>
             <Button variant="outline" size="xs" onPress={props.onOpenHistory}>查看详情</Button>
@@ -305,7 +307,7 @@ function WatchlistTable(props: {
 }) {
   return (
     <View class="min-w-0 gap-2">
-      <SectionHeader title="重点自选" meta={`共 ${props.codes.length} 只`} />
+      <SectionHeader title="重点自选" meta={props.loading ? "正在加载" : props.error ? "离线，暂无法统计" : `共 ${props.codes.length} 只`} />
       <If when={props.loading}>
         <LoadingCard rows={2} label="正在加载自选列表" />
       </If>
@@ -400,7 +402,7 @@ function RecentAnalyses(props: {
 }) {
   return (
     <View class="min-w-0 gap-2">
-      <SectionHeader title={props.title ?? "最近分析"} meta={`共 ${props.total} 条`} />
+      <SectionHeader title={props.title ?? "最近分析"} meta={props.loading ? "正在加载" : props.error ? "离线，暂无法统计" : `共 ${props.total} 条`} />
       <If when={props.loading}>
         <LoadingCard rows={3} label="正在加载最近分析" />
       </If>
@@ -654,9 +656,9 @@ export function HomePage(props: {
       <Tabs value={tab()} class="flex-1 min-h-0" onChange={({ value }) => tab.set(value)}>
         <View class="flex-row items-center justify-between gap-3 border-b border-border bg-background px-4">
           <TabsList variant="line" size="sm" accessibilityLabel="工作台视图">
-            <TabsTrigger value="overview">概览</TabsTrigger>
-            <TabsTrigger value="signals">决策信号</TabsTrigger>
-            <TabsTrigger value="tasks">分析任务</TabsTrigger>
+            <TabsTrigger value="overview" selected={tab() === "overview"}>概览</TabsTrigger>
+            <TabsTrigger value="signals" selected={tab() === "signals"}>决策信号</TabsTrigger>
+            <TabsTrigger value="tasks" selected={tab() === "tasks"}>分析任务</TabsTrigger>
           </TabsList>
           <View class="flex-row items-center gap-2">
             <Button variant="ghost" size="xs" onPress={props.onOpenAgent}>
@@ -702,7 +704,7 @@ export function HomePage(props: {
                       <MarketOverview
                         quote={quotes()?.[firstCode()] ?? null}
                         loading={(quotes.loading() && !quotes()) || (watchlist.loading() && !watchlist())}
-                        error={null}
+                        error={watchlist.error() ?? quotes.error()}
                         hasWatchlist={codes().length > 0}
                         onRetry={() => { refresh(); quotes.refetch(); }}
                       />

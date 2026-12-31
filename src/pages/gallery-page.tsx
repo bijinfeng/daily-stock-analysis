@@ -639,10 +639,10 @@ export function GalleryPage() {
       />
       <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
         <TabsList variant="line" size="sm" accessibilityLabel="画廊视图">
-          <TabsTrigger value="foundations">基础</TabsTrigger>
-          <TabsTrigger value="forms">表单</TabsTrigger>
-          <TabsTrigger value="data">数据与反馈</TabsTrigger>
-          <TabsTrigger value="overlays">弹层</TabsTrigger>
+          <TabsTrigger value="foundations" selected={tab() === "foundations"}>基础</TabsTrigger>
+          <TabsTrigger value="forms" selected={tab() === "forms"}>表单</TabsTrigger>
+          <TabsTrigger value="data" selected={tab() === "data"}>数据与反馈</TabsTrigger>
+          <TabsTrigger value="overlays" selected={tab() === "overlays"}>弹层</TabsTrigger>
         </TabsList>
         <TabsContent value="foundations" class="min-w-0 pt-3">
           <FoundationsTab />
