@@ -277,10 +277,11 @@ jobs:
       - name: Generate signed update manifest
         env:
           TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
           PREV_TAG: ${{ needs.validate.outputs.prev_tag }}
         run: |
           set -euo pipefail
-          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.tar.zst' -o -name '*.dmg' \) | sort)
+          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name "*-${VERSION}-*.tar.gz" -o -name "*-${VERSION}-*.zip" -o -name "*-${VERSION}-*.tar.zst" -o -name "*-${VERSION}-*.dmg" \) | sort)
           if [ "${#ARCHIVES[@]}" -eq 0 ]; then echo "no desktop archives found" >&2; exit 1; fi
           ARGS=("${ARCHIVES[@]}"
             --notes release-notes.md
@@ -298,10 +299,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.tar.zst' -o -name '*.dmg' \) | sort)
-          ASSETS=("${ARCHIVES[@]}" latest.json latest.json.sig)
+          mapfile -t ARCHIVES < <(find dist/desktop -type f \( -name "*-${VERSION}-*.tar.gz" -o -name "*-${VERSION}-*.zip" -o -name "*-${VERSION}-*.tar.zst" -o -name "*-${VERSION}-*.dmg" \) | sort)
+          mapfile -t SERVER_ASSETS < <(find dist/server -type f -name '*.tar.gz' | sort)
+          ASSETS=("${ARCHIVES[@]}" "${SERVER_ASSETS[@]}" latest.json latest.json.sig)
           shopt -s nullglob
           for file in *.patch notes*.md; do
             ASSETS+=("$file")
