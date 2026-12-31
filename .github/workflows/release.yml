@@ -24,7 +24,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
   RUST_TOOLCHAIN: "1.97.1"
-  NSH_VERSION: "0.11.1"
+  NSH_VERSION: "0.12.0"
   REGISTRY: ghcr.io
   IMAGE_NAME: bijinfeng/daily-stock-analysis
 
@@ -163,7 +163,7 @@ jobs:
           rm -rf release-dist
           mkdir -p release-dist
           if [ "${{ matrix.target }}" = macos ]; then
-            # NSH 0.11.1 already names archives <name>-<version>-macos-<arch>.
+            # NSH 0.12.0 already names archives <name>-<version>-macos-<arch>.
             # Keep that updater-owned name; do not append the arch a second time.
             # Restrict the scan to .nsh/out's top level so archives embedded in
             # an intermediate .app bundle are never uploaded as release assets.

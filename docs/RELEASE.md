@@ -46,7 +46,7 @@ nsh keygen keys/update
 `.github/workflows/ci.yml` 在 push / PR 到 `main` 时运行：
 
 - **rust**：Rust 1.97.1 + cargo cache → `cargo test`、`(cd server && cargo test)`、`(cd xtask && cargo test)`。
-- **ui**：安装 Linux 依赖（`libgtk-4-dev`、`libwebkit2gtk-4.1-dev`、`clang` 等）、Rust 1.97.1 + `wasm32-unknown-unknown`、`native-shell/setup-nsh@v1`（pin 0.11.1）→ `nsh check && nsh test`。
+- **ui**：安装 Linux 依赖（`libgtk-4-dev`、`libwebkit2gtk-4.1-dev`、`clang` 等）、Rust 1.97.1 + `wasm32-unknown-unknown`、`native-shell/setup-nsh@v1`（pin 0.12.0）→ `nsh check && nsh test`。
 
 ## 发版步骤
 
@@ -60,7 +60,7 @@ nsh keygen keys/update
 
 3. `.github/workflows/release.yml` 自动执行：
    - `validate`：校验 tag（`vX.Y.Z`）与 `nsh.json` `version` 一致，并找出上一个版本 tag。
-   - `desktop`：ubuntu（linux）、`macos-15` 原生 ARM（aarch64）、`macos-15-intel` 原生 Intel（x86_64）和 windows 四个矩阵项，分别运行 `nsh package --target linux|macos|windows`。两个 macOS 项都走相同的证书导入和签名流程；NSH 0.11.1 已按 `macos-aarch64` / `macos-x86_64` 生成 updater 归档名，CI 保留该标准名，只上传 `.nsh/out` 顶层的最终归档（不上传 `.app` 目录及其内部资源）。Windows job 先安装 Inno Setup 6，产物包含 `<Name>-setup.exe` 一键安装包（及 `<Name>.iss`）。服务端只在 ARM macOS 项构建（避免重复构建），并上传 `dsa-server-<version>-macos-aarch64.tar.gz`；Windows 上传 `dsa-server-<version>-windows-x86_64.zip`。
+   - `desktop`：ubuntu（linux）、`macos-15` 原生 ARM（aarch64）、`macos-15-intel` 原生 Intel（x86_64）和 windows 四个矩阵项，分别运行 `nsh package --target linux|macos|windows`。两个 macOS 项都走相同的证书导入和签名流程；NSH 0.12.0 已按 `macos-aarch64` / `macos-x86_64` 生成 updater 归档名，CI 保留该标准名，只上传 `.nsh/out` 顶层的最终归档（不上传 `.app` 目录及其内部资源）。Windows job 先安装 Inno Setup 6，产物包含 `<Name>-setup.exe` 一键安装包（及 `<Name>.iss`）。服务端只在 ARM macOS 项构建（避免重复构建），并上传 `dsa-server-<version>-macos-aarch64.tar.gz`；Windows 上传 `dsa-server-<version>-windows-x86_64.zip`。
    - `server`：`cargo build --release --locked -p dsa-server`（standard 档）+ `nsh package --target web`，打包 `dsa-server-<version>-linux-x86_64.tar.gz` 与 `dsa-web-<version>.tar.gz`。
    - `docker`：构建并推送 `ghcr.io/bijinfeng/daily-stock-analysis`（`latest`、semver 版本 tag、sha 短 tag，`DSA_FEATURES=standard`，`linux/amd64`）。
    - `release`：写入签名私钥，生成/读取 `CHANGES.md`（缺省用上一 tag 的 `git log`），下载上一版本归档并生成差分补丁，运行 `nsh update-manifest`（只接收桌面归档，排除 `dsa-server-*` / `dsa-web-*`），用 `gh` 创建 GitHub Release 并上传桌面归档、Windows `<Name>-setup.exe`/`.iss`、三平台服务端二进制、补丁、`latest.json`、`latest.json.sig`、`notes*.md`。desktop artifact 名称按 target+arch 唯一；macOS 归档文件名也带架构，因此 `merge-multiple` 和 updater 清单不会互相覆盖。
