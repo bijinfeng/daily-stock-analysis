@@ -116,20 +116,19 @@ function QuickAnalysis(props: {
     <Card class="border-border bg-card shadow-none">
       <CardHeader class="gap-1">
         <CardTitle class="text-sm">快速分析</CardTitle>
-        <CardDescription class="text-xs">输入代码即可生成一份新的分析报告。</CardDescription>
+        <CardDescription class="text-xs">输入代码创建分析，或输入问题后点击「策略问股」（不会自动发送）。</CardDescription>
       </CardHeader>
       <CardContent class="gap-3">
         <View class="flex-row items-end gap-2">
           <View class="min-w-0 flex-1 gap-1">
-            <Text class="text-xs font-medium text-muted-foreground">股票代码</Text>
+            <Text class="text-xs font-medium text-muted-foreground">股票代码或问题</Text>
             <Input
               value={props.query}
               onChange={({ value }) => props.onQuery(value)}
               onSubmit={() => props.onSubmit()}
-              placeholder="例如 600519、AAPL"
+              placeholder="例如 600519、AAPL，或输入问题"
               accessibilityLabel="股票代码或名称"
               cleanable={true}
-              maxLength={16}
               invalid={!!props.error}
             />
           </View>
@@ -513,7 +512,7 @@ export function HomePage(props: {
   refreshTick?: number;
   onQuery: (value: string) => void;
   onPick: (value: string) => void;
-  onOpenAgent: () => void;
+  onOpenAgent: (question?: string) => void;
   onRunScan: () => void;
   onOpenAlerts: () => void;
   onOpenData: () => void;
@@ -662,7 +661,7 @@ export function HomePage(props: {
             <TabsTrigger value="tasks" selected={tab() === "tasks"}>分析任务</TabsTrigger>
           </TabsList>
           <View class="flex-row items-center gap-2">
-            <Button variant="ghost" size="xs" onPress={props.onOpenAgent}>
+            <Button variant="ghost" size="xs" onPress={() => props.onOpenAgent(props.query)}>
               <Icon icon={Sparkles} size={14} class="text-current" />
               <Text class="text-xs text-current">策略问股</Text>
             </Button>
@@ -720,8 +719,8 @@ export function HomePage(props: {
                       onPick={props.onPick}
                       onViewReport={() => {
                         const code = analyzeResult()?.meta?.stock_code;
-                        if (code) props.onQuery(code);
-                        props.onOpenAgent();
+                        if (code) props.onPick(code);
+                        else props.onOpenAgent();
                       }}
                     />
                   </View>
