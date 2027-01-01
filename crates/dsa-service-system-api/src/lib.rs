@@ -676,6 +676,14 @@ fn legacy_import_error(error: import_core::ImportError) -> ApiError {
         import_core::ImportError::Validation(_) => {
             ApiError::unprocessable(error.to_string())
         }
+        import_core::ImportError::IdentityConflict(ref conflicts) => {
+            let message = error.to_string();
+            ApiError::conflict_code_with_details(
+                "legacy_import_identity_conflict",
+                message,
+                json!({"conflicts": conflicts}),
+            )
+        }
         other => ApiError::internal_error(format!("legacy import: {other}")),
     }
 }
@@ -1615,5 +1623,79 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(invalid_kind["error"], "invalid_import_kind");
+    }
+
+    #[tokio::test]
+    async fn legacy_import_identity_conflict_returns_structured_409_without_writes() {
+        let legacy = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(legacy.path().join("stock_analysis.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE portfolio_accounts (\
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT, name TEXT NOT NULL, broker TEXT, \
+                 market TEXT NOT NULL DEFAULT 'cn', base_currency TEXT NOT NULL DEFAULT 'CNY', \
+                 is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT, updated_at TEXT);\
+             CREATE TABLE portfolio_trades (\
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 account_id INTEGER NOT NULL REFERENCES portfolio_accounts(id) ON DELETE CASCADE, \
+                 trade_uid TEXT, symbol TEXT NOT NULL, market TEXT NOT NULL DEFAULT 'cn', \
+                 currency TEXT NOT NULL DEFAULT 'CNY', trade_date TEXT NOT NULL, side TEXT NOT NULL, \
+                 quantity REAL NOT NULL, price REAL NOT NULL, fee REAL NOT NULL DEFAULT 0, \
+                 tax REAL NOT NULL DEFAULT 0, note TEXT, dedup_hash TEXT, created_at TEXT);\
+             INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency) \
+                 VALUES (1, 'owner', '源账户 B', 'source-broker', 'cn', 'CNY');\
+             INSERT INTO portfolio_trades(id, account_id, trade_uid, symbol, trade_date, side, quantity, price, dedup_hash) \
+                 VALUES (77, 1, 'source-trade-1', '600519', '2026-01-02', 'buy', 100.0, 1500.0, 'source-hash-1');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(db_dir.path().join("current.db")).unwrap());
+        db.migrate().unwrap();
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency) \
+                 VALUES (1, 'owner', '目标账户 A', 'target-broker', 'cn', 'CNY')",
+                [],
+            )
+            .unwrap();
+        let state = state_with_db(db.clone());
+        let path = legacy.path().to_string_lossy().into_owned();
+
+        let (status, conflict) = call(
+            state,
+            "POST",
+            "/api/v1/system/config/legacy-import/apply",
+            Some(json!({"path": path, "kinds": ["database"], "confirm": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["error"], "legacy_import_identity_conflict");
+        assert!(conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("身份冲突"));
+        let conflicts = conflict["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1, "{conflict}");
+        assert_eq!(conflicts[0]["table"], "portfolio_accounts");
+        assert_eq!(conflicts[0]["kind"], "same_primary_key_different_identity");
+        assert_eq!(conflicts[0]["key"]["id"], 1);
+        assert_eq!(conflicts[0]["fields"], json!(["name", "broker"]));
+        assert!(conflicts[0].get("referenced_table").is_none());
+
+        let conn = db.connection().unwrap();
+        let (name, trade_count): (String, i64) = conn
+            .query_row(
+                "SELECT name, (SELECT COUNT(*) FROM portfolio_trades) FROM portfolio_accounts WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "目标账户 A");
+        assert_eq!(trade_count, 0);
+        drop(conn);
+        assert!(dsa_service_config::load_system_config(&db).is_empty());
+        assert!(!db_dir.path().join("backups").exists());
     }
 }

@@ -55,6 +55,196 @@ const INTERNAL_TABLES: &[&str] = &[
     "database_instance_meta",
 ];
 
+/// Foreign keys that are enforced by portfolio services but are not declared
+/// in SQLite (or are declared only on some tables). They must be checked too:
+/// a valid numeric ID is not evidence that it identifies the same parent.
+const IMPLICIT_FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
+    ("portfolio_trades", "account_id", "portfolio_accounts", "id"),
+    ("portfolio_cash_ledger", "account_id", "portfolio_accounts", "id"),
+    ("portfolio_corporate_actions", "account_id", "portfolio_accounts", "id"),
+    ("portfolio_positions", "account_id", "portfolio_accounts", "id"),
+    ("portfolio_position_lots", "account_id", "portfolio_accounts", "id"),
+    ("portfolio_position_lots", "source_trade_id", "portfolio_trades", "id"),
+    ("portfolio_daily_snapshots", "account_id", "portfolio_accounts", "id"),
+];
+
+/// Fields that are lifecycle/bookkeeping metadata rather than identity. Every
+/// other shared, non-primary-key column is compared when the same key already
+/// exists in the target. Unknown tables use all shared non-PK columns.
+fn is_non_identity_column(table: &str, column: &str) -> bool {
+    matches!(
+        (table, column),
+        ("portfolio_accounts", "is_active" | "updated_at")
+            | ("portfolio_trades", "note" | "created_at")
+    )
+}
+
+type SqlValue = rusqlite::types::Value;
+type SqlRow = BTreeMap<String, SqlValue>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UniqueKey {
+    columns: Vec<String>,
+    /// Columns that must be non-NULL for a partial `WHERE col IS NOT NULL`
+    /// unique index to apply to a row.
+    required_not_null: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnAffinity {
+    Integer,
+    Real,
+    Text,
+    Numeric,
+    Blob,
+}
+
+#[derive(Debug, Clone)]
+struct TargetTableMeta {
+    columns: Vec<String>,
+    primary_key: Vec<String>,
+    unique_keys: Vec<UniqueKey>,
+    /// Effective value of each target column when a legacy source omits it.
+    defaults: BTreeMap<String, SqlValue>,
+    /// Target column affinities, used to compare source values with what
+    /// SQLite will store after inserting into the target schema.
+    affinities: BTreeMap<String, ColumnAffinity>,
+}
+
+#[derive(Debug, Clone)]
+struct ForeignKey {
+    columns: Vec<String>,
+    parent_table: String,
+    parent_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowAction {
+    Insert,
+    SameRowDuplicate,
+    NaturalDuplicate,
+    Conflict,
+}
+
+#[derive(Debug, Clone)]
+struct PlannedRow {
+    /// Shared source/target columns only; these are the columns inserted.
+    values: SqlRow,
+    /// Target-shaped row: shared columns normalized to target affinity plus
+    /// target defaults for omitted columns. Used for identity/key comparison.
+    effective_values: SqlRow,
+    pk_values: Option<Vec<SqlValue>>,
+    action: RowAction,
+}
+
+#[derive(Debug, Clone)]
+struct TablePlan {
+    table: String,
+    columns: Vec<String>,
+    meta: TargetTableMeta,
+    identity_columns: Vec<String>,
+    rows: Vec<PlannedRow>,
+}
+
+#[derive(Debug, Clone)]
+struct MergePlan {
+    tables: Vec<TablePlan>,
+}
+
+/// Why a source row cannot be merged without risking a wrong identity link.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityConflictKind {
+    /// The source and target rows share a primary key but not their identity.
+    SamePrimaryKeyDifferentIdentity,
+    /// A unique key resolves to a target row with a different identity.
+    SameUniqueKeyDifferentIdentity,
+    /// A child row references a parent whose identity differs in the target.
+    ReferenceIdentityMismatch,
+    /// A child row references a source parent that cannot be proven to map to
+    /// the target record with the same key (no implicit ID remapping).
+    UnresolvedReference,
+    /// A write hit an unexpected uniqueness conflict after preflight.
+    UnexpectedConstraintConflict,
+}
+
+/// A machine-readable identity conflict returned by legacy database import.
+///
+/// `key` identifies the source row (primary key, or the colliding unique key);
+/// `fields` lists identity fields that differ from the target row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IdentityConflict {
+    pub table: String,
+    pub key: BTreeMap<String, Value>,
+    pub kind: IdentityConflictKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referenced_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referenced_key: Option<BTreeMap<String, Value>>,
+}
+
+impl IdentityConflict {
+    /// Human-readable summary used by the error message and API response.
+    pub fn summary(&self) -> String {
+        let key = format_key(self.key.iter().map(|(k, v)| (k.as_str(), v)));
+        let fields = if self.fields.is_empty() {
+            String::new()
+        } else {
+            format!("；不同字段：{}", self.fields.join(", "))
+        };
+        match self.kind {
+            IdentityConflictKind::SamePrimaryKeyDifferentIdentity => format!(
+                "{}[{key}] 与目标同 ID 记录身份不同{fields}",
+                self.table
+            ),
+            IdentityConflictKind::SameUniqueKeyDifferentIdentity => format!(
+                "{}[{key}] 与目标唯一键记录身份不同{fields}",
+                self.table
+            ),
+            IdentityConflictKind::ReferenceIdentityMismatch => {
+                let reference = self.referenced_table.as_deref().unwrap_or("未知表");
+                let referenced_key = self
+                    .referenced_key
+                    .as_ref()
+                    .map(|map| format_key(map.iter().map(|(k, v)| (k.as_str(), v))))
+                    .unwrap_or_default();
+                format!(
+                    "{}[{key}] 的引用指向身份不同的 {reference}[{referenced_key}]{fields}",
+                    self.table
+                )
+            }
+            IdentityConflictKind::UnresolvedReference => {
+                let reference = self.referenced_table.as_deref().unwrap_or("未知表");
+                format!(
+                    "{}[{key}] 引用 {reference} 的记录无法确认同身份，拒绝隐式重映射",
+                    self.table
+                )
+            }
+            IdentityConflictKind::UnexpectedConstraintConflict => format!(
+                "{}[{key}] 写入时仍有未预检到的唯一约束冲突",
+                self.table
+            ),
+        }
+    }
+}
+
+fn format_key<'a>(parts: impl Iterator<Item = (&'a str, &'a Value)>) -> String {
+    parts
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_identity_conflicts(conflicts: &[IdentityConflict]) -> String {
+    conflicts
+        .iter()
+        .map(IdentityConflict::summary)
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
     #[error("旧数据目录不存在：{}", .0.display())]
@@ -67,6 +257,8 @@ pub enum ImportError {
     ConfirmRequired,
     #[error("旧数据校验失败：{}", .0.join("; "))]
     Validation(Vec<String>),
+    #[error("旧数据导入存在身份冲突，已拒绝且未写入：{}", format_identity_conflicts(.0))]
+    IdentityConflict(Vec<IdentityConflict>),
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
     #[error("io error: {0}")]
@@ -1077,55 +1269,874 @@ fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>
     rows.collect()
 }
 
-fn merge_database(source_path: &Path, target: &Database) -> Result<BTreeMap<String, usize>> {
+fn sql_value_to_json(value: &SqlValue) -> Value {
+    match value {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(number) => json!(number),
+        SqlValue::Real(number) => serde_json::Number::from_f64(*number)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        SqlValue::Text(text) => json!(text),
+        SqlValue::Blob(bytes) => json!(format!("<blob:{}bytes>", bytes.len())),
+    }
+}
+
+fn row_key_map(columns: &[String], values: &[SqlValue]) -> BTreeMap<String, Value> {
+    columns
+        .iter()
+        .cloned()
+        .zip(values.iter().map(sql_value_to_json))
+        .collect()
+}
+
+fn row_key_values(columns: &[String], row: &SqlRow) -> Option<Vec<SqlValue>> {
+    if columns.is_empty() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(columns.len());
+    for column in columns {
+        let value = row.get(column)?.clone();
+        if matches!(value, SqlValue::Null) {
+            return None;
+        }
+        values.push(value);
+    }
+    Some(values)
+}
+
+fn planned_row_key(meta: &TargetTableMeta, row: &PlannedRow) -> BTreeMap<String, Value> {
+    row.pk_values
+        .as_ref()
+        .map(|values| row_key_map(&meta.primary_key, values))
+        .unwrap_or_default()
+}
+
+fn read_sql_row(row: &rusqlite::Row<'_>, columns: &[String]) -> rusqlite::Result<SqlRow> {
+    let mut values = BTreeMap::new();
+    for (index, column) in columns.iter().enumerate() {
+        values.insert(column.clone(), row.get::<_, SqlValue>(index)?);
+    }
+    Ok(values)
+}
+
+fn find_target_row(
+    conn: &Connection,
+    table: &str,
+    match_columns: &[String],
+    match_values: &[SqlValue],
+    select_columns: &[String],
+) -> rusqlite::Result<Option<SqlRow>> {
+    if match_columns.is_empty() || match_columns.len() != match_values.len() {
+        return Ok(None);
+    }
+    let select = select_columns
+        .iter()
+        .map(|column| quote_ident(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let predicates = match_columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| format!("{} = ?{}", quote_ident(column), index + 1))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let sql = format!(
+        "SELECT {select} FROM {} WHERE {predicates} LIMIT 1",
+        quote_ident(table)
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(match_values.iter()))?;
+    match rows.next()? {
+        Some(row) => Ok(Some(read_sql_row(row, select_columns)?)),
+        None => Ok(None),
+    }
+}
+
+fn load_source_rows(
+    conn: &Connection,
+    table: &str,
+    columns: &[String],
+) -> rusqlite::Result<Vec<SqlRow>> {
+    let select = columns
+        .iter()
+        .map(|column| quote_ident(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select} FROM {}", quote_ident(table));
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(read_sql_row(row, columns)?);
+    }
+    Ok(out)
+}
+
+fn table_primary_key(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let sql = format!("PRAGMA table_info({})", quote_ident(table));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(5)?, row.get::<_, String>(1)?))
+    })?;
+    let mut key_columns = rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(order, _)| *order > 0)
+        .collect::<Vec<_>>();
+    key_columns.sort_by_key(|(order, _)| *order);
+    Ok(key_columns.into_iter().map(|(_, name)| name).collect())
+}
+
+fn column_affinity(declared_type: &str) -> ColumnAffinity {
+    let upper = declared_type.to_ascii_uppercase();
+    if upper.contains("INT") {
+        ColumnAffinity::Integer
+    } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
+        ColumnAffinity::Text
+    } else if upper.is_empty() || upper.contains("BLOB") {
+        ColumnAffinity::Blob
+    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+        ColumnAffinity::Real
+    } else {
+        ColumnAffinity::Numeric
+    }
+}
+
+fn numeric_affinity_value(value: SqlValue, prefer_real: bool) -> SqlValue {
+    match value {
+        SqlValue::Integer(number) if prefer_real => SqlValue::Real(number as f64),
+        SqlValue::Real(number) if !prefer_real => {
+            if number.is_finite()
+                && number.fract() == 0.0
+                && number >= i64::MIN as f64
+                && number <= i64::MAX as f64
+            {
+                SqlValue::Integer(number as i64)
+            } else {
+                SqlValue::Real(number)
+            }
+        }
+        SqlValue::Text(text) => {
+            let trimmed = text.trim();
+            if let Ok(number) = trimmed.parse::<i64>() {
+                if prefer_real {
+                    SqlValue::Real(number as f64)
+                } else {
+                    SqlValue::Integer(number)
+                }
+            } else if let Ok(number) = trimmed.parse::<f64>() {
+                if number.is_finite() {
+                    numeric_affinity_value(SqlValue::Real(number), prefer_real)
+                } else {
+                    SqlValue::Text(text)
+                }
+            } else {
+                SqlValue::Text(text)
+            }
+        }
+        other => other,
+    }
+}
+
+fn real_as_sqlite_text(number: f64) -> String {
+    let mut text = format!("{number}");
+    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+        text.push_str(".0");
+    }
+    text
+}
+
+fn apply_column_affinity(value: SqlValue, affinity: ColumnAffinity) -> SqlValue {
+    match affinity {
+        ColumnAffinity::Integer | ColumnAffinity::Numeric => {
+            numeric_affinity_value(value, false)
+        }
+        ColumnAffinity::Real => numeric_affinity_value(value, true),
+        ColumnAffinity::Text => match value {
+            SqlValue::Integer(number) => SqlValue::Text(number.to_string()),
+            SqlValue::Real(number) => SqlValue::Text(real_as_sqlite_text(number)),
+            other => other,
+        },
+        ColumnAffinity::Blob => value,
+    }
+}
+
+/// Recognizes the simple `WHERE col IS NOT NULL` predicates used by partial
+/// unique indexes such as `ix_portfolio_cash_source_uid`. Unsupported partial
+/// predicates are skipped here and still fail closed on insert if unexpected.
+fn partial_index_not_null_columns(
+    conn: &Connection,
+    table: &str,
+    index: &str,
+) -> rusqlite::Result<Option<Vec<String>>> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1 AND tbl_name = ?2",
+            rusqlite::params![index, table],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(None);
+    };
+    let lower = sql.to_ascii_lowercase();
+    let Some(position) = lower.find(" where ") else {
+        return Ok(None);
+    };
+    let predicate = sql[position + " where ".len()..].trim().trim_end_matches(';');
+    let mut required = Vec::new();
+    for clause in predicate.split(" AND ") {
+        let tokens = clause
+            .trim()
+            .trim_matches(['(', ')'])
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        if tokens.len() != 4
+            || !tokens[1].eq_ignore_ascii_case("IS")
+            || !tokens[2].eq_ignore_ascii_case("NOT")
+            || !tokens[3].trim_matches(['(', ')']).eq_ignore_ascii_case("NULL")
+        {
+            return Ok(None);
+        }
+        let column = tokens[0]
+            .trim_matches(['"', '`', '[', ']', '(', ')']);
+        if column.is_empty() {
+            return Ok(None);
+        }
+        required.push(column.to_owned());
+    }
+    if required.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(required))
+    }
+}
+
+fn load_target_table_meta(
+    conn: &Connection,
+    table: &str,
+) -> rusqlite::Result<TargetTableMeta> {
+    let primary_key = table_primary_key(conn, table)?;
+    let mut columns = Vec::new();
+    let mut column_defaults = Vec::new();
+    let mut affinities = BTreeMap::new();
+    {
+        let sql = format!("PRAGMA table_info({})", quote_ident(table));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (name, declared_type, default_expression) = row?;
+            let affinity = column_affinity(&declared_type);
+            columns.push(name.clone());
+            affinities.insert(name, affinity);
+            column_defaults.push((column_defaults.len(), default_expression));
+        }
+    }
+    let mut defaults = BTreeMap::new();
+    for (index, default_expression) in column_defaults {
+        let column = &columns[index];
+        let raw = match default_expression {
+            Some(expression) => conn.query_row(
+                &format!("SELECT {expression}"),
+                [],
+                |row| row.get::<_, SqlValue>(0),
+            )?,
+            None => SqlValue::Null,
+        };
+        let affinity = affinities.get(column).copied().unwrap_or(ColumnAffinity::Blob);
+        defaults.insert(column.clone(), apply_column_affinity(raw, affinity));
+    }
+    let mut unique_keys = Vec::new();
+
+    let indexes = {
+        let sql = format!("PRAGMA index_list({})", quote_ident(table));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? != 0,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (name, unique, origin, partial) in indexes {
+        if !unique || origin == "pk" {
+            continue;
+        }
+        let required_not_null = if partial {
+            match partial_index_not_null_columns(conn, table, &name)? {
+                Some(columns) => columns,
+                None => continue,
+            }
+        } else {
+            Vec::new()
+        };
+        let sql = format!("PRAGMA index_info({})", quote_ident(&name));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(2)?))
+        })?;
+        let mut indexed = Vec::new();
+        let mut valid = true;
+        for item in rows {
+            let (sequence, column) = item?;
+            match column {
+                Some(column) => indexed.push((sequence, column)),
+                None => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        indexed.sort_by_key(|(sequence, _)| *sequence);
+        let indexed: Vec<String> = indexed.into_iter().map(|(_, column)| column).collect();
+        if indexed.is_empty() {
+            continue;
+        }
+        let key = UniqueKey {
+            columns: indexed,
+            required_not_null,
+        };
+        if !unique_keys.contains(&key) {
+            unique_keys.push(key);
+        }
+    }
+    Ok(TargetTableMeta {
+        columns,
+        primary_key,
+        unique_keys,
+        defaults,
+        affinities,
+    })
+}
+
+fn identity_columns(table: &str, target_columns: &[String], meta: &TargetTableMeta) -> Vec<String> {
+    target_columns
+        .iter()
+        .filter(|column| {
+            !meta.primary_key.contains(column) && !is_non_identity_column(table, column)
+        })
+        .cloned()
+        .collect()
+}
+
+fn differing_identity_fields(
+    identity_columns: &[String],
+    source: &SqlRow,
+    target: &SqlRow,
+) -> Vec<String> {
+    identity_columns
+        .iter()
+        .filter(|column| source.get(*column) != target.get(*column))
+        .cloned()
+        .collect()
+}
+
+fn effective_row(meta: &TargetTableMeta, source: &SqlRow) -> SqlRow {
+    let mut effective = meta.defaults.clone();
+    for (column, value) in source {
+        let affinity = meta
+            .affinities
+            .get(column)
+            .copied()
+            .unwrap_or(ColumnAffinity::Blob);
+        effective.insert(
+            column.clone(),
+            apply_column_affinity(value.clone(), affinity),
+        );
+    }
+    effective
+}
+
+fn key_token(values: &[SqlValue]) -> String {
+    format!("{values:?}")
+}
+
+fn push_unique_foreign_key(out: &mut Vec<ForeignKey>, foreign_key: ForeignKey) {
+    if !out.iter().any(|existing| {
+        existing.columns == foreign_key.columns
+            && existing.parent_table == foreign_key.parent_table
+            && existing.parent_columns == foreign_key.parent_columns
+    }) {
+        out.push(foreign_key);
+    }
+}
+
+fn load_foreign_keys(
+    conn: &Connection,
+    table: &str,
+    target_columns: &[String],
+) -> rusqlite::Result<Vec<ForeignKey>> {
+    let mut out = Vec::new();
+    let grouped = {
+        let sql = format!("PRAGMA foreign_key_list({})", quote_ident(table));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut grouped: BTreeMap<i64, Vec<(i64, String, String, Option<String>)>> =
+            BTreeMap::new();
+        for row in rows {
+            let (id, sequence, parent_table, from, to) = row?;
+            grouped
+                .entry(id)
+                .or_default()
+                .push((sequence, parent_table, from, to));
+        }
+        grouped
+    };
+    for (_, mut items) in grouped {
+        items.sort_by_key(|(sequence, _, _, _)| *sequence);
+        let parent_table = items[0].1.clone();
+        let columns: Vec<String> = items.iter().map(|(_, _, from, _)| from.clone()).collect();
+        let parent_columns = if items.iter().all(|(_, _, _, to)| to.is_some()) {
+            items
+                .iter()
+                .map(|(_, _, _, to)| to.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        } else {
+            table_primary_key(conn, &parent_table)?
+        };
+        if columns.len() == parent_columns.len() && !columns.is_empty() {
+            push_unique_foreign_key(
+                &mut out,
+                ForeignKey {
+                    columns,
+                    parent_table,
+                    parent_columns,
+                },
+            );
+        }
+    }
+    for (child, column, parent_table, parent_column) in IMPLICIT_FOREIGN_KEYS {
+        if *child != table || !target_columns.contains(&column.to_string()) {
+            continue;
+        }
+        let parent_columns = table_columns(conn, parent_table)?;
+        if !parent_columns.contains(&parent_column.to_string()) {
+            continue;
+        }
+        push_unique_foreign_key(
+            &mut out,
+            ForeignKey {
+                columns: vec![(*column).to_owned()],
+                parent_table: (*parent_table).to_owned(),
+                parent_columns: vec![(*parent_column).to_owned()],
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn find_source_parent<'a>(
+    plans: &'a [TablePlan],
+    parent_table: &str,
+    parent_columns: &[String],
+    values: &[SqlValue],
+) -> Option<&'a PlannedRow> {
+    let plan = plans.iter().find(|plan| plan.table == parent_table)?;
+    plan.rows.iter().find(|row| {
+        parent_columns
+            .iter()
+            .zip(values)
+            .all(|(column, value)| row.effective_values.get(column) == Some(value))
+    })
+}
+
+fn validate_references(
+    target: &Connection,
+    plans: &[TablePlan],
+) -> Result<Vec<IdentityConflict>> {
+    let mut conflicts = Vec::new();
+    for plan in plans {
+        let target_columns = table_columns(target, &plan.table)?;
+        let foreign_keys = load_foreign_keys(target, &plan.table, &target_columns)?;
+        if foreign_keys.is_empty() {
+            continue;
+        }
+        for row in &plan.rows {
+            if row.action != RowAction::Insert {
+                continue;
+            }
+            let child_key = planned_row_key(&plan.meta, row);
+            for foreign_key in &foreign_keys {
+                let Some(values) = row_key_values(&foreign_key.columns, &row.effective_values) else {
+                    // SQLite foreign keys allow NULL values.
+                    continue;
+                };
+                let referenced_key = Some(row_key_map(&foreign_key.parent_columns, &values));
+                let Some(parent_plan) = plans
+                    .iter()
+                    .find(|parent| parent.table == foreign_key.parent_table)
+                else {
+                    conflicts.push(IdentityConflict {
+                        table: plan.table.clone(),
+                        key: child_key.clone(),
+                        kind: IdentityConflictKind::UnresolvedReference,
+                        fields: foreign_key.columns.clone(),
+                        referenced_table: Some(foreign_key.parent_table.clone()),
+                        referenced_key,
+                    });
+                    continue;
+                };
+                let Some(source_parent) = find_source_parent(
+                    plans,
+                    &foreign_key.parent_table,
+                    &foreign_key.parent_columns,
+                    &values,
+                ) else {
+                    conflicts.push(IdentityConflict {
+                        table: plan.table.clone(),
+                        key: child_key.clone(),
+                        kind: IdentityConflictKind::UnresolvedReference,
+                        fields: foreign_key.columns.clone(),
+                        referenced_table: Some(foreign_key.parent_table.clone()),
+                        referenced_key,
+                    });
+                    continue;
+                };
+                if matches!(
+                    source_parent.action,
+                    RowAction::NaturalDuplicate | RowAction::Conflict
+                ) {
+                    // The source parent was/will be skipped under a different
+                    // target key. Remapping FK values is not part of the
+                    // legacy-import contract, so attaching by the old numeric
+                    // ID would be ambiguous.
+                    conflicts.push(IdentityConflict {
+                        table: plan.table.clone(),
+                        key: child_key.clone(),
+                        kind: IdentityConflictKind::UnresolvedReference,
+                        fields: foreign_key.columns.clone(),
+                        referenced_table: Some(foreign_key.parent_table.clone()),
+                        referenced_key,
+                    });
+                    continue;
+                }
+                let target_parent = find_target_row(
+                    target,
+                    &foreign_key.parent_table,
+                    &foreign_key.parent_columns,
+                    &values,
+                    &parent_plan.meta.columns,
+                )?;
+                match (source_parent.action, target_parent) {
+                    (RowAction::Insert, None) => {
+                        // The parent row will be inserted later with the same
+                        // source primary key, so this reference stays aligned.
+                    }
+                    (RowAction::Insert, Some(_)) => {
+                        conflicts.push(IdentityConflict {
+                            table: plan.table.clone(),
+                            key: child_key.clone(),
+                            kind: IdentityConflictKind::ReferenceIdentityMismatch,
+                            fields: foreign_key.columns.clone(),
+                            referenced_table: Some(foreign_key.parent_table.clone()),
+                            referenced_key,
+                        });
+                    }
+                    (RowAction::SameRowDuplicate, Some(target_parent)) => {
+                        let fields = differing_identity_fields(
+                            &parent_plan.identity_columns,
+                            &source_parent.effective_values,
+                            &target_parent,
+                        );
+                        let source_parent_pk =
+                            row_key_values(&parent_plan.meta.primary_key, &source_parent.effective_values);
+                        let target_parent_pk =
+                            row_key_values(&parent_plan.meta.primary_key, &target_parent);
+                        if !fields.is_empty() || source_parent_pk != target_parent_pk {
+                            conflicts.push(IdentityConflict {
+                                table: plan.table.clone(),
+                                key: child_key.clone(),
+                                kind: IdentityConflictKind::ReferenceIdentityMismatch,
+                                fields: if fields.is_empty() {
+                                    foreign_key.columns.clone()
+                                } else {
+                                    fields
+                                },
+                                referenced_table: Some(foreign_key.parent_table.clone()),
+                                referenced_key,
+                            });
+                        }
+                    }
+                    (RowAction::SameRowDuplicate, None) => {
+                        conflicts.push(IdentityConflict {
+                            table: plan.table.clone(),
+                            key: child_key.clone(),
+                            kind: IdentityConflictKind::UnresolvedReference,
+                            fields: foreign_key.columns.clone(),
+                            referenced_table: Some(foreign_key.parent_table.clone()),
+                            referenced_key,
+                        });
+                    }
+                    _ => unreachable!("conflicting parent plans return before reference checks"),
+                }
+            }
+        }
+    }
+    Ok(conflicts)
+}
+
+fn build_merge_plan(source_path: &Path, target: &Connection) -> Result<MergePlan> {
     let source = open_readonly(source_path)?;
     let source_tables = list_tables(&source)?;
-    let mut conn = target.connection()?;
-    let tx = conn.transaction()?;
-    let mut counts = BTreeMap::new();
+    let mut tables = Vec::new();
+    let mut conflicts = Vec::new();
+
     for table in source_tables {
         if table.starts_with("sqlite_") || INTERNAL_TABLES.contains(&table.as_str()) {
             continue;
         }
-        let dst_cols = table_columns(&tx, &table)?;
-        if dst_cols.is_empty() {
+        let target_columns = table_columns(target, &table)?;
+        if target_columns.is_empty() {
             continue;
         }
-        let dst_set: BTreeSet<&str> = dst_cols.iter().map(String::as_str).collect();
-        let src_cols = table_columns(&source, &table)?;
-        let cols: Vec<String> = src_cols
+        let target_set: BTreeSet<&str> = target_columns.iter().map(String::as_str).collect();
+        let source_columns = table_columns(&source, &table)?;
+        let columns: Vec<String> = source_columns
             .into_iter()
-            .filter(|col| dst_set.contains(col.as_str()))
+            .filter(|column| target_set.contains(column.as_str()))
             .collect();
-        if cols.is_empty() {
+        if columns.is_empty() {
             continue;
         }
-        let quoted_cols = cols
+        let meta = load_target_table_meta(target, &table)?;
+        let identity_columns = identity_columns(&table, &meta.columns, &meta);
+        let source_rows = load_source_rows(&source, &table, &columns)?;
+        let mut rows: Vec<PlannedRow> = Vec::with_capacity(source_rows.len());
+        let mut planned_by_primary_key: BTreeMap<String, usize> = BTreeMap::new();
+        let mut planned_by_unique_key: Vec<BTreeMap<String, usize>> =
+            vec![BTreeMap::new(); meta.unique_keys.len()];
+
+        for raw_row in source_rows {
+            let effective = effective_row(&meta, &raw_row);
+            let pk_values = row_key_values(&meta.primary_key, &effective);
+            let mut action = RowAction::Insert;
+            let mut matched_same_primary_key = false;
+
+            if let Some(values) = &pk_values {
+                if let Some(target_row) = find_target_row(
+                    target,
+                    &table,
+                    &meta.primary_key,
+                    values,
+                    &meta.columns,
+                )? {
+                    matched_same_primary_key = true;
+                    let fields =
+                        differing_identity_fields(&identity_columns, &effective, &target_row);
+                    if fields.is_empty() {
+                        action = RowAction::SameRowDuplicate;
+                    } else {
+                        action = RowAction::Conflict;
+                        conflicts.push(IdentityConflict {
+                            table: table.clone(),
+                            key: row_key_map(&meta.primary_key, values),
+                            kind: IdentityConflictKind::SamePrimaryKeyDifferentIdentity,
+                            fields,
+                            referenced_table: None,
+                            referenced_key: None,
+                        });
+                    }
+                } else if let Some(&index) =
+                    planned_by_primary_key.get(&key_token(values))
+                {
+                    matched_same_primary_key = true;
+                    let existing = &rows[index];
+                    let fields = differing_identity_fields(
+                        &identity_columns,
+                        &effective,
+                        &existing.effective_values,
+                    );
+                    if fields.is_empty() {
+                        action = RowAction::SameRowDuplicate;
+                    } else {
+                        action = RowAction::Conflict;
+                        conflicts.push(IdentityConflict {
+                            table: table.clone(),
+                            key: row_key_map(&meta.primary_key, values),
+                            kind: IdentityConflictKind::SamePrimaryKeyDifferentIdentity,
+                            fields,
+                            referenced_table: None,
+                            referenced_key: None,
+                        });
+                    }
+                }
+            }
+
+            if !matched_same_primary_key && action != RowAction::Conflict {
+                for (key_index, unique_key) in meta.unique_keys.iter().enumerate() {
+                    if !unique_key.required_not_null.is_empty()
+                        && row_key_values(&unique_key.required_not_null, &effective).is_none()
+                    {
+                        // Boolean result is unknown/false for this partial index.
+                        continue;
+                    }
+                    let Some(values) = row_key_values(&unique_key.columns, &effective) else {
+                        // NULL values do not collide in SQLite UNIQUE indexes.
+                        continue;
+                    };
+                    if let Some(target_row) = find_target_row(
+                        target,
+                        &table,
+                        &unique_key.columns,
+                        &values,
+                        &meta.columns,
+                    )? {
+                        let target_pk =
+                            row_key_values(&meta.primary_key, &target_row);
+                        if pk_values.is_some() && pk_values == target_pk {
+                            continue;
+                        }
+                        let fields =
+                            differing_identity_fields(&identity_columns, &effective, &target_row);
+                        if fields.is_empty() {
+                            action = RowAction::NaturalDuplicate;
+                        } else {
+                            action = RowAction::Conflict;
+                            conflicts.push(IdentityConflict {
+                                table: table.clone(),
+                                key: row_key_map(&unique_key.columns, &values),
+                                kind: IdentityConflictKind::SameUniqueKeyDifferentIdentity,
+                                fields,
+                                referenced_table: None,
+                                referenced_key: None,
+                            });
+                            break;
+                        }
+                    } else if let Some(&index) =
+                        planned_by_unique_key[key_index].get(&key_token(&values))
+                    {
+                        let existing = &rows[index];
+                        let fields = differing_identity_fields(
+                            &identity_columns,
+                            &effective,
+                            &existing.effective_values,
+                        );
+                        if fields.is_empty() {
+                            action = RowAction::NaturalDuplicate;
+                        } else {
+                            action = RowAction::Conflict;
+                            conflicts.push(IdentityConflict {
+                                table: table.clone(),
+                                key: row_key_map(&unique_key.columns, &values),
+                                kind: IdentityConflictKind::SameUniqueKeyDifferentIdentity,
+                                fields,
+                                referenced_table: None,
+                                referenced_key: None,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let row_index = rows.len();
+            if action == RowAction::Insert {
+                if let Some(values) = &pk_values {
+                    planned_by_primary_key.insert(key_token(values), row_index);
+                }
+                for (key_index, unique_key) in meta.unique_keys.iter().enumerate() {
+                    if !unique_key.required_not_null.is_empty()
+                        && row_key_values(&unique_key.required_not_null, &effective).is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(values) = row_key_values(&unique_key.columns, &effective) {
+                        planned_by_unique_key[key_index]
+                            .insert(key_token(&values), row_index);
+                    }
+                }
+            }
+            rows.push(PlannedRow {
+                values: raw_row,
+                effective_values: effective,
+                pk_values,
+                action,
+            });
+        }
+        tables.push(TablePlan {
+            table,
+            columns,
+            meta,
+            identity_columns,
+            rows,
+        });
+    }
+
+    if !conflicts.is_empty() {
+        return Err(ImportError::IdentityConflict(conflicts));
+    }
+    let conflicts = validate_references(target, &tables)?;
+    if !conflicts.is_empty() {
+        return Err(ImportError::IdentityConflict(conflicts));
+    }
+    Ok(MergePlan { tables })
+}
+
+fn merge_database(source_path: &Path, target: &Database) -> Result<BTreeMap<String, usize>> {
+    let mut conn = target.connection()?;
+    let tx = conn.transaction()?;
+    // Re-run the full identity preflight inside the write transaction. The
+    // first check runs before backup in `apply`; this one closes the
+    // check-then-write race and guarantees rollback on any conflict.
+    let plan = build_merge_plan(source_path, &tx)?;
+    let mut counts = BTreeMap::new();
+    for table in plan.tables {
+        let quoted_cols = table
+            .columns
             .iter()
-            .map(|col| quote_ident(col))
+            .map(|column| quote_ident(column))
             .collect::<Vec<_>>()
             .join(", ");
-        let placeholders = vec!["?"; cols.len()].join(", ");
-        let select_sql = format!(
-            "SELECT {quoted_cols} FROM {}",
-            quote_ident(&table)
-        );
+        let placeholders = vec!["?"; table.columns.len()].join(", ");
         let insert_sql = format!(
-            "INSERT OR IGNORE INTO {} ({quoted_cols}) VALUES ({placeholders})",
-            quote_ident(&table)
+            "INSERT INTO {} ({quoted_cols}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
+            quote_ident(&table.table)
         );
-        let mut select = source.prepare(&select_sql)?;
         let mut insert = tx.prepare(&insert_sql)?;
-        let mut rows = select.query([])?;
         let mut inserted = 0usize;
-        while let Some(row) = rows.next()? {
-            let mut values = Vec::with_capacity(cols.len());
-            for index in 0..cols.len() {
-                values.push(row.get::<_, rusqlite::types::Value>(index)?);
+        for row in &table.rows {
+            if row.action != RowAction::Insert {
+                continue;
             }
-            inserted += insert.execute(rusqlite::params_from_iter(values))?;
+            let values: Vec<SqlValue> = table
+                .columns
+                .iter()
+                .map(|column| row.values.get(column).cloned().unwrap_or(SqlValue::Null))
+                .collect();
+            let changed = insert.execute(rusqlite::params_from_iter(values))?;
+            if changed == 0 {
+                return Err(ImportError::IdentityConflict(vec![IdentityConflict {
+                    table: table.table.clone(),
+                    key: planned_row_key(&table.meta, row),
+                    kind: IdentityConflictKind::UnexpectedConstraintConflict,
+                    fields: Vec::new(),
+                    referenced_table: None,
+                    referenced_key: None,
+                }]));
+            }
+            inserted += changed;
         }
-        counts.insert(table, inserted);
+        counts.insert(table.table, inserted);
     }
     tx.commit()?;
     Ok(counts)
@@ -1175,6 +2186,16 @@ pub fn apply(
         let mut issues = blocking;
         issues.extend(warnings);
         return Err(ImportError::Validation(issues));
+    }
+
+    // Identity preflight runs before backup and before any kind writes.
+    // `validate` stays a source-only check because it has no target database;
+    // `apply` is the point where source IDs meet target identities.
+    if kinds.iter().any(|kind| kind == KIND_DATABASE) {
+        if let Some(db_info) = &inspection.database {
+            let conn = db.connection()?;
+            build_merge_plan(&db_info.path, &conn)?;
+        }
     }
 
     let mut config = load_system_config(db);
@@ -1484,6 +2505,167 @@ mod tests {
         (dir, db)
     }
 
+    const PORTFOLIO_TABLES: &[&str] = &[
+        "portfolio_accounts",
+        "portfolio_trades",
+        "portfolio_cash_ledger",
+        "portfolio_corporate_actions",
+        "portfolio_positions",
+        "portfolio_position_lots",
+        "portfolio_daily_snapshots",
+    ];
+
+    const PORTFOLIO_SOURCE_SCHEMA: &str = r#"
+        CREATE TABLE portfolio_accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT, name TEXT NOT NULL,
+            broker TEXT, market TEXT NOT NULL DEFAULT 'cn',
+            base_currency TEXT NOT NULL DEFAULT 'CNY', is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT, updated_at TEXT
+        );
+        CREATE TABLE portfolio_trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL REFERENCES portfolio_accounts(id) ON DELETE CASCADE,
+            trade_uid TEXT, symbol TEXT NOT NULL, market TEXT NOT NULL DEFAULT 'cn',
+            currency TEXT NOT NULL DEFAULT 'CNY', trade_date TEXT NOT NULL, side TEXT NOT NULL,
+            quantity REAL NOT NULL, price REAL NOT NULL, fee REAL NOT NULL DEFAULT 0,
+            tax REAL NOT NULL DEFAULT 0, note TEXT, dedup_hash TEXT, created_at TEXT,
+            UNIQUE(account_id, trade_uid), UNIQUE(account_id, dedup_hash)
+        );
+        CREATE TABLE portfolio_cash_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL REFERENCES portfolio_accounts(id) ON DELETE CASCADE,
+            event_date TEXT NOT NULL, direction TEXT NOT NULL, amount REAL NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'CNY', note TEXT, source_uid TEXT, created_at TEXT
+        );
+        CREATE TABLE portfolio_corporate_actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL REFERENCES portfolio_accounts(id) ON DELETE CASCADE,
+            symbol TEXT NOT NULL, market TEXT NOT NULL DEFAULT 'cn',
+            currency TEXT NOT NULL DEFAULT 'CNY', effective_date TEXT NOT NULL,
+            action_type TEXT NOT NULL, cash_dividend_per_share REAL, split_ratio REAL,
+            note TEXT, created_at TEXT
+        );
+        CREATE TABLE portfolio_positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+            cost_method TEXT NOT NULL DEFAULT 'fifo', symbol TEXT NOT NULL,
+            market TEXT NOT NULL, currency TEXT NOT NULL, quantity REAL NOT NULL DEFAULT 0,
+            avg_cost REAL NOT NULL DEFAULT 0, total_cost REAL NOT NULL DEFAULT 0,
+            last_price REAL NOT NULL DEFAULT 0, market_value_base REAL NOT NULL DEFAULT 0,
+            unrealized_pnl_base REAL NOT NULL DEFAULT 0,
+            valuation_currency TEXT NOT NULL DEFAULT 'CNY', updated_at TEXT
+        );
+        CREATE TABLE portfolio_position_lots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+            cost_method TEXT NOT NULL DEFAULT 'fifo', symbol TEXT NOT NULL,
+            market TEXT NOT NULL, currency TEXT NOT NULL, open_date TEXT NOT NULL,
+            remaining_quantity REAL NOT NULL DEFAULT 0, unit_cost REAL NOT NULL DEFAULT 0,
+            source_trade_id INTEGER, updated_at TEXT
+        );
+        CREATE TABLE portfolio_daily_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+            snapshot_date TEXT NOT NULL, cost_method TEXT NOT NULL DEFAULT 'fifo',
+            base_currency TEXT NOT NULL DEFAULT 'CNY', total_cash REAL NOT NULL DEFAULT 0,
+            total_market_value REAL NOT NULL DEFAULT 0, total_equity REAL NOT NULL DEFAULT 0,
+            unrealized_pnl REAL NOT NULL DEFAULT 0, realized_pnl REAL NOT NULL DEFAULT 0,
+            fee_total REAL NOT NULL DEFAULT 0, tax_total REAL NOT NULL DEFAULT 0,
+            fx_stale INTEGER NOT NULL DEFAULT 0, payload TEXT, created_at TEXT, updated_at TEXT
+        );
+    "#;
+
+    fn portfolio_source(setup_sql: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("stock_analysis.db")).unwrap();
+        conn.execute_batch(PORTFOLIO_SOURCE_SCHEMA).unwrap();
+        if !setup_sql.trim().is_empty() {
+            conn.execute_batch(setup_sql).unwrap();
+        }
+        dir
+    }
+
+    fn legacy_positions_source(setup_sql: &str) -> tempfile::TempDir {
+        const LEGACY_POSITIONS_SCHEMA: &str = r#"
+            CREATE TABLE portfolio_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT, name TEXT NOT NULL,
+                broker TEXT, market TEXT NOT NULL DEFAULT 'cn',
+                base_currency TEXT NOT NULL DEFAULT 'CNY', is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT, updated_at TEXT
+            );
+            CREATE TABLE portfolio_positions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+                symbol TEXT NOT NULL, market TEXT NOT NULL, currency TEXT NOT NULL,
+                quantity REAL NOT NULL DEFAULT 0, avg_cost REAL NOT NULL DEFAULT 0,
+                total_cost REAL NOT NULL DEFAULT 0, last_price REAL NOT NULL DEFAULT 0,
+                market_value_base REAL NOT NULL DEFAULT 0,
+                unrealized_pnl_base REAL NOT NULL DEFAULT 0, updated_at TEXT
+            );
+        "#;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("stock_analysis.db")).unwrap();
+        conn.execute_batch(LEGACY_POSITIONS_SCHEMA).unwrap();
+        if !setup_sql.trim().is_empty() {
+            conn.execute_batch(setup_sql).unwrap();
+        }
+        dir
+    }
+
+    fn add_strategy_and_env(source: &Path) {
+        fs::write(source.join(".env"), "DSA_LOG_LEVEL=debug\n").unwrap();
+        fs::create_dir_all(source.join("strategies")).unwrap();
+        fs::write(
+            source.join("strategies").join("momentum.yaml"),
+            "name: momentum\ndescription: 动量策略\nanalysis_prompt: test\n",
+        )
+        .unwrap();
+    }
+
+    fn strategy_count(db: &Database) -> i64 {
+        db.connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_custom_strategies",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn assert_no_import_side_effects(db: &Database, db_dir: &Path) {
+        assert!(load_system_config(db).is_empty());
+        assert_eq!(strategy_count(db), 0);
+        assert!(!db_dir.join("backups").exists());
+    }
+
+    fn seed_target_account(
+        db: &Database,
+        id: i64,
+        name: &str,
+        broker: &str,
+        created_at: &str,
+    ) {
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO portfolio_accounts \
+                 (id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (?1, 'owner', ?2, ?3, 'cn', 'CNY', ?4)",
+                rusqlite::params![id, name, broker, created_at],
+            )
+            .unwrap();
+    }
+
+    fn portfolio_row_counts(db: &Database) -> BTreeMap<String, i64> {
+        let conn = db.connection().unwrap();
+        PORTFOLIO_TABLES
+            .iter()
+            .map(|table| {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                    .unwrap();
+                ((*table).to_owned(), count)
+            })
+            .collect()
+    }
+
     #[test]
     fn apply_requires_confirm() {
         let fixture = fixture();
@@ -1620,6 +2802,491 @@ mod tests {
     }
 
     #[test]
+    fn apply_rejects_same_account_id_with_different_identity_before_any_write() {
+        let source = tempfile::tempdir().unwrap();
+        let source_conn = Connection::open(source.path().join("stock_analysis.db")).unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE portfolio_accounts (\
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT, name TEXT NOT NULL, \
+                     broker TEXT, market TEXT NOT NULL DEFAULT 'cn', base_currency TEXT NOT NULL DEFAULT 'CNY', \
+                     is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT, updated_at TEXT);\
+                 CREATE TABLE portfolio_trades (\
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                     account_id INTEGER NOT NULL REFERENCES portfolio_accounts(id) ON DELETE CASCADE, \
+                     trade_uid TEXT, symbol TEXT NOT NULL, market TEXT NOT NULL DEFAULT 'cn', \
+                     currency TEXT NOT NULL DEFAULT 'CNY', trade_date TEXT NOT NULL, side TEXT NOT NULL, \
+                     quantity REAL NOT NULL, price REAL NOT NULL, fee REAL NOT NULL DEFAULT 0, \
+                     tax REAL NOT NULL DEFAULT 0, note TEXT, dedup_hash TEXT, created_at TEXT);\
+                 INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency) \
+                     VALUES (1, 'owner', '源账户 B', 'source-broker', 'cn', 'CNY');\
+                 INSERT INTO portfolio_trades(id, account_id, trade_uid, symbol, trade_date, side, quantity, price, dedup_hash) \
+                     VALUES (77, 1, 'source-trade-1', '600519', '2026-01-02', 'buy', 100.0, 1500.0, 'source-hash-1');",
+            )
+            .unwrap();
+        drop(source_conn);
+
+        let (db_dir, db) = current_db_in_temp();
+        {
+            let conn = db.connection().unwrap();
+            conn.execute(
+                "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency) \
+                 VALUES (1, 'owner', '目标账户 A', 'target-broker', 'cn', 'CNY')",
+                [],
+            )
+            .unwrap();
+        }
+        let before = {
+            let conn = db.connection().unwrap();
+            let account: String = conn
+                .query_row(
+                    "SELECT name FROM portfolio_accounts WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let trade_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM portfolio_trades", [], |row| row.get(0))
+                .unwrap();
+            (account, trade_count)
+        };
+
+        let result = apply(
+            &db,
+            source.path(),
+            Some(&["database".to_string()]),
+            true,
+        );
+
+        let after = {
+            let conn = db.connection().unwrap();
+            let account: String = conn
+                .query_row(
+                    "SELECT name FROM portfolio_accounts WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let trades: Vec<(i64, i64, String)> = conn
+                .prepare(
+                    "SELECT t.id, t.account_id, a.name FROM portfolio_trades t \
+                     JOIN portfolio_accounts a ON a.id = t.account_id",
+                )
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            (account, trades)
+        };
+        let conflicts = match result {
+            Err(ImportError::IdentityConflict(conflicts)) => conflicts,
+            other => panic!(
+                "same account id with a different identity must be rejected; got {other:?}; \
+                 before={before:?}; after={after:?}"
+            ),
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].table, "portfolio_accounts");
+        assert_eq!(
+            conflicts[0].kind,
+            IdentityConflictKind::SamePrimaryKeyDifferentIdentity
+        );
+        assert_eq!(conflicts[0].key.get("id"), Some(&json!(1)));
+        assert_eq!(conflicts[0].fields, vec!["name", "broker"]);
+
+        assert!(
+            after.1.is_empty(),
+            "source trade must not be attached to target account {}: {after:?}",
+            after.0
+        );
+        assert_eq!(before, (after.0, 0));
+        assert!(!db_dir.path().join("backups").exists());
+        assert!(load_system_config(&db).is_empty());
+    }
+
+    #[test]
+    fn apply_accepts_same_account_id_with_same_identity_and_is_idempotent() {
+        let source = portfolio_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '账户 A', 'target-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_trades(id, account_id, trade_uid, symbol, trade_date, side, quantity, price, dedup_hash, created_at) \
+                 VALUES (10, 1, 'src-uid-10', '600519', '2026-01-02', 'buy', 100.0, 1500.0, 'src-hash-10', '2026-01-02T00:00:00Z');\
+             INSERT INTO portfolio_cash_ledger(id, account_id, event_date, direction, amount, source_uid, created_at) \
+                 VALUES (20, 1, '2026-01-01', 'in', 1000.0, 'cash-uid-20', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_position_lots(id, account_id, symbol, market, currency, open_date, remaining_quantity, unit_cost, source_trade_id) \
+                 VALUES (30, 1, '600519', 'cn', 'CNY', '2026-01-02', 100.0, 1500.0, 10);",
+        );
+        let (_db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        // Lifecycle metadata is intentionally excluded from account identity.
+        db.connection()
+            .unwrap()
+            .execute(
+                "UPDATE portfolio_accounts SET is_active = 0, updated_at = '2026-01-03T00:00:00Z' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+
+        let result = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap();
+        let database = result.imported.database.unwrap();
+        assert_eq!(database.tables["portfolio_accounts"], 0);
+        assert_eq!(database.tables["portfolio_trades"], 1);
+        assert_eq!(database.tables["portfolio_cash_ledger"], 1);
+        assert_eq!(database.tables["portfolio_position_lots"], 1);
+        assert_eq!(database.rows_total, 3);
+        {
+            let conn = db.connection().unwrap();
+            let (name, is_active): (String, i64) = conn
+                .query_row(
+                    "SELECT name, is_active FROM portfolio_accounts WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(name, "账户 A");
+            assert_eq!(is_active, 0);
+            let trade_account: i64 = conn
+                .query_row(
+                    "SELECT account_id FROM portfolio_trades WHERE id = 10",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(trade_account, 1);
+            let (lot_account, source_trade_id): (i64, i64) = conn
+                .query_row(
+                    "SELECT account_id, source_trade_id FROM portfolio_position_lots WHERE id = 30",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((lot_account, source_trade_id), (1, 10));
+        }
+
+        let again = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap();
+        assert_eq!(again.imported.database.unwrap().rows_total, 0);
+        assert_eq!(portfolio_row_counts(&db)["portfolio_trades"], 1);
+        assert_eq!(portfolio_row_counts(&db)["portfolio_position_lots"], 1);
+    }
+
+    #[test]
+    fn apply_rejects_account_conflict_before_attaching_any_portfolio_child() {
+        let source = portfolio_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '源账户 B', 'source-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_trades(id, account_id, trade_uid, symbol, trade_date, side, quantity, price, dedup_hash) \
+                 VALUES (10, 1, 'src-uid', '600519', '2026-01-02', 'buy', 100.0, 1500.0, 'src-hash');\
+             INSERT INTO portfolio_cash_ledger(id, account_id, event_date, direction, amount, source_uid) \
+                 VALUES (20, 1, '2026-01-01', 'in', 1000.0, 'cash-uid');\
+             INSERT INTO portfolio_corporate_actions(id, account_id, symbol, effective_date, action_type) \
+                 VALUES (25, 1, '600519', '2026-01-03', 'dividend');\
+             INSERT INTO portfolio_positions(id, account_id, symbol, market, currency) \
+                 VALUES (30, 1, '600519', 'cn', 'CNY');\
+             INSERT INTO portfolio_position_lots(id, account_id, symbol, market, currency, open_date, source_trade_id) \
+                 VALUES (40, 1, '600519', 'cn', 'CNY', '2026-01-02', 10);\
+             INSERT INTO portfolio_daily_snapshots(id, account_id, snapshot_date) \
+                 VALUES (50, 1, '2026-01-02');",
+        );
+        let (db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "目标账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        let before = portfolio_row_counts(&db);
+
+        let err = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap_err();
+        let conflicts = match err {
+            ImportError::IdentityConflict(conflicts) => conflicts,
+            other => panic!("expected identity conflict, got {other:?}"),
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].table, "portfolio_accounts");
+        assert_eq!(
+            conflicts[0].kind,
+            IdentityConflictKind::SamePrimaryKeyDifferentIdentity
+        );
+        assert_eq!(before, portfolio_row_counts(&db));
+        assert_eq!(
+            portfolio_row_counts(&db)["portfolio_accounts"],
+            1,
+            "target account must remain untouched"
+        );
+        assert!(!db_dir.path().join("backups").exists());
+    }
+
+    #[test]
+    fn apply_rejects_child_account_reference_without_source_parent_identity() {
+        let source = portfolio_source(
+            "INSERT INTO portfolio_positions(id, account_id, symbol, market, currency) \
+                 VALUES (30, 1, '600519', 'cn', 'CNY');",
+        );
+        let (_db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "目标账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        let before = portfolio_row_counts(&db);
+
+        let err = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap_err();
+        let conflicts = match err {
+            ImportError::IdentityConflict(conflicts) => conflicts,
+            other => panic!("expected identity conflict, got {other:?}"),
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].table, "portfolio_positions");
+        assert_eq!(conflicts[0].kind, IdentityConflictKind::UnresolvedReference);
+        assert_eq!(conflicts[0].fields, vec!["account_id"]);
+        assert_eq!(conflicts[0].key.get("id"), Some(&json!(30)));
+        assert_eq!(
+            conflicts[0].referenced_table.as_deref(),
+            Some("portfolio_accounts")
+        );
+        assert_eq!(
+            conflicts[0]
+                .referenced_key
+                .as_ref()
+                .and_then(|key| key.get("id")),
+            Some(&json!(1))
+        );
+        assert_eq!(before, portfolio_row_counts(&db));
+        assert_eq!(portfolio_row_counts(&db)["portfolio_positions"], 0);
+    }
+
+    #[test]
+    fn apply_rejects_child_reference_when_parent_is_only_a_natural_key_duplicate() {
+        let source = portfolio_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '账户 A', 'target-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_trades(id, account_id, trade_uid, symbol, trade_date, side, quantity, price, dedup_hash, note, created_at) \
+                 VALUES (77, 1, 'dup-uid', '600519', '2026-01-02', 'buy', 100.0, 100.0, 'dup-hash', 'source-note', 'source-time');\
+             INSERT INTO portfolio_position_lots(id, account_id, symbol, market, currency, open_date, source_trade_id) \
+                 VALUES (30, 1, '600519', 'cn', 'CNY', '2026-01-02', 77);",
+        );
+        let (_db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        db.connection()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO portfolio_trades \
+                     (id, account_id, trade_uid, symbol, trade_date, side, quantity, price, dedup_hash, note, created_at) \
+                     VALUES (5, 1, 'dup-uid', '600519', '2026-01-02', 'buy', 100.0, 100.0, 'dup-hash', 'target-note', 'target-time');",
+            )
+            .unwrap();
+        let before = portfolio_row_counts(&db);
+
+        let err = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap_err();
+        let conflicts = match err {
+            ImportError::IdentityConflict(conflicts) => conflicts,
+            other => panic!("expected identity conflict, got {other:?}"),
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].table, "portfolio_position_lots");
+        assert_eq!(conflicts[0].kind, IdentityConflictKind::UnresolvedReference);
+        assert_eq!(conflicts[0].fields, vec!["source_trade_id"]);
+        assert_eq!(
+            conflicts[0].referenced_table.as_deref(),
+            Some("portfolio_trades")
+        );
+        assert_eq!(
+            conflicts[0]
+                .referenced_key
+                .as_ref()
+                .and_then(|key| key.get("id")),
+            Some(&json!(77))
+        );
+        assert_eq!(before, portfolio_row_counts(&db));
+        assert_eq!(portfolio_row_counts(&db)["portfolio_trades"], 1);
+        assert_eq!(portfolio_row_counts(&db)["portfolio_position_lots"], 0);
+    }
+
+    #[test]
+    fn apply_rejects_trade_uid_collision_with_different_identity() {
+        let source = portfolio_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '账户 A', 'target-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_trades(id, account_id, trade_uid, symbol, trade_date, side, quantity, price, dedup_hash) \
+                 VALUES (6, 1, 'dup-uid', '600519', '2026-01-02', 'buy', 100.0, 200.0, 'dup-hash');",
+        );
+        let (_db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO portfolio_trades \
+                 (id, account_id, trade_uid, symbol, trade_date, side, quantity, price, dedup_hash) \
+                 VALUES (5, 1, 'dup-uid', '600519', '2026-01-02', 'buy', 100.0, 100.0, 'dup-hash')",
+                [],
+            )
+            .unwrap();
+        let before = portfolio_row_counts(&db);
+
+        let err = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap_err();
+        let conflicts = match err {
+            ImportError::IdentityConflict(conflicts) => conflicts,
+            other => panic!("expected identity conflict, got {other:?}"),
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].table, "portfolio_trades");
+        assert_eq!(
+            conflicts[0].kind,
+            IdentityConflictKind::SameUniqueKeyDifferentIdentity
+        );
+        assert!(conflicts[0].fields.iter().any(|field| field == "price"));
+        assert_eq!(before, portfolio_row_counts(&db));
+    }
+
+    #[test]
+    fn apply_keeps_natural_key_dedup_for_identical_rows_with_different_ids() {
+        let source = tempfile::tempdir().unwrap();
+        let source_conn = Connection::open(source.path().join("stock_analysis.db")).unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE stock_daily (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, date TEXT NOT NULL, close REAL);\
+                 INSERT INTO stock_daily(id, code, date, close) VALUES (5, '600519', '2026-01-02', 1500.0);",
+            )
+            .unwrap();
+        drop(source_conn);
+        let (_db_dir, db) = current_db_in_temp();
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO stock_daily(id, code, date, close) VALUES (100, '600519', '2026-01-02', 1500.0)",
+                [],
+            )
+            .unwrap();
+
+        let result = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap();
+        let database = result.imported.database.unwrap();
+        assert_eq!(database.rows_total, 0);
+        assert_eq!(database.tables["stock_daily"], 0);
+        let rows: Vec<(i64, String)> = db
+            .connection()
+            .unwrap()
+            .prepare("SELECT id, code FROM stock_daily ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![(100, "600519".to_string())]);
+    }
+
+    #[test]
+    fn apply_identity_conflict_prevents_cross_kind_writes_and_backup() {
+        let source = portfolio_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '源账户 B', 'source-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');",
+        );
+        fs::write(source.path().join(".env"), "DSA_LOG_LEVEL=debug\n").unwrap();
+        fs::create_dir_all(source.path().join("strategies")).unwrap();
+        let strategy_path = source.path().join("strategies").join("momentum.yaml");
+        fs::write(
+            &strategy_path,
+            "name: momentum\ndescription: 动量策略\nanalysis_prompt: test\n",
+        )
+        .unwrap();
+        let source_env_before = fs::read(source.path().join(".env")).unwrap();
+        let source_strategy_before = fs::read(&strategy_path).unwrap();
+
+        let (db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "目标账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        let kinds = vec![
+            "strategies".to_string(),
+            "env".to_string(),
+            "database".to_string(),
+        ];
+        let err = apply(&db, source.path(), Some(&kinds), true).unwrap_err();
+        assert!(matches!(err, ImportError::IdentityConflict(_)), "{err:?}");
+        assert!(load_system_config(&db).is_empty());
+        let strategy_count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_custom_strategies",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(strategy_count, 0);
+        assert_eq!(portfolio_row_counts(&db)["portfolio_accounts"], 1);
+        assert!(!db_dir.path().join("backups").exists());
+        assert_eq!(fs::read(source.path().join(".env")).unwrap(), source_env_before);
+        assert_eq!(fs::read(&strategy_path).unwrap(), source_strategy_before);
+    }
+
+    #[test]
+    fn merge_database_rolls_back_earlier_writes_when_a_later_row_fails() {
+        let source = tempfile::tempdir().unwrap();
+        let source_conn = Connection::open(source.path().join("stock_analysis.db")).unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE analysis_history (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, name TEXT, created_at TEXT);\
+                 INSERT INTO analysis_history(id, code, name, created_at) VALUES (1, '600519', '贵州茅台', '2026-01-02T00:00:00Z');\
+                 CREATE TABLE stock_daily (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, date TEXT, close REAL);\
+                 INSERT INTO stock_daily(id, code, date, close) VALUES (1, NULL, '2026-01-02', 1500.0);",
+            )
+            .unwrap();
+        drop(source_conn);
+        let (_db_dir, db) = current_db_in_temp();
+
+        let err = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap_err();
+        match err {
+            ImportError::IdentityConflict(conflicts) => {
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(
+                    conflicts[0].kind,
+                    IdentityConflictKind::UnexpectedConstraintConflict
+                );
+            }
+            ImportError::Sqlite(_) => {}
+            other => panic!("expected a constraint failure, got {other:?}"),
+        }
+        let history_count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM analysis_history", [], |row| row.get(0))
+            .unwrap();
+        let daily_count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM stock_daily", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(history_count, 0, "earlier insert must roll back");
+        assert_eq!(daily_count, 0);
+    }
+
+    #[test]
     fn apply_rejects_invalid_source_without_backup() {
         let fixture = fixture();
         fs::write(
@@ -1633,4 +3300,289 @@ mod tests {
         assert!(!db_dir.path().join("backups").exists());
         assert!(load_system_config(&db).is_empty());
     }
+    #[test]
+    fn apply_dedups_identical_cash_row_matched_by_partial_unique_index() {
+        let source = portfolio_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '账户 A', 'target-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_cash_ledger(id, account_id, event_date, direction, amount, source_uid) \
+                 VALUES (5, 1, '2026-01-02', 'deposit', 100.0, 'cash-uid-1');",
+        );
+        let (_db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO portfolio_cash_ledger \
+                 (id, account_id, event_date, direction, amount, source_uid) \
+                 VALUES (100, 1, '2026-01-02', 'deposit', 100.0, 'cash-uid-1')",
+                [],
+            )
+            .unwrap();
+        let before = portfolio_row_counts(&db);
+
+        let result = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap();
+        let database = result.imported.database.unwrap();
+        assert_eq!(database.rows_total, 0);
+        assert_eq!(database.tables["portfolio_cash_ledger"], 0);
+        assert_eq!(before, portfolio_row_counts(&db));
+    }
+
+    #[test]
+    fn apply_rejects_partial_unique_cash_identity_conflict_before_side_effects() {
+        let source = portfolio_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '账户 A', 'target-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_cash_ledger(id, account_id, event_date, direction, amount, source_uid) \
+                 VALUES (5, 1, '2026-01-02', 'deposit', 99.0, 'cash-uid-1');",
+        );
+        add_strategy_and_env(source.path());
+        let (db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO portfolio_cash_ledger \
+                 (id, account_id, event_date, direction, amount, source_uid) \
+                 VALUES (100, 1, '2026-01-02', 'deposit', 100.0, 'cash-uid-1')",
+                [],
+            )
+            .unwrap();
+        let before = portfolio_row_counts(&db);
+        let kinds = vec![
+            "strategies".to_string(),
+            "env".to_string(),
+            "database".to_string(),
+        ];
+
+        let err = apply(&db, source.path(), Some(&kinds), true).unwrap_err();
+        let conflicts = match err {
+            ImportError::IdentityConflict(conflicts) => conflicts,
+            other => panic!("expected identity conflict, got {other:?}"),
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].table, "portfolio_cash_ledger");
+        assert_eq!(
+            conflicts[0].kind,
+            IdentityConflictKind::SameUniqueKeyDifferentIdentity
+        );
+        assert_eq!(
+            conflicts[0].key,
+            BTreeMap::from([
+                ("account_id".to_string(), json!(1)),
+                ("source_uid".to_string(), json!("cash-uid-1")),
+            ])
+        );
+        assert!(conflicts[0].fields.iter().any(|field| field == "amount"));
+        assert_eq!(before, portfolio_row_counts(&db));
+        assert_no_import_side_effects(&db, db_dir.path());
+    }
+
+    #[test]
+    fn apply_dedups_identical_incoming_rows_before_inserting() {
+        let source = tempfile::tempdir().unwrap();
+        let source_conn = Connection::open(source.path().join("stock_analysis.db")).unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE stock_daily (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, date TEXT NOT NULL, close REAL);\
+                 INSERT INTO stock_daily(id, code, date, close) VALUES (5, '600519', '2026-01-02', 1500.0);\
+                 INSERT INTO stock_daily(id, code, date, close) VALUES (6, '600519', '2026-01-02', 1500.0);",
+            )
+            .unwrap();
+        drop(source_conn);
+        let (_db_dir, db) = current_db_in_temp();
+
+        let result = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap();
+        let database = result.imported.database.unwrap();
+        assert_eq!(database.rows_total, 1);
+        assert_eq!(database.tables["stock_daily"], 1);
+        let rows: Vec<i64> = db
+            .connection()
+            .unwrap()
+            .prepare("SELECT id FROM stock_daily ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![5]);
+    }
+
+    #[test]
+    fn apply_rejects_conflicting_incoming_rows_before_side_effects() {
+        let source = tempfile::tempdir().unwrap();
+        let source_conn = Connection::open(source.path().join("stock_analysis.db")).unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE stock_daily (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, date TEXT NOT NULL, close REAL);\
+                 INSERT INTO stock_daily(id, code, date, close) VALUES (5, '600519', '2026-01-02', 1500.0);\
+                 INSERT INTO stock_daily(id, code, date, close) VALUES (6, '600519', '2026-01-02', 1600.0);",
+            )
+            .unwrap();
+        drop(source_conn);
+        add_strategy_and_env(source.path());
+        let (db_dir, db) = current_db_in_temp();
+        let kinds = vec![
+            "strategies".to_string(),
+            "env".to_string(),
+            "database".to_string(),
+        ];
+
+        let err = apply(&db, source.path(), Some(&kinds), true).unwrap_err();
+        let conflicts = match err {
+            ImportError::IdentityConflict(conflicts) => conflicts,
+            other => panic!("expected identity conflict, got {other:?}"),
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].table, "stock_daily");
+        assert_eq!(
+            conflicts[0].kind,
+            IdentityConflictKind::SameUniqueKeyDifferentIdentity
+        );
+        assert_eq!(
+            conflicts[0].key,
+            BTreeMap::from([
+                ("code".to_string(), json!("600519")),
+                ("date".to_string(), json!("2026-01-02")),
+            ])
+        );
+        assert!(conflicts[0].fields.iter().any(|field| field == "close"));
+        let daily_count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM stock_daily", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(daily_count, 0);
+        assert_no_import_side_effects(&db, db_dir.path());
+    }
+
+    #[test]
+    fn apply_reimport_is_idempotent_across_numeric_to_real_affinity() {
+        let source = tempfile::tempdir().unwrap();
+        let source_conn = Connection::open(source.path().join("stock_analysis.db")).unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE stock_daily (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, date TEXT NOT NULL, close NUMERIC);\
+                 INSERT INTO stock_daily(id, code, date, close) VALUES (5, '600519', '2026-01-02', 1500);",
+            )
+            .unwrap();
+        drop(source_conn);
+        let (_db_dir, db) = current_db_in_temp();
+
+        let first = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap();
+        let first_database = first.imported.database.unwrap();
+        assert_eq!(first_database.rows_total, 1);
+        assert_eq!(first_database.tables["stock_daily"], 1);
+        let stored_type: String = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT typeof(close) FROM stock_daily", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored_type, "real");
+
+        let second = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap();
+        let second_database = second.imported.database.unwrap();
+        assert_eq!(second_database.rows_total, 0);
+        assert_eq!(second_database.tables["stock_daily"], 0);
+        let count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM stock_daily", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn apply_uses_target_defaults_for_legacy_position_dedup_and_conflict() {
+        let source = legacy_positions_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '账户 A', 'target-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_positions(id, account_id, symbol, market, currency, quantity) \
+                 VALUES (5, 1, '600519', 'cn', 'CNY', 100.0);",
+        );
+        let (_db_dir, db) = current_db_in_temp();
+        seed_target_account(
+            &db,
+            1,
+            "账户 A",
+            "target-broker",
+            "2026-01-01T00:00:00Z",
+        );
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO portfolio_positions(id, account_id, symbol, market, currency, quantity) \
+                 VALUES (100, 1, '600519', 'cn', 'CNY', 100.0)",
+                [],
+            )
+            .unwrap();
+        let before = portfolio_row_counts(&db);
+
+        let result = apply(&db, source.path(), Some(&["database".to_string()]), true).unwrap();
+        let database = result.imported.database.unwrap();
+        assert_eq!(database.rows_total, 0);
+        assert_eq!(database.tables["portfolio_positions"], 0);
+        assert_eq!(before, portfolio_row_counts(&db));
+
+        let conflict_source = legacy_positions_source(
+            "INSERT INTO portfolio_accounts(id, owner_id, name, broker, market, base_currency, created_at) \
+                 VALUES (1, 'owner', '账户 A', 'target-broker', 'cn', 'CNY', '2026-01-01T00:00:00Z');\
+             INSERT INTO portfolio_positions(id, account_id, symbol, market, currency, quantity) \
+                 VALUES (5, 1, '600519', 'cn', 'CNY', 200.0);",
+        );
+        add_strategy_and_env(conflict_source.path());
+        let backups_before = fs::read_dir(_db_dir.path().join("backups"))
+            .unwrap()
+            .count();
+        let kinds = vec![
+            "strategies".to_string(),
+            "env".to_string(),
+            "database".to_string(),
+        ];
+        let err = apply(&db, conflict_source.path(), Some(&kinds), true).unwrap_err();
+        let conflicts = match err {
+            ImportError::IdentityConflict(conflicts) => conflicts,
+            other => panic!("expected identity conflict, got {other:?}"),
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].table, "portfolio_positions");
+        assert_eq!(
+            conflicts[0].kind,
+            IdentityConflictKind::SameUniqueKeyDifferentIdentity
+        );
+        assert_eq!(
+            conflicts[0].key,
+            BTreeMap::from([
+                ("account_id".to_string(), json!(1)),
+                ("symbol".to_string(), json!("600519")),
+                ("market".to_string(), json!("cn")),
+                ("currency".to_string(), json!("CNY")),
+                ("cost_method".to_string(), json!("fifo")),
+            ])
+        );
+        assert!(conflicts[0].fields.iter().any(|field| field == "quantity"));
+        assert_eq!(before, portfolio_row_counts(&db));
+        assert!(load_system_config(&db).is_empty());
+        assert_eq!(strategy_count(&db), 0);
+        assert_eq!(
+            fs::read_dir(_db_dir.path().join("backups"))
+                .unwrap()
+                .count(),
+            backups_before,
+            "conflict must not create another backup"
+        );
+    }
+
 }
