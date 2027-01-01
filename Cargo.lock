@@ -1193,6 +1193,7 @@ dependencies = [
  "axum",
  "chrono",
  "dsa-plugin-host",
+ "dsa-service-analysis-api",
  "dsa-service-api",
  "dsa-service-config",
  "dsa-service-storage",

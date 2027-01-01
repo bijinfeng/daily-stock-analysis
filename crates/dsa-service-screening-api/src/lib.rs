@@ -748,35 +748,18 @@ async fn analyze_top(
         .result
         .map(|result| result.picks)
         .unwrap_or_default();
-    let now = Utc::now().timestamp();
-    let mut analyzed = Vec::new();
-    let conn = service
-        .database
-        .connection()
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    for pick in picks.iter().take(top_n) {
-        let task_id = uuid::Uuid::new_v4().simple().to_string();
-        let payload = json!({
-            "task_id": task_id,
-            "stock_code": pick.code,
-            "stock_name": pick.name,
-            "report_type": report_type,
-            "run_id": run_id,
-            "query_source": "screening",
-        });
-        conn.execute(
-            "INSERT INTO dsa_jobs(id, kind, state, attempts, payload, created_at, updated_at) \
-             VALUES (?1, 'analysis', 'pending', 0, ?2, ?3, ?3)",
-            rusqlite::params![task_id, payload.to_string(), now],
-        )
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
-        analyzed.push(json!({
-            "code": pick.code,
-            "name": pick.name,
-            "task_id": task_id,
-            "status": "pending",
-        }));
-    }
+    let requests = picks
+        .iter()
+        .take(top_n)
+        .map(|pick| dsa_service_analysis_api::portfolio_jobs::ScreeningAnalysisRequest {
+            run_id: run_id.clone(),
+            stock_code: pick.code.clone(),
+            stock_name: pick.name.clone(),
+            report_type: report_type.clone(),
+        })
+        .collect();
+    let analyzed =
+        dsa_service_analysis_api::portfolio_jobs::submit_screening_analysis(&state, requests)?;
     Ok(Json(json!({
         "run_id": run_id,
         "top_n": top_n,
@@ -1105,8 +1088,24 @@ mod tests {
             Some(json!({"top_n": 1, "report_type": "detailed"})),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{analyzed}");
-        assert_eq!(analyzed["requested"], 1);
+        // This fixture intentionally has screening support only. It must not
+        // acknowledge analysis that has no executor; the composed server tests
+        // cover successful execution with real analysis support attached.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{analyzed}");
+        assert_eq!(analyzed["error"], "service_unavailable");
+        let analysis_rows: i64 = state
+            .extension::<ScreeningService>()
+            .unwrap()
+            .database
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM dsa_jobs WHERE kind = 'analysis'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(analysis_rows, 0);
 
         let (status, status_body) = call(
             state.clone(),

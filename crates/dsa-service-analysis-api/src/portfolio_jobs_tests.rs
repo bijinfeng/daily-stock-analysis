@@ -801,6 +801,458 @@ async fn silently_ignored_insert_is_not_an_acknowledged_portfolio_job() {
     );
 }
 
+fn screening_request(report_type: &str) -> ScreeningAnalysisRequest {
+    ScreeningAnalysisRequest {
+        run_id: "screening-run".into(),
+        stock_code: "600519".into(),
+        stock_name: "Fixture".into(),
+        report_type: report_type.into(),
+    }
+}
+
+// Acceptance reuses the durable ID even in the queue-to-finalizer gap. Status
+// readers still reject known stale active state, rather than invent completion.
+#[tokio::test]
+async fn screening_duplicate_during_terminal_finalization_reuses_id_without_replay() {
+    use axum::response::IntoResponse;
+    let mut runtime = runtime();
+    let calls = Arc::new(AtomicUsize::new(0));
+    runtime.executor = Arc::new({
+        let calls = calls.clone();
+        move |_, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok((vec![], vec![])) })
+        }
+    });
+    let state = state_for_runtime(&runtime);
+    let first = submit_screening_analysis(&state, vec![screening_request("brief")]).unwrap();
+    let id = first[0]["task_id"].as_str().unwrap();
+    runtime.queue.cancel(id).unwrap();
+    // No await: the detached finalizer cannot have registered its write yet.
+    let duplicate = submit_screening_analysis(&state, vec![screening_request("brief")]).unwrap();
+    assert_eq!(duplicate[0]["task_id"], id);
+    assert_eq!(
+        duplicate[0]["status"], "pending",
+        "acknowledges the persisted state, not invented completion"
+    );
+    assert_eq!(
+        task_status(State(state.clone()), Path(id.to_owned()))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(terminal(&runtime, id).await["status"], "cancelled");
+    let duplicate = submit_screening_analysis(&state, vec![screening_request("brief")]).unwrap();
+    assert_eq!(duplicate[0]["task_id"], id);
+    assert_eq!(duplicate[0]["status"], "cancelled");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.queue.list().len(), 1);
+}
+
+// The controlled executor is the existing seam, not a separate queue/runner.
+// This catches bypassing it, forwarding the wrong report/code, and active-only
+// dedupe that would redispatch an already terminal screening pick.
+#[tokio::test]
+async fn screening_forwards_executor_arguments_and_reuses_every_terminal_state() {
+    for outcome in ["completed", "failed", "panicked", "cancelled"] {
+        let mut runtime = runtime();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        runtime.executor = Arc::new({
+            let calls = calls.clone();
+            let started = started.clone();
+            move |_, _, request| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(request.codes, ["600519"]);
+                assert_eq!(request.report_type, "brief");
+                assert_eq!(request.language, "zh");
+                started.notify_one();
+                Box::pin(async move {
+                    match outcome {
+                        "panicked" => panic!("screening panic fixture"),
+                        "failed" => Err("screening failure fixture".into()),
+                        "cancelled" => std::future::pending().await,
+                        _ => Ok((
+                            vec![json!({"record_id": 23, "report": {"fixture": true}})],
+                            vec![],
+                        )),
+                    }
+                })
+            }
+        });
+        let state = state_for_runtime(&runtime);
+        let accepted = submit_screening_analysis(&state, vec![screening_request("brief")]).unwrap();
+        assert_eq!(accepted[0]["status"], "pending");
+        let id = accepted[0]["task_id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("screening executor did not validate arguments and start for {outcome}")
+            });
+        if outcome == "cancelled" {
+            runtime.queue.cancel(id).unwrap();
+        }
+        let result = terminal(&runtime, id).await;
+        let expected = if outcome == "panicked" {
+            "failed"
+        } else {
+            outcome
+        };
+        assert_eq!(result["status"], expected, "{result}");
+        if outcome == "panicked" {
+            assert_eq!(result["error_code"], "executor_panicked");
+        }
+        let repeated = submit_screening_analysis(&state, vec![screening_request("brief")]).unwrap();
+        assert_eq!(repeated[0]["task_id"], id);
+        assert_eq!(repeated[0]["status"], expected);
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.queue.list().len(), 1);
+        assert_eq!(
+            load_job(runtime.service.database(), id).unwrap().unwrap().2,
+            result
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn screening_timeout_drops_waiter_and_late_external_success_cannot_overwrite_it() {
+    let mut runtime = runtime();
+    runtime.timeout = Duration::from_millis(10);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let late = Arc::new(AtomicUsize::new(0));
+    runtime.executor = Arc::new({
+        let started = started.clone();
+        let late = late.clone();
+        move |_, _, _| {
+            let late = late.clone();
+            let (send, receive) = tokio::sync::oneshot::channel();
+            // Models an external operation that outlives the dropped waiter.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                late.fetch_add(1, Ordering::SeqCst);
+                let _ = send.send((vec![json!({"record_id": 99})], vec![]));
+            });
+            started.notify_one();
+            Box::pin(async move { receive.await.map_err(|error| error.to_string()) })
+        }
+    });
+    let state = state_for_runtime(&runtime);
+    let accepted = submit_screening_analysis(&state, vec![screening_request("full")]).unwrap();
+    let id = accepted[0]["task_id"].as_str().unwrap();
+    // A Tokio timeout also bounds this wait under paused time: if dispatch
+    // panics before notifying, auto-advance reaches the deadline and fails here,
+    // outside the supervisor's panic-catching worker.
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("screening timeout fixture executor did not start");
+    tokio::time::advance(Duration::from_millis(11)).await;
+    let result = terminal(&runtime, id).await;
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["error_code"], "timed_out");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        late.load(Ordering::SeqCst),
+        1,
+        "external success really arrived late"
+    );
+    let queried = task_status(State(state.clone()), Path(id.to_owned()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(queried["status"], "failed");
+    assert_eq!(queried["error_code"], "timed_out");
+    assert!(queried["record_id"].is_null());
+    let repeated = submit_screening_analysis(&state, vec![screening_request("full")]).unwrap();
+    assert_eq!(repeated[0]["task_id"], id);
+    assert_eq!(repeated[0]["status"], "failed");
+    assert_eq!(runtime.queue.list().len(), 1);
+    assert_eq!(
+        load_job(runtime.service.database(), id).unwrap().unwrap().2,
+        result
+    );
+}
+
+#[tokio::test]
+async fn screening_batch_rolls_back_and_cancels_all_new_entries_on_rejected_or_ignored_insert() {
+    for rejection in ["FAIL, 'batch fixture'", "IGNORE"] {
+        let mut runtime = runtime();
+        let calls = Arc::new(AtomicUsize::new(0));
+        runtime.executor = Arc::new({
+            let calls = calls.clone();
+            move |_, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok((vec![], vec![])) })
+            }
+        });
+        runtime
+            .service
+            .connection()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_second BEFORE INSERT ON dsa_jobs \
+             WHEN (SELECT count(*) FROM dsa_jobs) = 1 BEGIN SELECT RAISE({rejection}); END;"
+            ))
+            .unwrap();
+        let state = state_for_runtime(&runtime);
+        assert!(
+            submit_screening_analysis(
+                &state,
+                vec![screening_request("brief"), screening_request("full")]
+            )
+            .is_err()
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let conn = runtime.service.connection().unwrap();
+        for table in ["dsa_jobs", "analysis_history"] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(runtime.queue.list().len(), 2);
+        assert!(
+            runtime
+                .queue
+                .list()
+                .iter()
+                .all(|job| job.state == dsa_service_jobs::JobState::Cancelled)
+        );
+    }
+}
+
+#[tokio::test]
+async fn screening_commit_failure_rolls_back_every_row_and_cancels_new_queue_entries() {
+    let mut runtime = runtime();
+    let calls = Arc::new(AtomicUsize::new(0));
+    runtime.executor = Arc::new({
+        let calls = calls.clone();
+        move |_, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok((vec![], vec![])) })
+        }
+    });
+    runtime.service.connection().unwrap().execute_batch(
+        "PRAGMA foreign_keys = ON; \
+         CREATE TABLE fixture_parent(id TEXT PRIMARY KEY); \
+         CREATE TABLE fixture_child(parent_id TEXT REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED); \
+         CREATE TRIGGER reject_commit AFTER INSERT ON dsa_jobs \
+         BEGIN INSERT INTO fixture_child(parent_id) VALUES ('missing'); END;"
+    ).unwrap();
+    let state = state_for_runtime(&runtime);
+    assert!(
+        submit_screening_analysis(
+            &state,
+            vec![screening_request("simple"), screening_request("full")]
+        )
+        .is_err()
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let conn = runtime.service.connection().unwrap();
+    for table in ["dsa_jobs", "analysis_history", "fixture_child"] {
+        assert_eq!(
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        runtime.queue.list().len(),
+        2,
+        "both inserts reached the deferred commit check"
+    );
+    assert!(
+        runtime
+            .queue
+            .list()
+            .iter()
+            .all(|job| job.state == dsa_service_jobs::JobState::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn screening_failed_batch_preserves_existing_job_and_cancels_only_new_entries() {
+    let mut runtime = runtime();
+    runtime.executor = Arc::new(|_, _, _| Box::pin(std::future::pending()));
+    let state = state_for_runtime(&runtime);
+    let first = submit_screening_analysis(&state, vec![screening_request("brief")]).unwrap();
+    let id = first[0]["task_id"].as_str().unwrap();
+    runtime
+        .service
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_third BEFORE INSERT ON dsa_jobs \
+         WHEN (SELECT count(*) FROM dsa_jobs) = 2 BEGIN SELECT RAISE(FAIL, 'fixture'); END;",
+        )
+        .unwrap();
+    assert!(
+        submit_screening_analysis(
+            &state,
+            vec![
+                screening_request("brief"),
+                screening_request("full"),
+                screening_request("simple")
+            ]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        runtime
+            .service
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM dsa_jobs", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        runtime.queue.get(id).unwrap().state,
+        dsa_service_jobs::JobState::Queued | dsa_service_jobs::JobState::Running
+    ));
+    assert_eq!(runtime.queue.list().len(), 3);
+    assert!(
+        runtime
+            .queue
+            .list()
+            .iter()
+            .filter(|job| job.id != id)
+            .all(|job| job.state == dsa_service_jobs::JobState::Cancelled)
+    );
+    runtime.queue.cancel(id).unwrap();
+    assert_eq!(terminal(&runtime, id).await["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn screening_state_write_rejection_is_queryable_and_reconciles_without_reexecution() {
+    use axum::response::IntoResponse;
+    for rejected_state in ["running", "completed"] {
+        let runtime = runtime();
+        runtime
+            .service
+            .connection()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_update BEFORE UPDATE ON dsa_jobs \
+             WHEN NEW.state = '{rejected_state}' BEGIN SELECT RAISE(FAIL, 'write fixture'); END;"
+            ))
+            .unwrap();
+        let state = state_for_runtime(&runtime);
+        let accepted =
+            submit_screening_analysis(&state, vec![screening_request("simple")]).unwrap();
+        let id = accepted[0]["task_id"].as_str().unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match task_status(State(state.clone()), Path(id.to_owned())).await {
+                    Err(error) => break Err(error),
+                    Ok(Json(body)) if body["status"] == "failed" => break Ok(body),
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await
+        .expect("write rejection must become queryable");
+        if rejected_state == "running" {
+            assert_eq!(response.unwrap()["error_code"], "state_persistence_failed");
+        } else {
+            assert_eq!(
+                response.unwrap_err().into_response().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                submit_screening_analysis(&state, vec![screening_request("simple")])
+                    .unwrap_err()
+                    .into_response()
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                task_flow(State(state.clone()), Path(id.to_owned()))
+                    .await
+                    .unwrap_err()
+                    .into_response()
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                list_tasks(State(state.clone()), Query(TaskListQuery::default()))
+                    .await
+                    .unwrap_err()
+                    .into_response()
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        runtime
+            .service
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_update")
+            .unwrap();
+        let recovered = task_status(State(state.clone()), Path(id.to_owned()))
+            .await
+            .unwrap()
+            .0;
+        let expected = if rejected_state == "running" {
+            "failed"
+        } else {
+            "completed"
+        };
+        assert_eq!(recovered["status"], expected);
+        let repeated =
+            submit_screening_analysis(&state, vec![screening_request("simple")]).unwrap();
+        assert_eq!(repeated[0]["task_id"], id);
+        assert_eq!(repeated[0]["status"], expected);
+        assert_eq!(runtime.queue.list().len(), 1);
+        let reports: i64 = runtime
+            .service
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM analysis_history", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(reports, if rejected_state == "running" { 0 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn screening_typed_contract_rejects_invalid_batches_before_any_enqueue() {
+    let runtime = runtime();
+    let state = state_for_runtime(&runtime);
+    let mut missing_run = screening_request("brief");
+    missing_run.run_id = " ".into();
+    let mut missing_code = screening_request("brief");
+    missing_code.stock_code.clear();
+    for requests in [
+        vec![screening_request("unchecked")],
+        vec![missing_run],
+        vec![missing_code],
+        (0..11).map(|_| screening_request("brief")).collect(),
+    ] {
+        assert!(submit_screening_analysis(&state, requests).is_err());
+    }
+    assert!(runtime.queue.list().is_empty());
+    assert_eq!(
+        runtime
+            .service
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM dsa_jobs", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn persistence_failure_never_dispatches_an_executor() {
     let mut runtime = runtime();
