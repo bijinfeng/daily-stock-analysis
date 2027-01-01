@@ -1,13 +1,15 @@
 //! Server-side alert worker composition: market-backed context provider,
 //! notify-core delivery adapter and the background scheduler loop.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use alert_core::service::{AlertRule, AlertService, TargetResult, TestContext};
 use alert_core::worker::{
-    AlertContextProvider, AlertNotifier, AlertWorker, ChannelAttempt, NotificationDispatch,
+    AlertContextProvider, AlertNotifier, AlertTargetContext, AlertWorker, ChannelAttempt,
+    NotificationDispatch,
 };
-use chrono::{Duration, Utc};
+use chrono::{Duration, Local, Utc};
 use dsa_service_storage::Database;
 use dsa_service_system_api::{Scheduler, SchedulerJob, scheduler_settings};
 use market_core::MarketRegistry;
@@ -19,18 +21,139 @@ use serde_json::Value;
 /// daily bars for indicator rules) using the same adapter as dry-run tests.
 pub struct MarketAlertContextProvider {
     registry: Option<Arc<MarketRegistry>>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
+    database: Arc<Database>,
 }
 
 impl MarketAlertContextProvider {
-    pub fn new(registry: Option<Arc<MarketRegistry>>) -> Self {
-        Self { registry }
+    pub fn new(
+        registry: Option<Arc<MarketRegistry>>,
+        portfolio: Option<portfolio_core::service::PortfolioService>,
+        database: Arc<Database>,
+    ) -> Self {
+        Self {
+            registry,
+            portfolio,
+            database,
+        }
+    }
+
+    fn unavailable(rule: &AlertRule, message: impl Into<String>) -> Vec<AlertTargetContext> {
+        vec![AlertTargetContext {
+            target: rule.target.clone(),
+            context: TestContext {
+                evaluation_error: Some(message.into()),
+                ..Default::default()
+            },
+        }]
+    }
+
+    async fn watchlist_contexts(&self, rule: &AlertRule) -> Vec<AlertTargetContext> {
+        let codes = dsa_service_config::load_watchlist(&self.database);
+        if codes.is_empty() {
+            return Self::unavailable(rule, "watchlist is empty");
+        }
+        let mut contexts = Vec::with_capacity(codes.len());
+        for code in codes {
+            let mut symbol_rule = rule.clone();
+            symbol_rule.target_scope = "single_symbol".into();
+            symbol_rule.target = code.clone();
+            let context =
+                dsa_service_alert_api::market_context_for(self.registry.as_deref(), &symbol_rule)
+                    .await;
+            contexts.push(AlertTargetContext {
+                target: code,
+                context,
+            });
+        }
+        contexts
+    }
+
+    async fn portfolio_holdings_contexts(&self, rule: &AlertRule) -> Vec<AlertTargetContext> {
+        let Some(portfolio) = self.portfolio.as_ref() else {
+            return Self::unavailable(
+                rule,
+                "portfolio holdings data service is unavailable",
+            );
+        };
+        let account_id = if rule.target == "all" {
+            None
+        } else {
+            match rule.target.parse::<i64>().ok().filter(|value| *value > 0) {
+                Some(value) => Some(value),
+                None => return Self::unavailable(rule, "portfolio holdings account is invalid"),
+            }
+        };
+        let snapshot = match portfolio.snapshot(account_id, Local::now().date_naive(), "fifo") {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return Self::unavailable(
+                    rule,
+                    format!("portfolio holdings snapshot unavailable: {error}"),
+                )
+            }
+        };
+        let symbols: BTreeSet<String> = snapshot
+            .accounts
+            .iter()
+            .flat_map(|account| account.positions.iter())
+            .filter(|position| position.quantity > 0.0)
+            .map(|position| market_core::symbol::normalize(&position.symbol))
+            .filter(|symbol| !symbol.is_empty())
+            .collect();
+        if symbols.is_empty() {
+            return Self::unavailable(rule, "portfolio holdings are empty");
+        }
+        let mut contexts = Vec::with_capacity(symbols.len());
+        for symbol in symbols {
+            let mut symbol_rule = rule.clone();
+            symbol_rule.target_scope = "single_symbol".into();
+            symbol_rule.target = symbol.clone();
+            let context =
+                dsa_service_alert_api::market_context_for(self.registry.as_deref(), &symbol_rule)
+                    .await;
+            contexts.push(AlertTargetContext {
+                target: symbol,
+                context,
+            });
+        }
+        contexts
     }
 }
 
 #[async_trait::async_trait]
 impl AlertContextProvider for MarketAlertContextProvider {
     async fn context_for(&self, rule: &AlertRule) -> TestContext {
-        dsa_service_alert_api::market_context_for(self.registry.as_deref(), rule).await
+        self.contexts_for(rule)
+            .await
+            .into_iter()
+            .next()
+            .map(|item| item.context)
+            .unwrap_or_default()
+    }
+
+    async fn contexts_for(&self, rule: &AlertRule) -> Vec<AlertTargetContext> {
+        match rule.target_scope.as_str() {
+            "single_symbol" => Self::single_symbol_context(self.registry.as_deref(), rule).await,
+            "watchlist" => self.watchlist_contexts(rule).await,
+            "portfolio_holdings" => self.portfolio_holdings_contexts(rule).await,
+            scope => Self::unavailable(
+                rule,
+                format!("target scope '{scope}' data source is unavailable"),
+            ),
+        }
+    }
+}
+
+impl MarketAlertContextProvider {
+    async fn single_symbol_context(
+        registry: Option<&MarketRegistry>,
+        rule: &AlertRule,
+    ) -> Vec<AlertTargetContext> {
+        vec![AlertTargetContext {
+            target: rule.target.clone(),
+            context: dsa_service_alert_api::market_context_for(registry, rule).await,
+        }]
     }
 }
 
@@ -213,11 +336,13 @@ impl AlertNotifier for NotifyAlertNotifier {
 pub fn build_alert_worker(
     alerts: AlertService,
     market: Option<Arc<MarketRegistry>>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
     notify: Option<NotifyService>,
 ) -> AlertWorker {
+    let database = alerts.db.clone();
     AlertWorker::new(
         alerts,
-        Arc::new(MarketAlertContextProvider::new(market)),
+        Arc::new(MarketAlertContextProvider::new(market, portfolio, database)),
         Arc::new(NotifyAlertNotifier::new(notify)),
     )
 }
@@ -317,6 +442,7 @@ mod tests {
     use async_trait::async_trait;
     use notify_core::ChannelResult;
     use notify_core::{ChannelOutcome, NotificationChannel, NotifyCore};
+    use portfolio_core::service::{AccountInput, PortfolioService, TradeInput};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -485,12 +611,146 @@ mod tests {
 
     #[tokio::test]
     async fn provider_reports_error_without_market_registry() {
-        let provider = MarketAlertContextProvider::new(None);
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let provider = MarketAlertContextProvider::new(None, None, db);
         let context = provider.context_for(&rule(None)).await;
         assert!(context.evaluation_error.is_some());
         let mut aggregated = rule(None);
         aggregated.target_scope = "watchlist".into();
         let context = provider.context_for(&aggregated).await;
-        assert!(context.evaluation_error.is_none());
+        assert!(context.evaluation_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn provider_reports_unavailable_portfolio_holdings_context() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let provider = MarketAlertContextProvider::new(None, None, db);
+        let mut holdings = rule(None);
+        holdings.target_scope = "portfolio_holdings".into();
+        holdings.target = "all".into();
+        let contexts = provider.contexts_for(&holdings).await;
+        assert_eq!(contexts.len(), 1);
+        assert!(contexts[0]
+            .context
+            .evaluation_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("portfolio holdings"));
+    }
+
+    #[tokio::test]
+    async fn provider_reports_empty_portfolio_holdings_context() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let portfolio = PortfolioService::new(db.clone());
+        let provider = MarketAlertContextProvider::new(None, Some(portfolio), db);
+        let mut holdings = rule(None);
+        holdings.target_scope = "portfolio_holdings".into();
+        holdings.target = "all".into();
+        let contexts = provider.contexts_for(&holdings).await;
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].target, "all");
+        assert!(contexts[0]
+            .context
+            .evaluation_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("holdings are empty"));
+    }
+
+    #[tokio::test]
+    async fn provider_expands_positive_portfolio_positions_only() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let portfolio = PortfolioService::new(db.clone());
+        let account = portfolio
+            .create_account(&AccountInput {
+                name: Some("Main".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let trade_date = Local::now().date_naive();
+        for trade in [
+            TradeInput {
+                account_id: account.id,
+                symbol: "600519".into(),
+                trade_date,
+                side: "buy".into(),
+                quantity: 10.0,
+                price: 100.0,
+                fee: 0.0,
+                tax: 0.0,
+                market: None,
+                currency: None,
+                trade_uid: None,
+                note: None,
+                dedup_hash: None,
+            },
+            TradeInput {
+                account_id: account.id,
+                symbol: "000001".into(),
+                trade_date,
+                side: "buy".into(),
+                quantity: 5.0,
+                price: 10.0,
+                fee: 0.0,
+                tax: 0.0,
+                market: None,
+                currency: None,
+                trade_uid: None,
+                note: None,
+                dedup_hash: None,
+            },
+            TradeInput {
+                account_id: account.id,
+                symbol: "000001".into(),
+                trade_date,
+                side: "sell".into(),
+                quantity: 5.0,
+                price: 10.0,
+                fee: 0.0,
+                tax: 0.0,
+                market: None,
+                currency: None,
+                trade_uid: None,
+                note: None,
+                dedup_hash: None,
+            },
+        ] {
+            portfolio.record_trade(&trade).unwrap();
+        }
+        let provider = MarketAlertContextProvider::new(None, Some(portfolio), db);
+        let mut holdings = rule(None);
+        holdings.target_scope = "portfolio_holdings".into();
+        holdings.target = account.id.to_string();
+        let contexts = provider.contexts_for(&holdings).await;
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].target, "600519");
+        assert!(contexts[0].context.evaluation_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn provider_expands_persisted_watchlist_symbols() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        dsa_service_config::save_watchlist(
+            &db,
+            &["600519".into(), "000001.SZ".into(), "600519.SH".into()],
+        )
+        .unwrap();
+        let provider = MarketAlertContextProvider::new(None, None, db);
+        let mut watchlist = rule(None);
+        watchlist.target_scope = "watchlist".into();
+        watchlist.target = "default".into();
+        let contexts = provider.contexts_for(&watchlist).await;
+        assert_eq!(
+            contexts.iter().map(|item| item.target.as_str()).collect::<Vec<_>>(),
+            vec!["600519", "000001.SZ"]
+        );
+        assert!(contexts
+            .iter()
+            .all(|item| item.context.evaluation_error.is_some()));
     }
 }
