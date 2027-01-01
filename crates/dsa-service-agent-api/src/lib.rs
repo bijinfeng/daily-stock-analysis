@@ -1,7 +1,8 @@
 //! Agent chat API over `agent-core` (Rig runtime, AG-UI 1.0 SSE stream, A2UI
 //! surfaces), the conversation tables and the embedded strategy packs.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use agent_core::agui::sse_frame;
 use agent_core::{AgentError, AgentService, OrchestrateRole, StreamRequest};
@@ -946,8 +947,39 @@ fn run_row_json(
 const INTERRUPTED_RUN_ERROR: &str = "agent run interrupted by process restart";
 const MISSING_TERMINAL_EVENT_ERROR: &str = "agent stream ended without a terminal event";
 
+#[derive(Clone)]
+struct PendingAgentRun {
+    session_id: String,
+    content: String,
+    observed_finished: bool,
+    error: Option<String>,
+}
+
 struct AgentRunRecoveryState {
     recovered: usize,
+    pending: Mutex<HashMap<String, PendingAgentRun>>,
+}
+
+fn agent_run_state(db: &Database) -> Arc<AgentRunRecoveryState> {
+    db.owner_local(|| {
+        Ok::<_, String>(AgentRunRecoveryState {
+            recovered: 0,
+            pending: Mutex::new(HashMap::new()),
+        })
+    })
+    .expect("agent run state initialization cannot fail")
+}
+
+fn queue_pending_agent_run(
+    state: &Arc<AgentRunRecoveryState>,
+    run_id: &str,
+    pending: PendingAgentRun,
+) {
+    state
+        .pending
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(run_id.to_owned(), pending);
 }
 
 /// Mark active persisted runs as interrupted without replaying them.
@@ -961,6 +993,17 @@ pub fn recover_agent_runs(db: &Database) -> Result<usize, String> {
             params![INTERRUPTED_RUN_ERROR, Utc::now().to_rfc3339()],
         )
         .map_err(|error| error.to_string())?;
+    let remaining: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM agent_runs WHERE status IN ('queued', 'running')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if remaining > 0 {
+        tx.rollback().map_err(|error| error.to_string())?;
+        return Err(format!("agent run recovery left {remaining} active rows"));
+    }
     tx.commit().map_err(|error| error.to_string())?;
     Ok(changed)
 }
@@ -968,9 +1011,41 @@ pub fn recover_agent_runs(db: &Database) -> Result<usize, String> {
 /// Run recovery once for this process-local database owner.
 pub fn recover_agent_runs_once(db: &Database) -> Result<usize, String> {
     db.owner_local::<AgentRunRecoveryState, String>(|| {
-        recover_agent_runs(db).map(|recovered| AgentRunRecoveryState { recovered })
+        recover_agent_runs(db).map(|recovered| AgentRunRecoveryState {
+            recovered,
+            pending: Mutex::new(HashMap::new()),
+        })
     })
     .map(|state| state.recovered)
+}
+
+fn reconcile_pending_agent_runs(
+    db: &Database,
+    state: &Arc<AgentRunRecoveryState>,
+) -> Result<(), String> {
+    let pending: Vec<(String, PendingAgentRun)> = state
+        .pending
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .map(|(run_id, run)| (run_id.clone(), run.clone()))
+        .collect();
+    for (run_id, run) in pending {
+        finalize_agent_run(
+            db,
+            &run_id,
+            &run.session_id,
+            &run.content,
+            run.observed_finished,
+            run.error.as_deref(),
+        )?;
+        state
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&run_id);
+    }
+    Ok(())
 }
 
 /// Persist one terminal outcome, preserving rows already finalized by recovery.
@@ -985,6 +1060,25 @@ fn finalize_agent_run(
     let failure = error.or_else(|| (!observed_finished).then_some(MISSING_TERMINAL_EVENT_ERROR));
     let mut conn = db.connection().map_err(|error| error.to_string())?;
     let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let current_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM agent_runs WHERE run_id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    match current_status.as_deref() {
+        None => {
+            tx.rollback().map_err(|error| error.to_string())?;
+            return Err(format!("agent run not found: {run_id}"));
+        }
+        Some("queued" | "running") => {}
+        Some(_) => {
+            tx.rollback().map_err(|error| error.to_string())?;
+            return Ok(false);
+        }
+    }
     let finished_at = Utc::now().to_rfc3339();
 
     if let Some(error) = failure {
@@ -995,9 +1089,9 @@ fn finalize_agent_run(
                 params![content, error, finished_at, run_id],
             )
             .map_err(|error| error.to_string())?;
-        if changed == 0 {
+        if changed != 1 {
             tx.rollback().map_err(|error| error.to_string())?;
-            return Ok(false);
+            return Err(format!("agent run terminal transition affected {changed} rows"));
         }
         tx.commit().map_err(|error| error.to_string())?;
         return Ok(true);
@@ -1010,9 +1104,9 @@ fn finalize_agent_run(
             params![content, finished_at, run_id],
         )
         .map_err(|error| error.to_string())?;
-    if changed == 0 {
+    if changed != 1 {
         tx.rollback().map_err(|error| error.to_string())?;
-        return Ok(false);
+        return Err(format!("agent run terminal transition affected {changed} rows"));
     }
     tx.execute(
         "INSERT INTO conversation_messages(session_id, role, content, created_at) \
@@ -1035,6 +1129,7 @@ async fn create_run(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let service = agent_service(&state)?;
     let db = database(&state)?;
+    let supervisor = agent_run_state(&db);
     let chat_body = ChatBody {
         message: body.message,
         session_id: body.session_id,
@@ -1063,17 +1158,35 @@ async fn create_run(
         Ok(rx) => rx,
         Err(error) => {
             let message = error.to_string();
-            let conn = db.connection().map_err(storage_error)?;
-            conn.execute(
-                "UPDATE agent_runs SET status = 'failed', error = ?1, finished_at = ?2 WHERE run_id = ?3",
-                params![message, Utc::now().to_rfc3339(), run_id],
-            )
-            .map_err(storage_error)?;
+            if let Err(finalization_error) = finalize_agent_run(
+                &db,
+                &run_id,
+                &prepared.session_id,
+                "",
+                false,
+                Some(&message),
+            ) {
+                queue_pending_agent_run(
+                    &supervisor,
+                    &run_id,
+                    PendingAgentRun {
+                        session_id: prepared.session_id.clone(),
+                        content: String::new(),
+                        observed_finished: false,
+                        error: Some(message.clone()),
+                    },
+                );
+                eprintln!(
+                    "failed to persist agent stream startup failure: run_id={}, error={finalization_error}",
+                    run_id
+                );
+            }
             return Err(ApiError::service_unavailable(message));
         }
     };
     let session_id = prepared.session_id.clone();
     let run_id_for_task = run_id.clone();
+    let supervisor_for_task = supervisor.clone();
     tokio::spawn(async move {
         let mut content = String::new();
         let mut observed_finished = false;
@@ -1109,22 +1222,22 @@ async fn create_run(
             observed_finished,
             error.as_deref(),
         ) {
-            eprintln!(
-                "failed to persist agent run terminal state: run_id={}, error={finalization_error}",
-                run_id_for_task
-            );
-            let fallback = format!("agent run finalization failed: {finalization_error}");
-            if let Err(fallback_error) = finalize_agent_run(
-                &db,
+            queue_pending_agent_run(
+                &supervisor_for_task,
                 &run_id_for_task,
-                &session_id,
-                &content,
-                false,
-                Some(&fallback),
-            ) {
+                PendingAgentRun {
+                    session_id: session_id.clone(),
+                    content: content.clone(),
+                    observed_finished,
+                    error: error.clone(),
+                },
+            );
+            if let Err(reconcile_error) =
+                reconcile_pending_agent_runs(&db, &supervisor_for_task)
+            {
                 eprintln!(
-                    "failed to persist agent run finalization failure: run_id={}, error={fallback_error}",
-                    run_id_for_task
+                    "agent run terminal state pending: run_id={}, error={}, reconcile_error={reconcile_error}",
+                    run_id_for_task, finalization_error
                 );
             }
         }
@@ -1144,6 +1257,9 @@ async fn get_run(
     Path(run_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let db = database(&state)?;
+    let supervisor = agent_run_state(&db);
+    reconcile_pending_agent_runs(&db, &supervisor)
+        .map_err(|error| ApiError::service_unavailable(format!("agent run terminal state unavailable: {error}")))?;
     let conn = db.connection().map_err(storage_error)?;
     let row = conn
         .query_row(
@@ -1175,6 +1291,9 @@ async fn list_runs(
     Query(query): Query<RunsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let db = database(&state)?;
+    let supervisor = agent_run_state(&db);
+    reconcile_pending_agent_runs(&db, &supervisor)
+        .map_err(|error| ApiError::service_unavailable(format!("agent run terminal state unavailable: {error}")))?;
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let session_filter = query
         .session_id
@@ -1862,6 +1981,99 @@ mod tests {
             )
             .unwrap();
         assert_eq!(assistant_count, 0);
+    }
+
+    #[test]
+    fn finalize_agent_run_rejects_noop_update_for_active_row() {
+        let (_, db) = base_state();
+        let now = Utc::now().to_rfc3339();
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES ('noop-run', 'sess-noop', 'running', 'sess-noop', ?1)",
+            [&now],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER ignore_noop_agent_run_update BEFORE UPDATE OF status ON agent_runs
+             WHEN OLD.run_id = 'noop-run' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let error = finalize_agent_run(&db, "noop-run", "sess-noop", "answer", true, None)
+            .expect_err("an active row with a no-op UPDATE must not be treated as terminal");
+        assert!(error.contains("affected"), "{error}");
+    }
+
+    #[test]
+    fn recover_agent_runs_rejects_partial_recovery() {
+        let (_, db) = base_state();
+        let now = Utc::now().to_rfc3339();
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES ('blocked-run', 'sess-blocked', 'running', 'sess-blocked', ?1)",
+            [&now],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER ignore_blocked_agent_run_update BEFORE UPDATE OF status ON agent_runs
+             WHEN OLD.run_id = 'blocked-run' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let error = recover_agent_runs(&db).expect_err("recovery must verify active rows are gone");
+        assert!(error.contains("active"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn pending_terminal_state_is_reconciled_before_get_run() {
+        let (_, db) = base_state();
+        let now = Utc::now().to_rfc3339();
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES ('pending-run', 'sess-pending', 'running', 'sess-pending', ?1)",
+            [&now],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER ignore_pending_agent_run_update BEFORE UPDATE OF status ON agent_runs
+             WHEN OLD.run_id = 'pending-run' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let supervisor = agent_run_state(&db);
+        queue_pending_agent_run(
+            &supervisor,
+            "pending-run",
+            PendingAgentRun {
+                session_id: "sess-pending".into(),
+                content: "partial".into(),
+                observed_finished: false,
+                error: None,
+            },
+        );
+        let state = state();
+        state.extensions.insert_arc(db.clone());
+
+        let (status, _) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/agent/runs/pending-run",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let conn = db.connection().unwrap();
+        conn.execute_batch("DROP TRIGGER ignore_pending_agent_run_update")
+            .unwrap();
+        drop(conn);
+        let (status, run) = call(state, "GET", "/api/v1/agent/runs/pending-run", None).await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        assert_eq!(run["status"], "failed");
+        assert_eq!(run["error"], "agent stream ended without a terminal event");
     }
 
     #[tokio::test]

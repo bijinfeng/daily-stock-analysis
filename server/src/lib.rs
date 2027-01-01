@@ -556,7 +556,7 @@ fn api_state(
                 tracing::info!(recovered, "recovered interrupted agent runs")
             }
             Ok(_) => {}
-            Err(error) => tracing::error!(%error, "failed to recover interrupted agent runs"),
+            Err(error) => panic!("failed to recover interrupted agent runs: {error}"),
         }
         #[cfg(feature = "agent-core")]
         {
