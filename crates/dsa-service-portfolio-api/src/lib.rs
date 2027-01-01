@@ -869,22 +869,16 @@ async fn analyze_position(
             ));
         }
     }
-    let task_id = uuid::Uuid::new_v4().simple().to_string();
-    let message = if request.force.unwrap_or(false) {
-        format!("强制分析任务已加入队列: {target}")
-    } else {
-        format!("分析任务已加入队列: {target}")
-    };
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({
-            "task_id": task_id,
-            "trace_id": task_id,
-            "status": "pending",
-            "message": message,
-            "analysis_phase": phase,
-        })),
-    ))
+    let accepted = dsa_service_analysis_api::portfolio_jobs::submit_position_analysis(
+        &state,
+        dsa_service_analysis_api::portfolio_jobs::PortfolioAnalysisRequest {
+            stock_code: matches[0].1.clone(),
+            account_id: matches[0].0,
+            analysis_phase: phase,
+            force: request.force.unwrap_or(false),
+        },
+    )?;
+    Ok((StatusCode::ACCEPTED, Json(accepted)))
 }
 
 pub fn routes() -> Router<Arc<ApiState>> {
@@ -964,6 +958,7 @@ mod tests {
             Arc::new(DesktopProof::disabled()),
         );
         if with_service {
+            state.extensions.insert_arc(db.clone());
             state.extensions.insert(PortfolioService::new(db));
         }
         Arc::new(state)
@@ -977,7 +972,7 @@ mod tests {
         } else {
             Body::empty()
         };
-        let response = router_with(state, routes())
+        let response = router_with(state, routes().merge(dsa_service_analysis_api::routes()))
             .oneshot(builder.body(body).unwrap())
             .await
             .unwrap();
@@ -1228,6 +1223,15 @@ mod tests {
     #[tokio::test]
     async fn position_analysis_accepts_held_symbol_and_rejects_unknown() {
         let state = state(true);
+        let db = state.extension::<Database>().unwrap();
+        state.host.register(Box::new(analysis_core::AnalysisCore::new(db.clone()))).unwrap();
+        let analysis = analysis_core::service::AnalysisService::new(db.clone());
+        let queue = dsa_service_jobs::JobQueue::default();
+        state.extensions.insert(dsa_service_analysis_api::portfolio_jobs::PortfolioAnalysisJobs::new(
+            analysis.clone(), queue.clone(),
+        ).unwrap());
+        state.extensions.insert(analysis);
+        state.extensions.insert(queue);
         let (_, account) = call(
             state.clone(),
             "POST",
@@ -1241,13 +1245,16 @@ mod tests {
             "POST",
             "/api/v1/portfolio/trades",
             Some(serde_json::json!({
-                "account_id": account_id, "symbol": "600519",
+                "account_id": account_id, "symbol": "600519.SH",
                 "trade_date": "2026-01-02", "side": "buy",
                 "quantity": 100, "price": 10
             })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{trade}");
+        db.connection().unwrap().execute(
+            "INSERT INTO stock_daily(code, date, close) VALUES ('600519.SH', '2026-01-02', 42)", [],
+        ).unwrap();
 
         let (status, accepted) = call(
             state.clone(),
@@ -1259,6 +1266,31 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
         assert_eq!(accepted["status"], "pending");
         assert_eq!(accepted["analysis_phase"], "intraday");
+        let db = state.extension::<Database>().unwrap();
+        let count: i64 = db.connection().unwrap().query_row(
+            "SELECT count(*) FROM dsa_jobs WHERE id = ?1",
+            [accepted["task_id"].as_str().unwrap()],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1, "202 must identify a persistent, queryable analysis job");
+        let id = accepted["task_id"].as_str().unwrap();
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let (status, body) = call(state.clone(), "GET", &format!("/api/v1/analysis/status/{id}"), None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                if body["status"] != "pending" && body["status"] != "running" { break body; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("accepted task must execute");
+        assert_eq!(completed["status"], "completed", "{completed}");
+        assert_eq!(completed["result"]["report"]["meta"]["stock_code"], "600519.SH");
+        assert_eq!(completed["result"]["report"]["meta"]["current_price"], 42.0);
+        let (status, history) = call(state.clone(), "GET", &format!("/api/v1/history/{}", completed["record_id"]), None).await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        assert_eq!(history["meta"]["stock_code"], "600519.SH");
+        let (status, tasks) = call(state.clone(), "GET", "/api/v1/analysis/tasks", None).await;
+        assert_eq!(status, StatusCode::OK, "{tasks}");
+        assert!(tasks["tasks"].as_array().unwrap().iter().any(|task| task["task_id"] == id));
 
         let (status, missing) = call(
             state,
@@ -1269,6 +1301,33 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(missing["message"].as_str().unwrap().contains("000001"));
+    }
+
+    #[tokio::test]
+    async fn position_analysis_without_executor_returns_unavailable() {
+        let state = state(true);
+        let (_, account) = call(
+            state.clone(), "POST", "/api/v1/portfolio/accounts",
+            Some(serde_json::json!({"name": "Main"})),
+        ).await;
+        let (status, trade) = call(
+            state.clone(), "POST", "/api/v1/portfolio/trades",
+            Some(serde_json::json!({
+                "account_id": account["id"], "symbol": "600519",
+                "trade_date": "2026-01-02", "side": "buy", "quantity": 100, "price": 10
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{trade}");
+        let (status, body) = call(
+            state.clone(), "POST", "/api/v1/portfolio/positions/600519/analysis",
+            Some(serde_json::json!({})),
+        ).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let db = state.extension::<Database>().unwrap();
+        let count: i64 = db.connection().unwrap().query_row(
+            "SELECT count(*) FROM dsa_jobs", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 0, "unavailable execution must not leave an orphan task");
     }
 
     #[tokio::test]

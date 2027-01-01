@@ -967,8 +967,10 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -1160,14 +1162,17 @@ dependencies = [
 name = "dsa-service-portfolio-api"
 version = "0.1.0"
 dependencies = [
+ "analysis-core",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",
  "dsa-plugin-api",
  "dsa-plugin-host",
+ "dsa-service-analysis-api",
  "dsa-service-api",
  "dsa-service-config",
+ "dsa-service-jobs",
  "dsa-service-storage",
  "dsa-ui-api",
  "http-body-util",
@@ -1177,7 +1182,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
- "uuid",
  "zip",
 ]
 
