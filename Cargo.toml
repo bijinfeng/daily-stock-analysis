@@ -30,6 +30,7 @@ members = [
   "plugins/market-akshare",
   "plugins/market-efinance",
   "plugins/market-yfinance",
+  "plugins/market-ecb",
   "plugins/market-longbridge",
   "plugins/market-tickflow",
   "plugins/market-baostock",

@@ -852,6 +852,7 @@ dependencies = [
  "market-baostock",
  "market-core",
  "market-eastmoney",
+ "market-ecb",
  "market-efinance",
  "market-finnhub",
  "market-futu",
@@ -2622,6 +2623,19 @@ dependencies = [
  "market-core",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "market-ecb"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "dsa-plugin-api",
+ "dsa-service-http",
+ "market-core",
+ "roxmltree",
  "tokio",
 ]
 

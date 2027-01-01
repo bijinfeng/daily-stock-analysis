@@ -285,6 +285,16 @@ pub trait MarketDataProvider: Send + Sync {
         Ok(None)
     }
 
+    /// Optional response-level availability. Legacy providers retain the original
+    /// `None` => failed semantics; reference feeds can explicitly distinguish an
+    /// unavailable date/currency from transport or malformed-response failures.
+    async fn fx_lookup(&self, from: &str, to: &str, as_of: &str) -> Result<FxLookup> {
+        Ok(match self.fx_rate(from, to, as_of).await? {
+            Some(rate) => FxLookup::Rate(rate),
+            None => FxLookup::Failed("FX provider returned no rate".into()),
+        })
+    }
+
     fn id(&self) -> &str;
     async fn quote(&self, symbol: &str) -> Result<Quote>;
     async fn history(&self, symbol: &str, days: usize) -> Result<Vec<DailyBar>>;
@@ -478,8 +488,10 @@ impl MarketRegistry {
         if tokio::time::Instant::now() >= deadline {
             return FxLookup::Failed("FX lookup timed out (shared lookup budget)".into());
         }
+        let from = from.trim().to_ascii_uppercase();
+        let to = to.trim().to_ascii_uppercase();
         let mut error = None;
-        for (from, to) in [(from, to), (to, from)] {
+        for (from, to) in [(from.as_str(), to.as_str()), (to.as_str(), from.as_str())] {
             for id in self.default_order() {
                 let Some(provider) = self.provider(&id) else {
                     continue;
@@ -493,11 +505,16 @@ impl MarketRegistry {
                 }
                 let result = tokio::time::timeout_at(
                     deadline.min(started + DEFAULT_PROVIDER_TIMEOUT),
-                    provider.fx_rate(from, to, as_of),
+                    provider.fx_lookup(from, to, as_of),
                 )
                 .await;
                 let message = match result {
-                    Ok(Ok(Some(rate)))
+                    Ok(Ok(FxLookup::Unsupported)) => {
+                        self.record(&id, true, started.elapsed().as_millis() as u64, None);
+                        continue;
+                    }
+                    Ok(Ok(FxLookup::Failed(message))) => message,
+                    Ok(Ok(FxLookup::Rate(rate)))
                         if rate.rate.is_finite()
                             && rate.rate > 0.0
                             && rate.from_currency == from
@@ -511,8 +528,7 @@ impl MarketRegistry {
                         self.record(&id, true, started.elapsed().as_millis() as u64, None);
                         return FxLookup::Rate(rate);
                     }
-                    Ok(Ok(Some(_))) => "invalid FX response".into(),
-                    Ok(Ok(None)) => "FX provider returned no rate".into(),
+                    Ok(Ok(FxLookup::Rate(_))) => "invalid FX response".into(),
                     Ok(Err(e)) => e.to_string(),
                     Err(_) => "FX provider timed out".into(),
                 };
@@ -1036,6 +1052,62 @@ mod tests {
                 last_error: None,
             }
         }
+    }
+
+    struct RecoveringFxProvider(AtomicUsize);
+
+    #[async_trait]
+    impl MarketDataProvider for RecoveringFxProvider {
+        fn id(&self) -> &str {
+            "recovering-fx"
+        }
+        fn supports_fx(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn fx_lookup(&self, _: &str, _: &str, _: &str) -> Result<FxLookup> {
+            if self.0.load(Ordering::SeqCst) == 0 {
+                Err(lookup_error("upstream offline"))
+            } else {
+                Ok(FxLookup::Unsupported)
+            }
+        }
+        async fn quote(&self, _: &str) -> Result<Quote> {
+            unreachable!()
+        }
+        async fn history(&self, _: &str, _: usize) -> Result<Vec<DailyBar>> {
+            unreachable!()
+        }
+        fn health(&self) -> ProviderHealth {
+            ProviderHealth {
+                id: self.id().into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_unavailable_fx_response_clears_previous_health_failure() {
+        let registry = MarketRegistry::default();
+        let provider = Arc::new(RecoveringFxProvider(AtomicUsize::new(0)));
+        registry.register(provider.clone());
+        assert!(matches!(
+            registry.lookup_fx("EUR", "USD", "2026-12-30").await,
+            FxLookup::Failed(_)
+        ));
+        assert!(!registry.health_snapshot()[0].healthy);
+        provider.0.store(1, Ordering::SeqCst);
+        assert!(matches!(
+            registry.lookup_fx("EUR", "USD", "2026-12-30").await,
+            FxLookup::Unsupported
+        ));
+        let health = registry.health_snapshot();
+        assert!(
+            health[0].healthy,
+            "valid unavailable response must recover health"
+        );
+        assert!(health[0].last_error.is_none());
     }
 
     struct SlowFxProvider {
