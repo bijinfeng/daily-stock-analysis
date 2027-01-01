@@ -29,5 +29,5 @@ dsa-plugin-host = { path = "../dsa-plugin-host" }
 dsa-ui-api = { path = "../dsa-ui-api" }
 http-body-util = "0.1.5"
 rusqlite = { version = "0.42.0", features = ["backup", "bundled"] }
-tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "test-util"] }
 tower = { version = "0.5.3", features = ["util"] }

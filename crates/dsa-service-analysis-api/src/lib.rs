@@ -6,6 +6,9 @@
 
 pub mod portfolio_jobs;
 
+#[cfg(test)]
+mod lifecycle_tests;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -345,10 +348,7 @@ async fn delete_history_by_code(
     if code.is_empty() {
         return Err(ApiError::unprocessable("stock code must not be empty"));
     }
-    let conn = service
-        .database()
-        .connection()
-        .map_err(storage_error)?;
+    let conn = service.database().connection().map_err(storage_error)?;
     let deleted = conn
         .execute(
             "DELETE FROM analysis_history WHERE code = ?1",
@@ -375,15 +375,10 @@ async fn delete_history(
     let placeholders = std::iter::repeat_n("?", ids.len())
         .collect::<Vec<_>>()
         .join(",");
-    let conn = service
-        .database()
-        .connection()
-        .map_err(storage_error)?;
+    let conn = service.database().connection().map_err(storage_error)?;
     let sql = format!("DELETE FROM analysis_history WHERE id IN ({placeholders})");
-    let params: Vec<&dyn rusqlite::ToSql> = ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::ToSql)
-        .collect();
+    let params: Vec<&dyn rusqlite::ToSql> =
+        ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
     let deleted = conn
         .execute(&sql, params.as_slice())
         .map_err(storage_error)?;
@@ -439,9 +434,7 @@ fn derive_pools_from_stock_daily(
         )));
     };
     let mut stmt = conn
-        .prepare(
-            "SELECT pct_chg, amount FROM stock_daily WHERE date = ?1 AND pct_chg IS NOT NULL",
-        )
+        .prepare("SELECT pct_chg, amount FROM stock_daily WHERE date = ?1 AND pct_chg IS NOT NULL")
         .map_err(storage_error)?;
     let rows = stmt
         .query_map(rusqlite::params![session], |row| {
@@ -730,10 +723,7 @@ struct NarrativePayload {
     persist: bool,
 }
 
-fn deterministic_narrative(
-    trade_date: &str,
-    snapshot: Option<&Value>,
-) -> NarrativeFields {
+fn deterministic_narrative(trade_date: &str, snapshot: Option<&Value>) -> NarrativeFields {
     if let Some(metrics) = snapshot
         .and_then(|value| value.get("metrics"))
         .filter(|value| !value.is_null())
@@ -762,12 +752,8 @@ fn deterministic_narrative(
             analysis: Some(format!(
                 "{trade_date} 市场情绪快照：上涨 {advancing} 家，下跌 {declining} 家，上涨占比 {ratio}%，涨停 {limit_up} 家。"
             )),
-            next_day_watch: Some(
-                "关注上涨占比与涨停晋级率是否延续，以及成交额变化。".into(),
-            ),
-            risk_notes: Some(
-                "确定性摘要仅基于已存储的市场快照指标，不构成投资建议。".into(),
-            ),
+            next_day_watch: Some("关注上涨占比与涨停晋级率是否延续，以及成交额变化。".into()),
+            risk_notes: Some("确定性摘要仅基于已存储的市场快照指标，不构成投资建议。".into()),
         };
     }
     NarrativeFields {
@@ -801,7 +787,9 @@ async fn create_narrative(
             extracted
         }
         (None, None) => {
-            let snapshot = service.get_snapshot(&request.trade_date).map_err(map_error)?;
+            let snapshot = service
+                .get_snapshot(&request.trade_date)
+                .map_err(map_error)?;
             let snapshot_value = snapshot
                 .as_ref()
                 .and_then(|value| serde_json::to_value(value).ok());
@@ -856,6 +844,31 @@ fn job_queue(state: &ApiState) -> JobQueue {
         .unwrap_or_default()
 }
 
+struct SyncJobRuntime(Arc<portfolio_jobs::PortfolioAnalysisJobs>);
+
+// Adapters without the server's portfolio extension still need one shared
+// pending-write owner. Serialize first attachment, never recover per request.
+// A separate extension preserves the portfolio endpoint's explicit enablement.
+fn job_runtime(state: &ApiState) -> Result<Arc<portfolio_jobs::PortfolioAnalysisJobs>, ApiError> {
+    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
+        return Ok(runtime);
+    }
+    if let Some(runtime) = state.extension::<SyncJobRuntime>() {
+        return Ok(runtime.0.clone());
+    }
+    static INITIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = INITIALIZE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(runtime) = state.extension::<SyncJobRuntime>() {
+        return Ok(runtime.0.clone());
+    }
+    let runtime = Arc::new(portfolio_jobs::PortfolioAnalysisJobs::new(
+        service(state)?,
+        job_queue(state),
+    )?);
+    state.extensions.insert(SyncJobRuntime(runtime.clone()));
+    Ok(runtime)
+}
+
 fn llm_registry(state: &ApiState) -> Option<LlmRegistry> {
     let registry = state
         .extension::<LlmRegistry>()
@@ -876,12 +889,16 @@ fn insert_job(
 ) -> Result<(), ApiError> {
     let conn = db.connection().map_err(storage_error)?;
     let now = chrono::Utc::now().timestamp();
-    conn.execute(
-        "INSERT INTO dsa_jobs(id, kind, state, attempts, payload, created_at, updated_at) \
+    let changed = conn
+        .execute(
+            "INSERT INTO dsa_jobs(id, kind, state, attempts, payload, created_at, updated_at) \
          VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5)",
-        rusqlite::params![task_id, kind, state, payload.to_string(), now],
-    )
-    .map_err(storage_error)?;
+            rusqlite::params![task_id, kind, state, payload.to_string(), now],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        return Err(storage_error("job insert did not persist a row"));
+    }
     Ok(())
 }
 
@@ -893,12 +910,18 @@ fn update_job(
 ) -> Result<(), ApiError> {
     let conn = db.connection().map_err(storage_error)?;
     let now = chrono::Utc::now().timestamp();
-    conn.execute(
-        "UPDATE dsa_jobs SET state = ?2, payload = ?3, updated_at = ?4, \
-         attempts = CASE WHEN attempts = 0 THEN 1 ELSE attempts END WHERE id = ?1",
-        rusqlite::params![task_id, state, payload.to_string(), now],
-    )
-    .map_err(storage_error)?;
+    // A stale supervisor must not replace a completed result with running input.
+    let changed = conn
+        .execute(
+            "UPDATE dsa_jobs SET state = ?2, payload = ?3, updated_at = ?4, \
+         attempts = CASE WHEN attempts = 0 THEN 1 ELSE attempts END WHERE id = ?1 \
+         AND NOT (state = 'completed' AND ?2 = 'running')",
+            rusqlite::params![task_id, state, payload.to_string(), now],
+        )
+        .map_err(storage_error)?;
+    if changed != 1 {
+        return Err(storage_error("job update did not persist a row"));
+    }
     Ok(())
 }
 
@@ -942,10 +965,7 @@ fn rfc3339(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
-fn list_task_rows(
-    db: &dsa_service_storage::Database,
-    limit: i64,
-) -> Result<Vec<Value>, ApiError> {
+fn list_task_rows(db: &dsa_service_storage::Database, limit: i64) -> Result<Vec<Value>, ApiError> {
     let conn = db.connection().map_err(storage_error)?;
     let mut stmt = conn
         .prepare(
@@ -1128,7 +1148,11 @@ async fn llm_narrative(
 }
 
 fn stock_narrative_prompt(artifact: &AnalysisArtifact, language: &str) -> String {
-    let lang = if language == "en" { "English" } else { "Chinese" };
+    let lang = if language == "en" {
+        "English"
+    } else {
+        "Chinese"
+    };
     format!(
         "Write the narrative summary in {lang}.\nStock: {}\nScore: {:?}\nAdvice: {:?}\nTrend: {:?}\nSummary: {}",
         artifact.code,
@@ -1152,14 +1176,8 @@ async fn execute_analysis(
     for code in &request.codes {
         let mut artifact = {
             let conn = service.connection().map_err(|error| error.to_string())?;
-            pipeline::analyze_stock(
-                &conn,
-                code,
-                &request.report_type,
-                &request.language,
-                None,
-            )
-            .map_err(|error| error.to_string())?
+            pipeline::analyze_stock(&conn, code, &request.report_type, &request.language, None)
+                .map_err(|error| error.to_string())?
         };
         if let Some(registry) = registry.as_ref() {
             let prompt = stock_narrative_prompt(&artifact, &request.language);
@@ -1169,14 +1187,19 @@ async fn execute_analysis(
                 pipeline::apply_narrative(&mut artifact, &text, Some(&model));
                 flow.push(json!({"step": "llm_narrative", "status": "completed", "model": model}));
             } else {
-                flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "llm_error"}));
+                flow.push(
+                    json!({"step": "llm_narrative", "status": "skipped", "reason": "llm_error"}),
+                );
             }
         } else {
-            flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "no_provider"}));
+            flow.push(
+                json!({"step": "llm_narrative", "status": "skipped", "reason": "no_provider"}),
+            );
         }
         let (record_id, report) = {
             let conn = service.connection().map_err(|error| error.to_string())?;
-            let id = pipeline::save_artifact(&conn, &artifact).map_err(|error| error.to_string())?;
+            let id =
+                pipeline::save_artifact(&conn, &artifact).map_err(|error| error.to_string())?;
             drop(conn);
             let report = service
                 .detail(&id.to_string())
@@ -1195,106 +1218,96 @@ async fn execute_analysis(
     Ok((results, flow))
 }
 
-async fn analyze(
-    State(state): State<Arc<ApiState>>,
-    body: Bytes,
-) -> Result<Json<Value>, ApiError> {
+fn analysis_result(results: Vec<Value>, flow: Vec<Value>) -> Value {
+    let first = results.first().cloned().unwrap_or(Value::Null);
+    json!({
+        "record_id": first["record_id"], "query_id": first["query_id"],
+        "report": first["report"], "message": format!("分析完成，共 {} 条", results.len()),
+        "results": results, "flow": flow,
+    })
+}
+
+async fn execute_market_review(
+    service: AnalysisService,
+    registry: Option<LlmRegistry>,
+    request: MarketReviewRequest,
+) -> Result<Value, String> {
+    let mut flow = vec![
+        json!({"step": "validate", "status": "completed"}),
+        json!({"step": "load_sentiment_snapshot", "status": "completed"}),
+    ];
+    let mut artifact = {
+        let conn = service.connection().map_err(|error| error.to_string())?;
+        pipeline::market_review(
+            &conn,
+            &request.region,
+            request.trade_date.as_deref(),
+            &request.language,
+            None,
+        )
+        .map_err(|error| error.to_string())?
+    };
+    if let Some(registry) = registry.as_ref() {
+        let prompt = format!(
+            "Write the market review narrative in {}.\nRegion: {}\nSummary: {}",
+            if request.language == "en" {
+                "English"
+            } else {
+                "Chinese"
+            },
+            request.region,
+            artifact.analysis_summary.as_deref().unwrap_or("")
+        );
+        if let Some((text, model)) = llm_narrative(registry, prompt, "market_review", None).await {
+            pipeline::apply_narrative(&mut artifact, &text, Some(&model));
+            flow.push(json!({"step": "llm_narrative", "status": "completed", "model": model}));
+        } else {
+            flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "llm_error"}));
+        }
+    } else {
+        flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "no_provider"}));
+    }
+    let (record_id, report) = {
+        let conn = service.connection().map_err(|error| error.to_string())?;
+        let id = pipeline::save_artifact(&conn, &artifact).map_err(|error| error.to_string())?;
+        drop(conn);
+        let report = service
+            .detail(&id.to_string())
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "saved report missing".to_owned())?;
+        (id, report)
+    };
+    flow.push(json!({"step": "persist_history", "status": "completed"}));
+    Ok(json!({
+        "message": "市场复盘完成", "region": request.region,
+        "record_id": record_id, "query_id": artifact.query_id, "report": report,
+        "results": [{"region": request.region, "record_id": record_id, "query_id": artifact.query_id, "report": report}],
+        "flow": flow,
+    }))
+}
+
+async fn analyze(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
     let request = parse_analyze_body(&body)?;
-    let db = service.database().clone();
-    let queue = job_queue(&state);
+    let runtime = job_runtime(&state)?;
     let initial = json!({
-        "task_type": "analysis",
-        "stock_codes": request.codes,
-        "report_type": request.report_type,
-        "language": request.language,
-        "status": "pending",
-        "progress": 0,
-        "flow": [],
+        "task_type": "analysis", "stock_codes": request.codes,
+        "report_type": request.report_type, "language": request.language,
+        "status": "pending", "progress": 0, "flow": [],
     });
-    let task_id = queue.enqueue("analysis", initial.clone());
-    let mut stored = initial;
-    stored["task_id"] = json!(task_id);
-    insert_job(&db, &task_id, "analysis", "pending", &stored)?;
     let registry = llm_registry(&state);
-    let service_for_job = service.clone();
-    let db_for_job = db.clone();
-    let task_for_job = task_id.clone();
-    let request_for_job = request.clone();
-    let outcome = queue
-        .run(&task_id, 1, Duration::from_secs(30), move |ctx, _| {
-            let service = service_for_job.clone();
-            let db = db_for_job.clone();
-            let task_id = task_for_job.clone();
-            let request = request_for_job.clone();
+    let payload = runtime
+        .execute("analysis", initial, move || {
+            let service = service.clone();
+            let request = request.clone();
             let registry = registry.clone();
             Box::pin(async move {
-                ctx.set_progress(0.1);
-                let running = json!({
-                    "task_id": task_id,
-                    "task_type": "analysis",
-                    "stock_codes": request.codes,
-                    "report_type": request.report_type,
-                    "language": request.language,
-                    "status": "running",
-                    "progress": 10,
-                    "flow": [{"step": "validate", "status": "completed"}],
-                });
-                let _ = update_job(&db, &task_id, "running", &running);
-                match execute_analysis(service, registry, request).await {
-                    Ok((results, flow)) => {
-                        let record_id = results
-                            .first()
-                            .and_then(|item| item.get("record_id"))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        let query_id = results
-                            .first()
-                            .and_then(|item| item.get("query_id"))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        let report = results
-                            .first()
-                            .and_then(|item| item.get("report"))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        let payload = json!({
-                            "task_id": task_id,
-                            "task_type": "analysis",
-                            "status": "completed",
-                            "progress": 100,
-                            "message": format!("分析完成，共 {} 条", results.len()),
-                            "record_id": record_id,
-                            "query_id": query_id,
-                            "report": report,
-                            "results": results,
-                            "flow": flow,
-                        });
-                        let _ = update_job(&db, &task_id, "completed", &payload);
-                        Ok(())
-                    }
-                    Err(error) => {
-                        let payload = json!({
-                            "task_id": task_id,
-                            "task_type": "analysis",
-                            "status": "failed",
-                            "progress": 100,
-                            "error": error,
-                        });
-                        let _ = update_job(&db, &task_id, "failed", &payload);
-                        Err(error)
-                    }
-                }
+                let (results, flow) = execute_analysis(service, registry, request).await?;
+                Ok(analysis_result(results, flow))
             })
         })
-        .await;
-    if let Err(error) = outcome {
-        return Err(ApiError::internal_error(format!(
-            "analysis task failed: {error}"
-        )));
-    }
-    let (_, _, payload) = load_job(&db, &task_id)?
-        .ok_or_else(|| ApiError::internal_error("analysis task vanished"))?;
+        .await?;
+    let task_id = payload["task_id"].clone();
     let results = payload["results"].as_array().cloned().unwrap_or_default();
     let report = payload["report"].clone();
     let mut response = json!({
@@ -1308,9 +1321,7 @@ async fn analyze(
         "report": report,
         "flow": payload["flow"],
     });
-    if let (Some(object), Some(report_object)) =
-        (response.as_object_mut(), report.as_object())
-    {
+    if let (Some(object), Some(report_object)) = (response.as_object_mut(), report.as_object()) {
         for (key, value) in report_object {
             object.entry(key.clone()).or_insert_with(|| value.clone());
         }
@@ -1373,157 +1384,23 @@ async fn market_review(
 ) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
     let request = parse_market_review_body(&body)?;
-    let db = service.database().clone();
-    let queue = job_queue(&state);
+    let runtime = job_runtime(&state)?;
     let initial = json!({
-        "task_type": "market_review",
-        "region": request.region,
-        "trade_date": request.trade_date,
-        "language": request.language,
-        "status": "pending",
-        "progress": 0,
-        "flow": [],
+        "task_type": "market_review", "region": request.region,
+        "trade_date": request.trade_date, "language": request.language,
+        "status": "pending", "progress": 0, "flow": [],
     });
-    let task_id = queue.enqueue("market_review", initial.clone());
-    let mut stored = initial;
-    stored["task_id"] = json!(task_id);
-    insert_job(&db, &task_id, "market_review", "pending", &stored)?;
     let registry = llm_registry(&state);
-    let service_for_job = service.clone();
-    let db_for_job = db.clone();
-    let task_for_job = task_id.clone();
-    let request_for_job = request.clone();
-    let outcome = queue
-        .run(&task_id, 1, Duration::from_secs(30), move |ctx, _| {
-            let service = service_for_job.clone();
-            let db = db_for_job.clone();
-            let task_id = task_for_job.clone();
-            let request = request_for_job.clone();
-            let registry = registry.clone();
-            Box::pin(async move {
-                ctx.set_progress(0.1);
-                let running = json!({
-                    "task_id": task_id,
-                    "task_type": "market_review",
-                    "region": request.region,
-                    "trade_date": request.trade_date,
-                    "language": request.language,
-                    "status": "running",
-                    "progress": 10,
-                    "flow": [{"step": "validate", "status": "completed"}],
-                });
-                let _ = update_job(&db, &task_id, "running", &running);
-                let mut flow = vec![
-                    json!({"step": "validate", "status": "completed"}),
-                    json!({"step": "load_sentiment_snapshot", "status": "completed"}),
-                ];
-                let mut artifact = {
-                    let conn = match service.connection() {
-                        Ok(conn) => conn,
-                        Err(error) => {
-                            let message = error.to_string();
-                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
-                            return Err(message);
-                        }
-                    };
-                    match pipeline::market_review(
-                        &conn,
-                        &request.region,
-                        request.trade_date.as_deref(),
-                        &request.language,
-                        None,
-                    ) {
-                        Ok(artifact) => artifact,
-                        Err(error) => {
-                            let message = error.to_string();
-                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
-                            return Err(message);
-                        }
-                    }
-                };
-                if let Some(registry) = registry.as_ref() {
-                    let prompt = format!(
-                        "Write the market review narrative in {}.\nRegion: {}\nSummary: {}",
-                        if request.language == "en" { "English" } else { "Chinese" },
-                        request.region,
-                        artifact.analysis_summary.as_deref().unwrap_or("")
-                    );
-                    if let Some((text, model)) =
-                        llm_narrative(registry, prompt, "market_review", None).await
-                    {
-                        pipeline::apply_narrative(&mut artifact, &text, Some(&model));
-                        flow.push(json!({"step": "llm_narrative", "status": "completed", "model": model}));
-                    } else {
-                        flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "llm_error"}));
-                    }
-                } else {
-                    flow.push(json!({"step": "llm_narrative", "status": "skipped", "reason": "no_provider"}));
-                }
-                let (record_id, report) = {
-                    let conn = match service.connection() {
-                        Ok(conn) => conn,
-                        Err(error) => {
-                            let message = error.to_string();
-                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
-                            return Err(message);
-                        }
-                    };
-                    let id = match pipeline::save_artifact(&conn, &artifact) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            let message = error.to_string();
-                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
-                            return Err(message);
-                        }
-                    };
-                    drop(conn);
-                    let report = match service.detail(&id.to_string()) {
-                        Ok(Some(report)) => report,
-                        Ok(None) => {
-                            let message = "saved report missing".to_owned();
-                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
-                            return Err(message);
-                        }
-                        Err(error) => {
-                            let message = error.to_string();
-                            let _ = update_job(&db, &task_id, "failed", &json!({"task_id": task_id, "status": "failed", "error": message}));
-                            return Err(message);
-                        }
-                    };
-                    (id, report)
-                };
-                flow.push(json!({"step": "persist_history", "status": "completed"}));
-                let results = vec![json!({
-                    "region": request.region,
-                    "record_id": record_id,
-                    "query_id": artifact.query_id,
-                    "report": report,
-                })];
-                let payload = json!({
-                    "task_id": task_id,
-                    "task_type": "market_review",
-                    "status": "completed",
-                    "progress": 100,
-                    "message": "市场复盘完成",
-                    "region": request.region,
-                    "record_id": record_id,
-                    "query_id": artifact.query_id,
-                    "report": report,
-                    "results": results,
-                    "flow": flow,
-                });
-                let _ = update_job(&db, &task_id, "completed", &payload);
-                Ok(())
-            })
+    let payload = runtime
+        .execute("market_review", initial, move || {
+            Box::pin(execute_market_review(
+                service.clone(),
+                registry.clone(),
+                request.clone(),
+            ))
         })
-        .await;
-    if let Err(error) = outcome {
-        return Err(ApiError::internal_error(format!(
-            "market review task failed: {error}"
-        )));
-    }
-    let (_, _, payload) = load_job(&db, &task_id)?
-        .ok_or_else(|| ApiError::internal_error("market review task vanished"))?;
+        .await?;
+    let task_id = payload["task_id"].clone();
     let report = payload["report"].clone();
     let mut response = json!({
         "task_id": task_id,
@@ -1537,9 +1414,7 @@ async fn market_review(
         "report": report,
         "flow": payload["flow"],
     });
-    if let (Some(object), Some(report_object)) =
-        (response.as_object_mut(), report.as_object())
-    {
+    if let (Some(object), Some(report_object)) = (response.as_object_mut(), report.as_object()) {
         for (key, value) in report_object {
             object.entry(key.clone()).or_insert_with(|| value.clone());
         }
@@ -1558,12 +1433,8 @@ async fn list_tasks(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<TaskListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let service = service(&state)?;
-    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
-        runtime.reconcile_pending()?;
-    }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let mut tasks = list_task_rows(service.database(), limit)?;
+    let mut tasks = job_runtime(&state)?.read_tasks(limit)?;
     if let Some(status) = query
         .status
         .as_deref()
@@ -1573,19 +1444,17 @@ async fn list_tasks(
         tasks.retain(|task| task["status"].as_str() == Some(status));
     }
     let total = tasks.len();
-    Ok(Json(json!({ "tasks": tasks, "items": tasks, "total": total })))
+    Ok(Json(
+        json!({ "tasks": tasks, "items": tasks, "total": total }),
+    ))
 }
 
 async fn task_status(
     State(state): State<Arc<ApiState>>,
     Path(task_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let service = service(&state)?;
-    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
-        runtime.reconcile_task(&task_id)?;
-    }
-    let (kind, state_str, payload) = load_job(service.database(), &task_id)?
-        .ok_or_else(|| {
+    let (kind, state_str, payload) =
+        job_runtime(&state)?.read_task(&task_id)?.ok_or_else(|| {
             ApiError::not_found_code(
                 "analysis_task_not_found",
                 format!("分析任务 {task_id} 不存在或已过期"),
@@ -1627,17 +1496,12 @@ async fn task_flow(
     State(state): State<Arc<ApiState>>,
     Path(task_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let service = service(&state)?;
-    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
-        runtime.reconcile_task(&task_id)?;
-    }
-    let (_, state_str, payload) = load_job(service.database(), &task_id)?
-        .ok_or_else(|| {
-            ApiError::not_found_code(
-                "analysis_task_not_found",
-                format!("分析任务 {task_id} 不存在或已过期"),
-            )
-        })?;
+    let (_, state_str, payload) = job_runtime(&state)?.read_task(&task_id)?.ok_or_else(|| {
+        ApiError::not_found_code(
+            "analysis_task_not_found",
+            format!("分析任务 {task_id} 不存在或已过期"),
+        )
+    })?;
     let status = job_status(&state_str);
     let mut steps = payload
         .get("flow")
@@ -1659,11 +1523,7 @@ async fn task_flow(
 }
 
 async fn tasks_stream(State(state): State<Arc<ApiState>>) -> Result<Response, ApiError> {
-    let service = service(&state)?;
-    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
-        runtime.reconcile_pending()?;
-    }
-    let tasks = list_task_rows(service.database(), 100)?;
+    let tasks = job_runtime(&state)?.read_tasks(100)?;
     let snapshot = json!({"type": "tasks", "tasks": tasks});
     let body = format!(
         "data: {}\n\ndata: {}\n\n",
@@ -1723,10 +1583,7 @@ pub fn routes() -> Router<Arc<ApiState>> {
             "/api/v1/market-sentiment/narratives",
             post(create_narrative),
         )
-        .route(
-            "/api/v1/market-sentiment/tasks/{task_id}",
-            get(task_status),
-        )
+        .route("/api/v1/market-sentiment/tasks/{task_id}", get(task_status))
         .route("/api/v1/analysis/analyze", post(analyze))
         .route("/api/v1/analysis/market-review", post(market_review))
         .route("/api/v1/analysis/status/{task_id}", get(task_status))
@@ -1801,7 +1658,11 @@ async fn stock_bar(
         validate_date(date, "invalid_end_date")?;
     }
     let response = service
-        .stock_bar(query.start_date.as_deref(), query.end_date.as_deref(), limit)
+        .stock_bar(
+            query.start_date.as_deref(),
+            query.end_date.as_deref(),
+            limit,
+        )
         .map_err(map_error)?;
     Ok(Json(serde_json::to_value(response).unwrap_or(Value::Null)))
 }

@@ -49,6 +49,344 @@ async fn terminal(runtime: &PortfolioAnalysisJobs, id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn terminal_queue_before_finalizer_registration_is_unavailable_on_every_reader() {
+    use axum::response::IntoResponse;
+    let runtime = runtime();
+    let id = runtime.queue.enqueue("analysis", json!({}));
+    insert_job(
+        runtime.service.database(),
+        &id,
+        "analysis",
+        "running",
+        &json!({"task_type":"analysis"}),
+    )
+    .unwrap();
+    runtime.queue.cancel(&id).unwrap();
+    let state = state_for_runtime(&runtime);
+    assert_eq!(
+        task_status(State(state.clone()), Path(id.clone()))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        task_flow(State(state.clone()), Path(id))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        list_tasks(State(state.clone()), Query(TaskListQuery::default()))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        tasks_stream(State(state))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn snapshot_barrier_serializes_terminal_registration_and_rejects_stale_active_rows() {
+    use axum::response::IntoResponse;
+    let runtime = runtime();
+    let id = runtime.queue.enqueue("analysis", json!({}));
+    let payload = json!({"task_id":id, "task_type":"analysis"});
+    insert_job(
+        runtime.service.database(),
+        &id,
+        "analysis",
+        "running",
+        &payload,
+    )
+    .unwrap();
+    runtime.service.connection().unwrap().execute_batch("CREATE TRIGGER reject_terminal BEFORE UPDATE ON dsa_jobs WHEN NEW.state = 'cancelled' BEGIN SELECT RAISE(FAIL, 'fixture'); END;").unwrap();
+    let (start, wait_start) = std::sync::mpsc::channel();
+    let (cancelled, wait_cancelled) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn({
+        let runtime = runtime.clone();
+        let id = id.clone();
+        move || {
+            wait_start.recv_timeout(Duration::from_secs(2)).unwrap();
+            runtime.queue.cancel(&id).unwrap();
+            cancelled.send(()).unwrap();
+            runtime.persist_terminal(&id, "cancelled", json!({"task_id":id,"task_type":"analysis","status":"cancelled","error_code":"cancelled"}));
+        }
+    });
+    // The loader is the exact seam after initial reconciliation and before DB
+    // snapshot loading. A terminal registration now races the snapshot mutex.
+    let response = runtime.snapshot(|| {
+        start.send(()).unwrap();
+        wait_cancelled.recv_timeout(Duration::from_secs(2)).unwrap();
+        let row = load_job(runtime.service.database(), &id)?;
+        Ok((row, vec![id.clone()]))
+    });
+    assert_eq!(
+        response.unwrap_err().into_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    writer.join().unwrap();
+    assert_eq!(runtime.pending_writes.lock().unwrap().len(), 1);
+    assert_eq!(
+        load_job(runtime.service.database(), &id)
+            .unwrap()
+            .unwrap()
+            .1,
+        "running"
+    );
+    let state = state_for_runtime(&runtime);
+    assert!(
+        task_status(State(state.clone()), Path(id.clone()))
+            .await
+            .is_err()
+    );
+    assert!(
+        task_flow(State(state.clone()), Path(id.clone()))
+            .await
+            .is_err()
+    );
+    assert!(
+        list_tasks(State(state.clone()), Query(TaskListQuery::default()))
+            .await
+            .is_err()
+    );
+    assert!(tasks_stream(State(state.clone())).await.is_err());
+    runtime
+        .service
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_terminal")
+        .unwrap();
+    assert_eq!(
+        task_status(State(state), Path(id)).await.unwrap().0["status"],
+        "cancelled"
+    );
+}
+
+#[test]
+fn dropping_runtime_releases_database_and_owner_control_without_a_cycle() {
+    let runtime = runtime();
+    let database = Arc::downgrade(runtime.service.database());
+    let pending = Arc::downgrade(&runtime.pending_writes);
+    drop(runtime);
+    assert!(database.upgrade().is_none());
+    assert!(pending.upgrade().is_none());
+}
+
+#[test]
+fn separately_constructed_runtimes_share_owner_queue() {
+    let first = runtime();
+    let second = PortfolioAnalysisJobs::new(first.service.clone(), JobQueue::default()).unwrap();
+    let id = first.queue.enqueue("analysis", json!({}));
+    assert!(second.queue.get(&id).is_some());
+}
+
+#[tokio::test]
+async fn succeeded_before_running_write_rejection_retains_terminal_outcome() {
+    let runtime = runtime();
+    let id = runtime.queue.enqueue("analysis", json!({}));
+    runtime
+        .queue
+        .run(&id, 1, Duration::from_secs(1), |_, _| {
+            Box::pin(async { Ok(()) })
+        })
+        .await
+        .unwrap();
+    let payload = json!({"task_id":id, "task_type":"analysis", "results":[{"record_id":1}]});
+    insert_job(
+        runtime.service.database(),
+        &id,
+        "analysis",
+        "completed",
+        &payload,
+    )
+    .unwrap();
+    runtime.service.connection().unwrap().execute_batch("CREATE TRIGGER reject_running BEFORE UPDATE ON dsa_jobs WHEN NEW.state = 'running' BEGIN SELECT RAISE(FAIL, 'fixture'); END;").unwrap();
+    assert!(
+        runtime
+            .clone()
+            .run_task(id.clone(), payload, || panic!("must not redispatch"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        runtime.queue.get(&id).unwrap().state,
+        dsa_service_jobs::JobState::Succeeded
+    );
+    let (_, stored, payload) = load_job(runtime.service.database(), &id).unwrap().unwrap();
+    assert_eq!(stored, "completed");
+    assert!(payload["error_code"].is_null());
+    assert_eq!(payload["results"][0]["record_id"], 1);
+}
+
+#[tokio::test]
+async fn retained_success_without_result_after_running_write_error_is_unavailable() {
+    use axum::response::IntoResponse;
+    for kind in ["analysis", "market_review"] {
+        let runtime = runtime();
+        let id = runtime.queue.enqueue(kind, json!({}));
+        runtime
+            .queue
+            .run(&id, 1, Duration::from_secs(1), |_, _| {
+                Box::pin(async { Ok(()) })
+            })
+            .await
+            .unwrap();
+        let payload = json!({"task_id":id, "task_type":kind, "status":"pending"});
+        insert_job(runtime.service.database(), &id, kind, "pending", &payload).unwrap();
+        runtime.service.connection().unwrap().execute_batch("CREATE TRIGGER reject_running BEFORE UPDATE ON dsa_jobs WHEN NEW.state = 'running' BEGIN SELECT RAISE(FAIL, 'fixture'); END;").unwrap();
+        // An arbitrary caller-supplied result is not evidence of a winning result.
+        let mut initial = payload.clone();
+        initial["results"] = json!([{"record_id":999}]);
+        let error = runtime
+            .clone()
+            .run_task(id.clone(), initial, || panic!("must not dispatch"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            runtime.queue.get(&id).unwrap().state,
+            dsa_service_jobs::JobState::Succeeded
+        );
+        let (_, state, stored) = load_job(runtime.service.database(), &id).unwrap().unwrap();
+        assert_eq!(state, "pending");
+        assert_eq!(stored, payload);
+        assert!(runtime.pending_writes.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn retained_success_reuses_real_completed_payload_without_overwriting_it() {
+    for scenario in [
+        "finalizer_after_running",
+        "reject_running",
+        "completed_before_running",
+    ] {
+        let runtime = runtime();
+        let completed = runtime
+            .execute("analysis", json!({"task_type":"analysis"}), {
+                let service = runtime.service.clone();
+                move || {
+                    let service = service.clone();
+                    Box::pin(async move {
+                        let (results, flow) = execute_analysis(
+                            service,
+                            None,
+                            AnalyzeRequest {
+                                codes: vec!["600519".into()],
+                                report_type: "detailed".into(),
+                                language: "zh".into(),
+                            },
+                        )
+                        .await?;
+                        Ok(analysis_result(results, flow))
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        let id = completed["task_id"].as_str().unwrap().to_owned();
+        assert!(completed["report"].is_object());
+        assert!(completed["record_id"].is_i64());
+        if scenario == "reject_running" {
+            runtime.service.connection().unwrap().execute_batch("CREATE TRIGGER reject_running BEFORE UPDATE ON dsa_jobs WHEN NEW.state = 'running' BEGIN SELECT RAISE(FAIL, 'fixture'); END;").unwrap();
+        } else if scenario == "finalizer_after_running" {
+            // The running write wins first, then another finalizer's completed
+            // payload becomes durable before this supervisor sees NotRunnable.
+            update_job(
+                runtime.service.database(),
+                &id,
+                "pending",
+                &json!({"task_type":"analysis"}),
+            )
+            .unwrap();
+            let encoded = completed.to_string().replace('\'', "''");
+            runtime.service.connection().unwrap().execute_batch(&format!(
+                "CREATE TRIGGER winning_result AFTER UPDATE ON dsa_jobs WHEN NEW.state = 'running' BEGIN UPDATE dsa_jobs SET state = 'completed', payload = '{encoded}' WHERE id = NEW.id; END;"
+            )).unwrap();
+        }
+        let result = runtime
+            .clone()
+            .run_task(
+                id.clone(),
+                json!({"task_id":id,"task_type":"analysis","results":[{"record_id":999}]}),
+                || panic!("must not rerun business work"),
+            )
+            .await;
+        if scenario == "finalizer_after_running" {
+            assert_eq!(result.unwrap(), completed);
+        } else {
+            assert!(
+                result.is_err(),
+                "rejected running transition retains existing error semantics"
+            );
+        }
+        let (_, state, stored) = load_job(runtime.service.database(), &id).unwrap().unwrap();
+        assert_eq!(state, "completed");
+        assert_eq!(stored, completed);
+        assert_eq!(
+            runtime.queue.get(&id).unwrap().state,
+            dsa_service_jobs::JobState::Succeeded
+        );
+        assert_eq!(
+            runtime
+                .service
+                .connection()
+                .unwrap()
+                .query_row("SELECT count(*) FROM analysis_history", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_before_running_write_rejection_retains_cancellation() {
+    let runtime = runtime();
+    let id = runtime.queue.enqueue("analysis", json!({}));
+    let payload = json!({"task_id":id, "task_type":"analysis"});
+    insert_job(
+        runtime.service.database(),
+        &id,
+        "analysis",
+        "pending",
+        &payload,
+    )
+    .unwrap();
+    runtime.queue.cancel(&id).unwrap();
+    runtime.service.connection().unwrap().execute_batch("CREATE TRIGGER reject_running BEFORE UPDATE ON dsa_jobs WHEN NEW.state = 'running' BEGIN SELECT RAISE(FAIL, 'fixture'); END;").unwrap();
+    assert!(
+        runtime
+            .clone()
+            .run_task(id.clone(), payload, || panic!("must not dispatch"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        runtime.queue.get(&id).unwrap().state,
+        dsa_service_jobs::JobState::Cancelled
+    );
+    let (_, stored, payload) = load_job(runtime.service.database(), &id).unwrap().unwrap();
+    assert_eq!(stored, "cancelled");
+    assert_eq!(payload["error_code"], "cancelled");
+}
+
+#[tokio::test]
 async fn successful_job_stores_real_history_and_remains_queryable() {
     let runtime = runtime();
     let accepted = runtime.submit(request("intraday", false), None).unwrap();
@@ -343,7 +681,7 @@ async fn reopening_database_fails_interrupted_jobs_without_replaying_them() {
             .unwrap()
             .unwrap()
             .1,
-        "running"
+        "failed"
     );
     assert!(
         runtime.queue.list().is_empty(),
@@ -448,6 +786,19 @@ async fn insert_failure_cancels_unpersisted_queue_entry_without_dispatch() {
         })
         .unwrap();
     assert_eq!(reports, 0);
+}
+
+#[tokio::test]
+async fn silently_ignored_insert_is_not_an_acknowledged_portfolio_job() {
+    let runtime = runtime();
+    runtime.service.connection().unwrap().execute_batch(
+        "CREATE TRIGGER ignore_insert BEFORE INSERT ON dsa_jobs BEGIN SELECT RAISE(IGNORE); END;"
+    ).unwrap();
+    assert!(runtime.submit(request("auto", false), None).is_err());
+    assert_eq!(
+        runtime.queue.list()[0].state,
+        dsa_service_jobs::JobState::Cancelled
+    );
 }
 
 #[tokio::test]
