@@ -1615,6 +1615,119 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    #[test]
+    fn recover_agent_runs_marks_active_rows_interrupted() {
+        let (_, db) = base_state();
+        let now = Utc::now().to_rfc3339();
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES (?1, ?2, ?3, ?2, ?4)",
+            params!["queued-run", "sess-recovery", "queued", now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES (?1, ?2, ?3, ?2, ?4)",
+            params!["running-run", "sess-recovery", "running", now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at, finished_at, error) VALUES (?1, ?2, ?3, ?2, ?4, ?5, ?6)",
+            params!["failed-run", "sess-recovery", "failed", now, now, "already failed"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let recovered = recover_agent_runs(&db).unwrap();
+        assert_eq!(recovered, 2);
+
+        let conn = db.connection().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT status, error, finished_at FROM agent_runs ORDER BY run_id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows[0].0, "failed");
+        assert!(rows[0].1.as_deref().unwrap().contains("interrupted"));
+        assert!(rows[0].2.is_some());
+        assert_eq!(rows[1].0, "failed");
+        assert_eq!(rows[1].1.as_deref(), Some("already failed"));
+    }
+
+    #[test]
+    fn finalize_agent_run_preserves_terminal_state() {
+        let (_, db) = base_state();
+        let now = Utc::now().to_rfc3339();
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at, finished_at, error) VALUES (?1, ?2, 'failed', ?2, ?3, ?3, ?4)",
+            params!["late-run", "sess-late", now, "agent run interrupted by process restart"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let changed = finalize_agent_run(&db, "late-run", "sess-late", "late content", true, None)
+            .unwrap();
+        assert!(!changed);
+
+        let conn = db.connection().unwrap();
+        let row: (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, content FROM agent_runs WHERE run_id = 'late-run'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "failed");
+        assert!(row.1.is_none());
+    }
+
+    #[test]
+    fn finalize_agent_run_rejects_missing_terminal_event() {
+        let (_, db) = base_state();
+        let now = Utc::now().to_rfc3339();
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES (?1, ?2, 'running', ?2, ?3)",
+            params!["eof-run", "sess-eof", now],
+        )
+        .unwrap();
+        drop(conn);
+
+        let changed = finalize_agent_run(&db, "eof-run", "sess-eof", "partial", false, None)
+            .unwrap();
+        assert!(changed);
+
+        let conn = db.connection().unwrap();
+        let row: (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, content, error FROM agent_runs WHERE run_id = 'eof-run'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "failed");
+        assert_eq!(row.1.as_deref(), Some("partial"));
+        assert_eq!(row.2.as_deref(), Some("agent stream ended without a terminal event"));
+
+        let assistant_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM conversation_messages WHERE session_id = 'sess-eof' AND role = 'assistant'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(assistant_count, 0);
+    }
+
     #[tokio::test]
     async fn background_run_lifecycle_persists_messages_and_state() {
         let (_, db) = base_state();
