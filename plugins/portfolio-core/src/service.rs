@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{NaiveDate, Utc};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ledger::{replay, LedgerEvent, ReplayResult, Side};
+use crate::ledger::{LedgerEvent, ReplayResult, Side, replay};
 
 pub const VALID_MARKETS: &[&str] = &["cn", "hk", "us", "jp", "kr", "tw", "au"];
 const QUANTITY_EPSILON: f64 = 1e-6;
@@ -170,11 +170,13 @@ pub struct Position {
     pub avg_cost: f64,
     pub total_cost: f64,
     pub last_price: f64,
-    pub market_value_base: f64,
-    pub unrealized_pnl_base: f64,
+    pub market_value_base: Option<f64>,
+    pub unrealized_pnl_base: Option<f64>,
     pub unrealized_pnl_pct: Option<f64>,
     pub valuation_currency: String,
     pub price_source: String,
+    pub price_provider: Option<String>,
+    pub price_timestamp: Option<String>,
     pub price_date: Option<String>,
     pub price_stale: bool,
     pub price_available: bool,
@@ -190,15 +192,17 @@ pub struct AccountSnapshot {
     pub base_currency: String,
     pub as_of: String,
     pub cost_method: String,
-    pub total_cash: f64,
-    pub total_market_value: f64,
-    pub total_equity: f64,
-    pub realized_pnl: f64,
-    pub unrealized_pnl: f64,
-    pub fee_total: f64,
-    pub tax_total: f64,
+    pub total_cash: Option<f64>,
+    pub total_market_value: Option<f64>,
+    pub total_equity: Option<f64>,
+    pub realized_pnl: Option<f64>,
+    pub unrealized_pnl: Option<f64>,
+    pub fee_total: Option<f64>,
+    pub tax_total: Option<f64>,
     pub fx_stale: bool,
     pub positions: Vec<Position>,
+    pub fx_rates: Vec<FxValuation>,
+    pub data_quality: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,17 +211,57 @@ pub struct PortfolioSnapshot {
     pub cost_method: String,
     pub currency: String,
     pub account_count: usize,
-    pub total_cash: f64,
-    pub total_market_value: f64,
-    pub total_equity: f64,
-    pub realized_pnl: f64,
-    pub unrealized_pnl: f64,
-    pub fee_total: f64,
-    pub tax_total: f64,
+    pub total_cash: Option<f64>,
+    pub total_market_value: Option<f64>,
+    pub total_equity: Option<f64>,
+    pub realized_pnl: Option<f64>,
+    pub unrealized_pnl: Option<f64>,
+    pub fee_total: Option<f64>,
+    pub tax_total: Option<f64>,
     pub fx_stale: bool,
     pub data_quality: String,
     pub limitations: Vec<String>,
     pub accounts: Vec<AccountSnapshot>,
+}
+
+/// Actual dated inputs used for valuation; absent FX is explicit, never 1:1.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FxValuation {
+    pub from_currency: String,
+    pub to_currency: String,
+    pub rate: Option<f64>,
+    pub date: Option<String>,
+    pub source: Option<String>,
+    pub updated_at: Option<String>,
+    pub stale: bool,
+    pub inverse: bool,
+    pub quoted_from_currency: Option<String>,
+    pub quoted_to_currency: Option<String>,
+    pub quoted_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct DatedValue {
+    value: f64,
+    date: String,
+    source: String,
+    updated_at: Option<String>,
+    stale: bool,
+}
+/// Live input with provider metadata; it is never used by equity history.
+#[derive(Debug, Clone)]
+pub struct QuotePrice {
+    pub price: f64,
+    pub source: String,
+    pub as_of: String,
+}
+
+type ValuationInputs = BTreeMap<(String, String), DatedValue>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EquityHistory {
+    pub scope: String,
+    pub points: Vec<PortfolioSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,7 +374,11 @@ impl PortfolioService {
         let name = patch
             .name
             .as_ref()
-            .map(|value| value.clone().ok_or_else(|| PortfolioError::Validation("name must not be null".into())))
+            .map(|value| {
+                value
+                    .clone()
+                    .ok_or_else(|| PortfolioError::Validation("name must not be null".into()))
+            })
             .transpose()?
             .unwrap_or(existing.name);
         if name.trim().is_empty() {
@@ -339,7 +387,11 @@ impl PortfolioService {
         let market = patch
             .market
             .as_ref()
-            .map(|value| value.clone().ok_or_else(|| PortfolioError::Validation("market must not be null".into())))
+            .map(|value| {
+                value
+                    .clone()
+                    .ok_or_else(|| PortfolioError::Validation("market must not be null".into()))
+            })
             .transpose()?
             .map(|value| normalize_market(&value))
             .transpose()?
@@ -347,7 +399,11 @@ impl PortfolioService {
         let base_currency = patch
             .base_currency
             .as_ref()
-            .map(|value| value.clone().ok_or_else(|| PortfolioError::Validation("base_currency must not be null".into())))
+            .map(|value| {
+                value.clone().ok_or_else(|| {
+                    PortfolioError::Validation("base_currency must not be null".into())
+                })
+            })
             .transpose()?
             .map(|value| normalize_currency(&value))
             .transpose()?
@@ -355,7 +411,9 @@ impl PortfolioService {
         let is_active = patch
             .is_active
             .as_ref()
-            .map(|value| value.ok_or_else(|| PortfolioError::Validation("is_active must not be null".into())))
+            .map(|value| {
+                value.ok_or_else(|| PortfolioError::Validation("is_active must not be null".into()))
+            })
             .transpose()?
             .unwrap_or(existing.is_active);
         let broker = match &patch.broker {
@@ -401,7 +459,11 @@ impl PortfolioService {
         let side = match input.side.trim().to_lowercase().as_str() {
             "buy" => Side::Buy,
             "sell" => Side::Sell,
-            _ => return Err(PortfolioError::Validation("side must be buy or sell".into())),
+            _ => {
+                return Err(PortfolioError::Validation(
+                    "side must be buy or sell".into(),
+                ));
+            }
         };
         validate_trade_numbers(input.quantity, input.price, input.fee, input.tax)?;
         let symbol = input.symbol.trim().to_uppercase();
@@ -409,28 +471,32 @@ impl PortfolioService {
             return Err(PortfolioError::Validation("symbol is required".into()));
         }
         let market = normalize_market(input.market.as_deref().unwrap_or(&account.market))?;
-        let currency = normalize_currency(input.currency.as_deref().unwrap_or(&account.base_currency))?;
+        let currency =
+            normalize_currency(input.currency.as_deref().unwrap_or(&account.base_currency))?;
         if side == Side::Sell {
-            self.ensure_not_oversell(
-                &PortfolioTradeInsert {
-                    account_id: input.account_id,
-                    symbol: &symbol,
-                    market: &market,
-                    currency: &currency,
-                    trade_date: input.trade_date,
-                    side,
-                    quantity: input.quantity,
-                    price: input.price,
-                    fee: input.fee,
-                    tax: input.tax,
-                    _trade_uid: input.trade_uid.as_deref(),
-                    _note: input.note.as_deref(),
-                },
-            )?;
+            self.ensure_not_oversell(&PortfolioTradeInsert {
+                account_id: input.account_id,
+                symbol: &symbol,
+                market: &market,
+                currency: &currency,
+                trade_date: input.trade_date,
+                side,
+                quantity: input.quantity,
+                price: input.price,
+                fee: input.fee,
+                tax: input.tax,
+                _trade_uid: input.trade_uid.as_deref(),
+                _note: input.note.as_deref(),
+            })?;
         }
         let now = Utc::now().naive_utc().to_string();
         let conn = self.db.connection()?;
-        if let Some(uid) = input.trade_uid.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(uid) = input
+            .trade_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
             let exists: Option<i64> = conn
                 .query_row(
                     "SELECT id FROM portfolio_trades WHERE account_id=?1 AND trade_uid=?2",
@@ -442,7 +508,12 @@ impl PortfolioService {
                 return Err(PortfolioError::Conflict("duplicate trade_uid".into()));
             }
         }
-        if let Some(hash) = input.dedup_hash.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(hash) = input
+            .dedup_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
             let exists: Option<i64> = conn
                 .query_row(
                     "SELECT id FROM portfolio_trades WHERE account_id=?1 AND dedup_hash=?2",
@@ -484,9 +555,12 @@ impl PortfolioService {
         }
         let direction = input.direction.trim().to_lowercase();
         if !matches!(direction.as_str(), "in" | "out") {
-            return Err(PortfolioError::Validation("direction must be in or out".into()));
+            return Err(PortfolioError::Validation(
+                "direction must be in or out".into(),
+            ));
         }
-        let currency = normalize_currency(input.currency.as_deref().unwrap_or(&account.base_currency))?;
+        let currency =
+            normalize_currency(input.currency.as_deref().unwrap_or(&account.base_currency))?;
         let conn = self.db.connection()?;
         conn.execute(
             "INSERT INTO portfolio_cash_ledger (account_id, event_date, direction, amount, currency, note, source_uid, created_at) \
@@ -531,7 +605,8 @@ impl PortfolioService {
             ));
         }
         let market = normalize_market(input.market.as_deref().unwrap_or(&account.market))?;
-        let currency = normalize_currency(input.currency.as_deref().unwrap_or(&account.base_currency))?;
+        let currency =
+            normalize_currency(input.currency.as_deref().unwrap_or(&account.base_currency))?;
         let conn = self.db.connection()?;
         conn.execute(
             "INSERT INTO portfolio_corporate_actions (account_id, symbol, market, currency, effective_date, action_type, cash_dividend_per_share, split_ratio, note, created_at) \
@@ -566,11 +641,19 @@ impl PortfolioService {
 
     pub fn delete_corporate_action(&self, id: i64) -> Result<u64> {
         let conn = self.db.connection()?;
-        let changed = conn.execute("DELETE FROM portfolio_corporate_actions WHERE id=?1", params![id])?;
+        let changed = conn.execute(
+            "DELETE FROM portfolio_corporate_actions WHERE id=?1",
+            params![id],
+        )?;
         Ok(changed as u64)
     }
 
-    pub fn list_trades(&self, account_id: Option<i64>, page: i64, page_size: i64) -> Result<Page<Trade>> {
+    pub fn list_trades(
+        &self,
+        account_id: Option<i64>,
+        page: i64,
+        page_size: i64,
+    ) -> Result<Page<Trade>> {
         let (page, page_size) = validate_paging(page, page_size)?;
         let conn = self.db.connection()?;
         let total: i64 = if let Some(account_id) = account_id {
@@ -580,7 +663,9 @@ impl PortfolioService {
                 |row| row.get(0),
             )?
         } else {
-            conn.query_row("SELECT COUNT(*) FROM portfolio_trades", [], |row| row.get(0))?
+            conn.query_row("SELECT COUNT(*) FROM portfolio_trades", [], |row| {
+                row.get(0)
+            })?
         };
         let sql = if account_id.is_some() {
             "SELECT id, account_id, trade_uid, symbol, market, currency, trade_date, side, quantity, price, fee, tax, note, created_at FROM portfolio_trades WHERE account_id=?1 ORDER BY trade_date DESC, id DESC LIMIT ?2 OFFSET ?3"
@@ -598,10 +683,20 @@ impl PortfolioService {
             stmt.query_map(params![page_size, (page - 1) * page_size], map_trade)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        Ok(Page { items, total: total as u64, page, page_size })
+        Ok(Page {
+            items,
+            total: total as u64,
+            page,
+            page_size,
+        })
     }
 
-    pub fn list_cash(&self, account_id: Option<i64>, page: i64, page_size: i64) -> Result<Page<CashEntry>> {
+    pub fn list_cash(
+        &self,
+        account_id: Option<i64>,
+        page: i64,
+        page_size: i64,
+    ) -> Result<Page<CashEntry>> {
         let (page, page_size) = validate_paging(page, page_size)?;
         let conn = self.db.connection()?;
         let total: i64 = if let Some(account_id) = account_id {
@@ -611,7 +706,9 @@ impl PortfolioService {
                 |row| row.get(0),
             )?
         } else {
-            conn.query_row("SELECT COUNT(*) FROM portfolio_cash_ledger", [], |row| row.get(0))?
+            conn.query_row("SELECT COUNT(*) FROM portfolio_cash_ledger", [], |row| {
+                row.get(0)
+            })?
         };
         let sql = if account_id.is_some() {
             "SELECT id, account_id, event_date, direction, amount, currency, note, source_uid, created_at FROM portfolio_cash_ledger WHERE account_id=?1 ORDER BY event_date DESC, id DESC LIMIT ?2 OFFSET ?3"
@@ -629,7 +726,12 @@ impl PortfolioService {
             stmt.query_map(params![page_size, (page - 1) * page_size], map_cash)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        Ok(Page { items, total: total as u64, page, page_size })
+        Ok(Page {
+            items,
+            total: total as u64,
+            page,
+            page_size,
+        })
     }
 
     pub fn list_corporate_actions(
@@ -647,7 +749,11 @@ impl PortfolioService {
                 |row| row.get(0),
             )?
         } else {
-            conn.query_row("SELECT COUNT(*) FROM portfolio_corporate_actions", [], |row| row.get(0))?
+            conn.query_row(
+                "SELECT COUNT(*) FROM portfolio_corporate_actions",
+                [],
+                |row| row.get(0),
+            )?
         };
         let sql = if account_id.is_some() {
             "SELECT id, account_id, symbol, market, currency, effective_date, action_type, cash_dividend_per_share, split_ratio, note, created_at FROM portfolio_corporate_actions WHERE account_id=?1 ORDER BY effective_date DESC, id DESC LIMIT ?2 OFFSET ?3"
@@ -662,10 +768,18 @@ impl PortfolioService {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
-            stmt.query_map(params![page_size, (page - 1) * page_size], map_corporate_action)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            stmt.query_map(
+                params![page_size, (page - 1) * page_size],
+                map_corporate_action,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        Ok(Page { items, total: total as u64, page, page_size })
+        Ok(Page {
+            items,
+            total: total as u64,
+            page,
+            page_size,
+        })
     }
 
     pub fn snapshot(
@@ -685,7 +799,7 @@ impl PortfolioService {
         account_id: Option<i64>,
         as_of: NaiveDate,
         cost_method: &str,
-        quotes: &BTreeMap<String, f64>,
+        quotes: &BTreeMap<String, QuotePrice>,
     ) -> Result<PortfolioSnapshot> {
         let method = normalize_cost_method(cost_method)?;
         let accounts = if let Some(account_id) = account_id {
@@ -698,29 +812,61 @@ impl PortfolioService {
         for account in accounts {
             snapshots.push(self.account_snapshot(&account, as_of, &method, quotes)?);
         }
-        let total_cash = snapshots.iter().map(|s| s.total_cash).sum();
-        let total_market_value = snapshots.iter().map(|s| s.total_market_value).sum();
-        let total_equity = snapshots.iter().map(|s| s.total_equity).sum();
-        let realized_pnl = snapshots.iter().map(|s| s.realized_pnl).sum();
-        let unrealized_pnl = snapshots.iter().map(|s| s.unrealized_pnl).sum();
-        let fee_total = snapshots.iter().map(|s| s.fee_total).sum();
-        let tax_total = snapshots.iter().map(|s| s.tax_total).sum();
+        let bases: std::collections::BTreeSet<_> =
+            snapshots.iter().map(|s| s.base_currency.clone()).collect();
+        let mixed = bases.len() > 1;
+        let currency = if mixed {
+            "MIXED".into()
+        } else {
+            bases.into_iter().next().unwrap_or_else(|| "CNY".into())
+        };
+        let sum = |select: fn(&AccountSnapshot) -> Option<f64>| -> Option<f64> {
+            if mixed {
+                None
+            } else {
+                snapshots
+                    .iter()
+                    .map(select)
+                    .sum::<Option<f64>>()
+                    .filter(|v| v.is_finite())
+                    .map(round6)
+            }
+        };
+        let incomplete = mixed || snapshots.iter().any(|s| s.data_quality == "incomplete");
+        let stale = snapshots.iter().any(|s| s.data_quality == "stale");
         Ok(PortfolioSnapshot {
-            as_of: as_of.to_string(),
-            cost_method: method,
-            currency: "CNY".into(),
+            as_of: as_of.to_string(), cost_method: method, currency,
             account_count: snapshots.len(),
-            total_cash: round6(total_cash),
-            total_market_value: round6(total_market_value),
-            total_equity: round6(total_equity),
-            realized_pnl: round6(realized_pnl),
-            unrealized_pnl: round6(unrealized_pnl),
-            fee_total: round6(fee_total),
-            tax_total: round6(tax_total),
-            fx_stale: false,
-            data_quality: "ok".into(),
-            limitations: Vec::new(),
+            total_cash: sum(|s| s.total_cash),
+            total_market_value: sum(|s| s.total_market_value),
+            total_equity: sum(|s| s.total_equity),
+            realized_pnl: sum(|s| s.realized_pnl), unrealized_pnl: sum(|s| s.unrealized_pnl),
+            fee_total: sum(|s| s.fee_total), tax_total: sum(|s| s.tax_total),
+            fx_stale: snapshots.iter().any(|s| s.fx_stale),
+            data_quality: if incomplete { "incomplete" } else if stale { "stale" } else { "ok" }.into(),
+            limitations: vec!["Current active accounts and current account base currencies are replayed; not historical account configuration.".into(),
+                "Missing inputs yield null totals; stale dated inputs retain values and quality flags. Mixed bases have no aggregate.".into()],
             accounts: snapshots,
+        })
+    }
+
+    /// Read-time replay includes all events before each date, with no live quotes.
+    pub fn equity_history(
+        &self,
+        account_id: Option<i64>,
+        as_of: NaiveDate,
+        cost_method: &str,
+    ) -> Result<EquityHistory> {
+        let mut points = Vec::with_capacity(180);
+        for offset in (0..180).rev() {
+            let day = as_of
+                .checked_sub_signed(chrono::Duration::days(offset))
+                .ok_or_else(|| PortfolioError::Validation("date out of range".into()))?;
+            points.push(self.snapshot(account_id, day, cost_method)?);
+        }
+        Ok(EquityHistory {
+            scope: "current_active_accounts_current_base_currency_daily_replay".into(),
+            points,
         })
     }
 
@@ -755,7 +901,7 @@ impl PortfolioService {
         drawdown_alert_pct: f64,
         stop_loss_alert_pct: f64,
         stop_loss_near_ratio: f64,
-        quotes: &BTreeMap<String, f64>,
+        quotes: &BTreeMap<String, QuotePrice>,
     ) -> Result<RiskReport> {
         let snapshot = self.snapshot_with_quotes(account_id, as_of, cost_method, quotes)?;
         let mut thresholds = BTreeMap::new();
@@ -765,16 +911,17 @@ impl PortfolioService {
         thresholds.insert("stop_loss_near_ratio".into(), stop_loss_near_ratio);
         thresholds.insert("lookback_days".into(), 180.0);
 
-        let total = snapshot.total_market_value.max(0.0);
+        let total = snapshot
+            .total_market_value
+            .filter(|v| *v > 0.0 && snapshot.data_quality != "incomplete");
         let mut concentration_items = Vec::new();
         let mut stop_loss_items = Vec::new();
         for account in &snapshot.accounts {
             for position in &account.positions {
-                let weight = if total > 0.0 {
-                    position.market_value_base / total * 100.0
-                } else {
-                    0.0
-                };
+                let weight = total
+                    .zip(position.market_value_base)
+                    .map(|(total, value)| value / total * 100.0)
+                    .unwrap_or(0.0);
                 if weight >= concentration_alert_pct {
                     concentration_items.push(serde_json::json!({
                         "account_id": account.account_id,
@@ -784,7 +931,8 @@ impl PortfolioService {
                     }));
                 }
                 if position.avg_cost > 0.0 && position.last_price > 0.0 {
-                    let drawdown_pct = (position.avg_cost - position.last_price) / position.avg_cost * 100.0;
+                    let drawdown_pct =
+                        (position.avg_cost - position.last_price) / position.avg_cost * 100.0;
                     let near_threshold = stop_loss_alert_pct * stop_loss_near_ratio;
                     if drawdown_pct >= near_threshold {
                         stop_loss_items.push(serde_json::json!({
@@ -800,17 +948,43 @@ impl PortfolioService {
             }
         }
         concentration_items.sort_by(|a, b| {
-            b["pct"].as_f64().unwrap_or(0.0).partial_cmp(&a["pct"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)
+            b["pct"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .partial_cmp(&a["pct"].as_f64().unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let mut peak: f64 = 0.0;
+        let history = self.equity_history(account_id, as_of, cost_method)?;
+        let mut peak = 0.0_f64;
         let mut max_drawdown = 0.0_f64;
-        for value in historical_equity_values(&snapshot, as_of) {
-            peak = peak.max(value);
-            if peak > 0.0 {
-                let drawdown = (peak - value) / peak * 100.0;
-                max_drawdown = max_drawdown.max(drawdown);
+        let mut observations = 0;
+        let mut invalid = snapshot.currency == "MIXED";
+        for point in &history.points {
+            match point
+                .total_equity
+                .filter(|v| v.is_finite() && *v > 0.0 && point.data_quality == "ok")
+            {
+                Some(value) => {
+                    observations += 1;
+                    peak = peak.max(value);
+                    max_drawdown = max_drawdown.max((peak - value) / peak * 100.0);
+                }
+                None => {
+                    // Empty pre-funding dates are not observations. Never bridge a gap once funded.
+                    if observations > 0
+                        || point.data_quality != "ok"
+                        || point.total_equity.is_some_and(|v| v < 0.0)
+                    {
+                        invalid = true;
+                    }
+                }
             }
         }
+        let max_drawdown = if !invalid && observations >= 2 {
+            Some(round6(max_drawdown))
+        } else {
+            None
+        };
         Ok(RiskReport {
             as_of: as_of.to_string(),
             account_id,
@@ -825,8 +999,11 @@ impl PortfolioService {
             }),
             drawdown: serde_json::json!({
                 "alert_pct": drawdown_alert_pct,
-                "max_drawdown_pct": round6(max_drawdown),
-                "triggered": max_drawdown >= drawdown_alert_pct
+                "max_drawdown_pct": max_drawdown,
+                "triggered": max_drawdown.map(|v| v >= drawdown_alert_pct).unwrap_or(false),
+                "denominator": "positive_running_peak_equity",
+                "data_quality": if max_drawdown.is_some() { "ok" } else { "insufficient_or_incomparable" },
+                "limitations": ["Unadjusted equity includes external cash flows; this is not investment return.", "Missing/stale inputs, nonpositive equity after funding, mixed bases or fewer than two positive observations yield null."]
             }),
             stop_loss: serde_json::json!({
                 "alert_pct": stop_loss_alert_pct,
@@ -842,7 +1019,7 @@ impl PortfolioService {
         account: &Account,
         as_of: NaiveDate,
         cost_method: &str,
-        quotes: &BTreeMap<String, f64>,
+        quotes: &BTreeMap<String, QuotePrice>,
     ) -> Result<AccountSnapshot> {
         let (events, prices) = self.load_events(account.id, as_of)?;
         let replay_result = replay(&events, cost_method).map_err(|error| match error {
@@ -850,41 +1027,56 @@ impl PortfolioService {
             other => other,
         })?;
         let mut positions = Vec::new();
-        let mut market_value = 0.0;
-        let mut total_cost_base = 0.0;
+        let mut fx_rates = BTreeMap::new();
+        let mut market_values = Vec::new();
+        let mut costs = Vec::new();
+        let mut convert = |amount: f64, currency: &str| -> Option<f64> {
+            if amount == 0.0 || currency.eq_ignore_ascii_case(&account.base_currency) {
+                return Some(amount);
+            }
+            let fx = fx_valuation(currency, &account.base_currency, &prices, as_of);
+            let value = fx.rate.map(|rate| amount * rate).filter(|v| v.is_finite());
+            fx_rates.insert(currency.to_owned(), fx);
+            value
+        };
         for position in &replay_result.positions {
+            let history_symbol = history_symbol_key(&position.symbol, &position.market)
+                .unwrap_or_else(|| position.symbol.clone());
             let history_price = prices
-                .get(&(position.symbol.clone(), position.market.clone()))
-                .copied()
-                .or_else(|| prices.get(&(position.symbol.clone(), String::new())).copied());
-            let live_price = quotes
-                .get(&quote_key(&position.symbol))
-                .copied()
-                .filter(|value| value.is_finite() && *value > 0.0);
-            let (last_price, price_date, available, price_source) = match (live_price, history_price) {
-                (Some(value), _) => (value, Some(as_of.to_string()), true, "live_quote"),
-                (None, Some(value)) => (value, Some(as_of.to_string()), true, "history_close"),
-                (None, None) => (0.0, None, false, "missing"),
-            };
-            let local_value = position.quantity * last_price;
-            let market_base = convert_to_base(
-                local_value,
-                &position.currency,
-                &account.base_currency,
-                &prices,
-            );
-            let cost_base = convert_to_base(
-                position.total_cost,
-                &position.currency,
-                &account.base_currency,
-                &prices,
-            );
-            let unrealized = if available { market_base - cost_base } else { 0.0 };
-            let unrealized_pct = if available && cost_base.abs() > 1e-12 {
-                Some(unrealized / cost_base * 100.0)
+                .get(&(history_symbol, position.market.clone()))
+                .or_else(|| prices.get(&(position.symbol.clone(), String::new())));
+            let live_quote = quotes.get(&quote_key(&position.symbol)).filter(|v| {
+                v.price.is_finite()
+                    && v.price > 0.0
+                    && v.as_of
+                        .get(..10)
+                        .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+                        .map(|day| day <= as_of)
+                        .unwrap_or(false)
+            });
+            let live_price = live_quote.map(|v| v.price);
+            let last_price = live_price.or_else(|| history_price.map(|v| v.value));
+            let available = last_price.is_some();
+            let price_date = if let Some(quote) = live_quote {
+                Some(quote.as_of[..10].to_owned())
             } else {
-                None
+                history_price.map(|v| v.date.clone())
             };
+            let price_source = if live_price.is_some() {
+                "live_quote".into()
+            } else {
+                history_price
+                    .map(|v| v.source.clone())
+                    .unwrap_or_else(|| "missing".into())
+            };
+            let market_base =
+                last_price.and_then(|price| convert(position.quantity * price, &position.currency));
+            let cost_base = convert(position.total_cost, &position.currency);
+            let unrealized = market_base.zip(cost_base).map(|(value, cost)| value - cost);
+            let unrealized_pct = unrealized
+                .zip(cost_base)
+                .filter(|(_, cost)| cost.abs() > 1e-12)
+                .map(|(pnl, cost)| round8(pnl / cost * 100.0));
             positions.push(Position {
                 symbol: position.symbol.clone(),
                 market: position.market.clone(),
@@ -892,24 +1084,59 @@ impl PortfolioService {
                 quantity: round8(position.quantity),
                 avg_cost: round8(position.avg_cost),
                 total_cost: round8(position.total_cost),
-                last_price: if available { last_price } else { 0.0 },
-                market_value_base: round8(if available { market_base } else { 0.0 }),
-                unrealized_pnl_base: round8(unrealized),
-                unrealized_pnl_pct: unrealized_pct.map(round8),
+                last_price: last_price.unwrap_or(0.0),
+                market_value_base: market_base.map(round8),
+                unrealized_pnl_base: unrealized.map(round8),
+                unrealized_pnl_pct: unrealized_pct,
                 valuation_currency: account.base_currency.clone(),
-                price_source: price_source.into(),
-                price_date: price_date.filter(|_| available),
-                price_stale: !available,
+                price_source,
+                price_provider: live_quote
+                    .map(|v| v.source.clone())
+                    .or_else(|| history_price.map(|v| v.source.clone())),
+                price_timestamp: live_quote
+                    .map(|v| v.as_of.clone())
+                    .or_else(|| history_price.map(|v| v.date.clone())),
+                price_stale: price_date.as_deref() != Some(as_of.to_string().as_str()),
+                price_date,
                 price_available: available,
             });
-            market_value += if available { market_base } else { 0.0 };
-            total_cost_base += if available { cost_base } else { 0.0 };
+            market_values.push(market_base);
+            costs.push(cost_base);
         }
-        let total_cash_base: f64 = replay_result
+        // Conversion also discovers required FX pairs. Visit every cash balance even
+        // when an earlier currency is missing a rate; Option::sum short-circuits.
+        let total_cash = replay_result
             .cash
             .iter()
-            .map(|(currency, amount)| convert_to_base(*amount, currency, &account.base_currency, &prices))
-            .sum();
+            .fold(Some(0.0), |total, (currency, amount)| {
+                add_values(total, convert(*amount, currency))
+            });
+        // Replay currency partitions with the existing ledger unchanged; never add raw foreign P&L/fees.
+        let mut by_currency: BTreeMap<String, Vec<LedgerEvent>> = BTreeMap::new();
+        for event in events {
+            let currency = match &event {
+                LedgerEvent::Cash { currency, .. }
+                | LedgerEvent::Trade { currency, .. }
+                | LedgerEvent::CorporateAction { currency, .. } => currency.clone(),
+            };
+            by_currency.entry(currency).or_default().push(event);
+        }
+        let mut realized = Some(0.0);
+        let mut fees = Some(0.0);
+        let mut taxes = Some(0.0);
+        for (currency, events) in by_currency {
+            let partition = replay(&events, cost_method)?;
+            realized = add_values(realized, convert(partition.realized_pnl, &currency));
+            fees = add_values(fees, convert(partition.fees, &currency));
+            taxes = add_values(taxes, convert(partition.taxes, &currency));
+        }
+        let market_value = market_values.into_iter().sum::<Option<f64>>();
+        let total_cost = costs.into_iter().sum::<Option<f64>>();
+        let total_equity = add_values(total_cash, market_value);
+        let fx_rates: Vec<_> = fx_rates.into_values().collect();
+        let incomplete = total_equity.is_none() || fx_rates.iter().any(|fx| fx.rate.is_none());
+        let fx_stale = fx_rates.iter().any(|fx| fx.stale);
+        let stale = fx_stale || positions.iter().any(|p| p.price_stale);
         Ok(AccountSnapshot {
             account_id: account.id,
             account_name: account.name.clone(),
@@ -919,19 +1146,32 @@ impl PortfolioService {
             base_currency: account.base_currency.clone(),
             as_of: as_of.to_string(),
             cost_method: cost_method.to_owned(),
-            total_cash: round6(total_cash_base),
-            total_market_value: round6(market_value),
-            total_equity: round6(total_cash_base + market_value),
-            realized_pnl: round6(replay_result.realized_pnl),
-            unrealized_pnl: round6(market_value - total_cost_base),
-            fee_total: round6(replay_result.fees),
-            tax_total: round6(replay_result.taxes),
-            fx_stale: false,
+            total_cash: total_cash.map(round6),
+            total_market_value: market_value.map(round6),
+            total_equity: total_equity.map(round6),
+            realized_pnl: realized.map(round6),
+            unrealized_pnl: market_value.zip(total_cost).map(|(v, c)| round6(v - c)),
+            fee_total: fees.map(round6),
+            tax_total: taxes.map(round6),
+            fx_stale,
             positions,
+            fx_rates,
+            data_quality: if incomplete {
+                "incomplete"
+            } else if stale {
+                "stale"
+            } else {
+                "ok"
+            }
+            .into(),
         })
     }
 
-    fn load_events(&self, account_id: i64, as_of: NaiveDate) -> Result<(Vec<LedgerEvent>, BTreeMap<(String, String), f64>)> {
+    fn load_events(
+        &self,
+        account_id: i64,
+        as_of: NaiveDate,
+    ) -> Result<(Vec<LedgerEvent>, ValuationInputs)> {
         let conn = self.db.connection()?;
         let mut events = Vec::new();
         {
@@ -939,7 +1179,13 @@ impl PortfolioService {
                 "SELECT id, event_date, direction, amount, currency FROM portfolio_cash_ledger WHERE account_id=?1 AND event_date<=?2",
             )?;
             let rows = stmt.query_map(params![account_id, as_of.to_string()], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, f64>(3)?, row.get::<_, String>(4)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
             })?;
             for row in rows {
                 let (id, event_date, direction, amount, currency) = row?;
@@ -971,7 +1217,8 @@ impl PortfolioService {
                 ))
             })?;
             for row in rows {
-                let (id, trade_date, symbol, market, currency, side, quantity, price, fee, tax) = row?;
+                let (id, trade_date, symbol, market, currency, side, quantity, price, fee, tax) =
+                    row?;
                 events.push(LedgerEvent::Trade {
                     id,
                     trade_date: parse_date(&trade_date)?,
@@ -1003,7 +1250,8 @@ impl PortfolioService {
                 ))
             })?;
             for row in rows {
-                let (id, effective_date, symbol, market, currency, action_type, dividend, ratio) = row?;
+                let (id, effective_date, symbol, market, currency, action_type, dividend, ratio) =
+                    row?;
                 events.push(LedgerEvent::CorporateAction {
                     id,
                     effective_date: parse_date(&effective_date)?,
@@ -1016,34 +1264,70 @@ impl PortfolioService {
                 });
             }
         }
-        let mut prices: BTreeMap<(String, String), f64> = BTreeMap::new();
+        let mut prices = ValuationInputs::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT code, date, close FROM stock_daily WHERE date=(SELECT MAX(date) FROM stock_daily s WHERE s.code=stock_daily.code AND s.date<=?1) AND date<=?1",
+                "SELECT code, date, close, data_source FROM stock_daily WHERE close > 0 AND close IS NOT NULL AND date=(SELECT MAX(date) FROM stock_daily s WHERE s.code=stock_daily.code AND s.close > 0 AND s.date<=?1) AND date<=?1",
             )?;
             let rows = stmt.query_map(params![as_of.to_string()], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(2)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    DatedValue {
+                        value: row.get(2)?,
+                        date: row.get(1)?,
+                        source: row
+                            .get::<_, Option<String>>(3)?
+                            .unwrap_or_else(|| "history_close".into()),
+                        updated_at: None,
+                        stale: false,
+                    },
+                ))
             })?;
             for row in rows {
                 let (code, close) = row?;
-                prices.insert((code.to_uppercase(), String::new()), close);
+                if close.value.is_finite() {
+                    for market in ["cn", "hk"] {
+                        if let Some(symbol) = history_symbol_key(&code, market) {
+                            // Legacy and current cache rows can name the same security.
+                            // Keep the newest eligible observation across aliases.
+                            prices
+                                .entry((symbol, market.to_owned()))
+                                .and_modify(|existing| {
+                                    if close.date > existing.date {
+                                        *existing = close.clone();
+                                    }
+                                })
+                                .or_insert_with(|| close.clone());
+                        }
+                    }
+                    prices.insert((code.to_uppercase(), String::new()), close);
+                }
             }
         }
         {
             let mut stmt = conn.prepare(
-                "SELECT from_currency, to_currency, rate_date, rate FROM portfolio_fx_rates WHERE rate_date<=?1 ORDER BY rate_date DESC, id DESC",
+                "SELECT from_currency, to_currency, rate_date, rate, source, is_stale, updated_at FROM portfolio_fx_rates WHERE rate_date<=?1 ORDER BY rate_date DESC, id DESC",
             )?;
             let rows = stmt.query_map(params![as_of.to_string()], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, f64>(3)?,
+                    DatedValue {
+                        date: row.get(2)?,
+                        value: row.get(3)?,
+                        source: row.get(4)?,
+                        stale: row.get::<_, i64>(5)? != 0,
+                        updated_at: row.get(6)?,
+                    },
                 ))
             })?;
             for row in rows {
-                let (from, to, _date, rate) = row?;
-                prices.entry((from.to_uppercase(), to.to_uppercase())).or_insert(rate);
+                let (from, to, rate) = row?;
+                if rate.value.is_finite() && rate.value > 0.0 {
+                    prices
+                        .entry((from.to_uppercase(), to.to_uppercase()))
+                        .or_insert(rate);
+                }
             }
         }
         Ok((events, prices))
@@ -1075,7 +1359,9 @@ impl PortfolioService {
             .map(|position| position.quantity)
             .unwrap_or(0.0);
         if held < -QUANTITY_EPSILON {
-            return Err(PortfolioError::Oversell("position would become negative".into()));
+            return Err(PortfolioError::Oversell(
+                "position would become negative".into(),
+            ));
         }
         Ok(())
     }
@@ -1160,7 +1446,9 @@ fn normalize_market(value: &str) -> Result<String> {
     if VALID_MARKETS.contains(&value.as_str()) {
         Ok(value)
     } else {
-        Err(PortfolioError::Validation(format!("unsupported market: {value}")))
+        Err(PortfolioError::Validation(format!(
+            "unsupported market: {value}"
+        )))
     }
 }
 
@@ -1169,7 +1457,9 @@ fn normalize_currency(value: &str) -> Result<String> {
     if (3..=8).contains(&value.len()) && value.chars().all(|c| c.is_ascii_alphabetic()) {
         Ok(value)
     } else {
-        Err(PortfolioError::Validation(format!("invalid currency: {value}")))
+        Err(PortfolioError::Validation(format!(
+            "invalid currency: {value}"
+        )))
     }
 }
 
@@ -1177,21 +1467,32 @@ fn normalize_cost_method(value: &str) -> Result<String> {
     match value.trim().to_lowercase().as_str() {
         "fifo" => Ok("fifo".into()),
         "avg" | "average" => Ok("avg".into()),
-        other => Err(PortfolioError::Validation(format!("unsupported cost_method: {other}"))),
+        other => Err(PortfolioError::Validation(format!(
+            "unsupported cost_method: {other}"
+        ))),
     }
 }
 
 fn validate_trade_numbers(quantity: f64, price: f64, fee: f64, tax: f64) -> Result<()> {
-    for (name, value) in [("quantity", quantity), ("price", price), ("fee", fee), ("tax", tax)] {
+    for (name, value) in [
+        ("quantity", quantity),
+        ("price", price),
+        ("fee", fee),
+        ("tax", tax),
+    ] {
         if !value.is_finite() {
             return Err(PortfolioError::Validation(format!("{name} must be finite")));
         }
     }
     if quantity <= 0.0 || price <= 0.0 {
-        return Err(PortfolioError::Validation("quantity and price must be > 0".into()));
+        return Err(PortfolioError::Validation(
+            "quantity and price must be > 0".into(),
+        ));
     }
     if fee < 0.0 || tax < 0.0 {
-        return Err(PortfolioError::Validation("fee and tax must be >= 0".into()));
+        return Err(PortfolioError::Validation(
+            "fee and tax must be >= 0".into(),
+        ));
     }
     Ok(())
 }
@@ -1206,6 +1507,44 @@ fn validate_paging(page: i64, page_size: i64) -> Result<(i64, i64)> {
         ));
     }
     Ok((page, page_size))
+}
+
+// Read-only CN/HK aliases follow market_core::symbol::normalize, the contract
+// used by SqliteHistoryStore. Keep this adapter local to avoid a market-provider
+// dependency in the ledger service, and never rewrite ledger security identities.
+fn history_symbol_key(symbol: &str, market: &str) -> Option<String> {
+    let upper = symbol.trim().to_ascii_uppercase();
+    let digits = |value: &str| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit());
+    match market {
+        "cn" => {
+            for prefix in ["SH.", "SZ.", "SS.", "BJ.", "SH", "SZ", "SS", "BJ"] {
+                if let Some(base) = upper.strip_prefix(prefix) {
+                    let valid_len = if prefix.starts_with("BJ") {
+                        base.len() == 6
+                    } else {
+                        (5..=6).contains(&base.len())
+                    };
+                    if valid_len && digits(base) {
+                        return Some(base.to_owned());
+                    }
+                }
+            }
+            if let Some((base, suffix)) = upper.rsplit_once('.') {
+                if matches!(suffix, "SH" | "SZ" | "SS" | "BJ") && digits(base) {
+                    return Some(base.to_owned());
+                }
+            }
+            (upper.len() == 6 && digits(&upper)).then_some(upper)
+        }
+        "hk" => {
+            let base = upper
+                .strip_prefix("HK")
+                .or_else(|| upper.strip_suffix(".HK"))
+                .unwrap_or(&upper);
+            (base.len() <= 5 && digits(base)).then(|| format!("HK{base:0>5}"))
+        }
+        _ => None,
+    }
 }
 
 fn quote_key(symbol: &str) -> String {
@@ -1225,29 +1564,41 @@ fn round8(value: f64) -> f64 {
     (value * 100_000_000.0).round() / 100_000_000.0
 }
 
-fn convert_to_base(
-    amount: f64,
-    currency: &str,
-    base: &str,
-    rates: &BTreeMap<(String, String), f64>,
-) -> f64 {
-    if currency.eq_ignore_ascii_case(base) {
-        return amount;
-    }
-    rates
-        .get(&(currency.to_uppercase(), base.to_uppercase()))
-        .map(|rate| amount * rate)
-        .or_else(|| {
-            rates
-                .get(&(base.to_uppercase(), currency.to_uppercase()))
-                .filter(|rate| **rate != 0.0)
-                .map(|rate| amount / rate)
-        })
-        .unwrap_or(amount)
+fn add_values(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    a.zip(b).map(|(a, b)| a + b).filter(|v| v.is_finite())
 }
 
-fn historical_equity_values(_snapshot: &PortfolioSnapshot, _as_of: NaiveDate) -> Vec<f64> {
-    // Historical equity points are supplied by snapshots when present; the
-    // read-time fallback is the current equity value.
-    vec![_snapshot.total_equity]
+fn fx_valuation(
+    currency: &str,
+    base: &str,
+    rates: &ValuationInputs,
+    as_of: NaiveDate,
+) -> FxValuation {
+    let direct = rates.get(&(currency.to_uppercase(), base.to_uppercase()));
+    let reverse = rates.get(&(base.to_uppercase(), currency.to_uppercase()));
+    let inverse = match (direct, reverse) {
+        (Some(direct), Some(reverse)) => {
+            (reverse.date.as_str(), !reverse.stale) > (direct.date.as_str(), !direct.stale)
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let input = if inverse { reverse } else { direct };
+    FxValuation {
+        from_currency: currency.to_owned(),
+        to_currency: base.to_owned(),
+        rate: input
+            .map(|v| if inverse { 1.0 / v.value } else { v.value })
+            .filter(|v| v.is_finite() && *v > 0.0),
+        date: input.map(|v| v.date.clone()),
+        source: input.map(|v| v.source.clone()),
+        updated_at: input.and_then(|v| v.updated_at.clone()),
+        stale: input
+            .map(|v| v.stale || v.date != as_of.to_string())
+            .unwrap_or(true),
+        inverse: input.is_some() && inverse,
+        quoted_from_currency: input.map(|_| if inverse { base } else { currency }.to_owned()),
+        quoted_to_currency: input.map(|_| if inverse { currency } else { base }.to_owned()),
+        quoted_rate: input.map(|v| v.value),
+    }
 }

@@ -440,11 +440,13 @@ export interface PortfolioPosition {
   avg_cost: number;
   total_cost: number;
   last_price: number;
-  market_value_base: number;
-  unrealized_pnl_base: number;
+  market_value_base: number | null;
+  unrealized_pnl_base: number | null;
   unrealized_pnl_pct: number | null;
   valuation_currency: string;
   price_source: string;
+  price_provider: string | null;
+  price_timestamp: string | null;
   price_date: string | null;
   price_stale: boolean;
   price_available: boolean;
@@ -459,15 +461,31 @@ export interface AccountSnapshot {
   base_currency: string;
   as_of: string;
   cost_method: string;
-  total_cash: number;
-  total_market_value: number;
-  total_equity: number;
-  realized_pnl: number;
-  unrealized_pnl: number;
-  fee_total: number;
-  tax_total: number;
+  total_cash: number | null;
+  total_market_value: number | null;
+  total_equity: number | null;
+  realized_pnl: number | null;
+  unrealized_pnl: number | null;
+  fee_total: number | null;
+  tax_total: number | null;
   fx_stale: boolean;
   positions: PortfolioPosition[];
+  fx_rates: FxValuation[];
+  data_quality: string;
+}
+
+export interface FxValuation {
+  from_currency: string;
+  to_currency: string;
+  rate: number | null;
+  date: string | null;
+  source: string | null;
+  updated_at: string | null;
+  stale: boolean;
+  inverse: boolean;
+  quoted_from_currency: string | null;
+  quoted_to_currency: string | null;
+  quoted_rate: number | null;
 }
 
 export interface PortfolioSnapshot {
@@ -475,13 +493,13 @@ export interface PortfolioSnapshot {
   cost_method: string;
   currency: string;
   account_count: number;
-  total_cash: number;
-  total_market_value: number;
-  total_equity: number;
-  realized_pnl: number;
-  unrealized_pnl: number;
-  fee_total: number;
-  tax_total: number;
+  total_cash: number | null;
+  total_market_value: number | null;
+  total_equity: number | null;
+  realized_pnl: number | null;
+  unrealized_pnl: number | null;
+  fee_total: number | null;
+  tax_total: number | null;
   fx_stale: boolean;
   data_quality: string;
   limitations: string[];
@@ -2459,6 +2477,21 @@ export function researchAgent(input: { question: string; stock_code?: string }):
 // 持仓汇率刷新、持仓分析与账户管理
 // ---------------------------------------------------------------------------
 
+export interface FxRefreshPair {
+  from_currency: string;
+  to_currency: string;
+  status: "updated" | "updated_stale" | "unsupported" | "failed" | "disabled";
+  error: string | null;
+  rate: {
+    from_currency: string;
+    to_currency: string;
+    rate: number;
+    rate_date: string;
+    source: string;
+    updated_at: string;
+  } | null;
+}
+
 export interface FxRefreshResult {
   as_of: string;
   account_count: number;
@@ -2468,6 +2501,7 @@ export interface FxRefreshResult {
   updated_count: number;
   stale_count: number;
   error_count: number;
+  pairs: FxRefreshPair[];
 }
 
 export interface PositionAnalysisResult {

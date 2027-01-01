@@ -7,13 +7,13 @@ use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
-use chrono::{Local, NaiveDate};
 use base64::Engine;
+use chrono::{Local, NaiveDate};
 use dsa_service_api::{ApiError, ApiState};
 use market_core::MarketRegistry;
 use portfolio_core::service::{
     AccountInput, AccountPatch, CashInput, CorporateActionInput, PortfolioError, PortfolioService,
-    TradeInput,
+    QuotePrice, TradeInput,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -136,7 +136,9 @@ fn paging(query: &AccountListQuery) -> Result<(i64, i64), ApiError> {
         return Err(ApiError::unprocessable("page must be >= 1"));
     }
     if !(1..=100).contains(&page_size) {
-        return Err(ApiError::unprocessable("page_size must be between 1 and 100"));
+        return Err(ApiError::unprocessable(
+            "page_size must be between 1 and 100",
+        ));
     }
     Ok((page, page_size))
 }
@@ -202,7 +204,9 @@ async fn list_trades(
         .list_trades(query.account_id, page, page_size)
         .map_err(map_error)?;
     if let Some(side) = query.side.as_deref() {
-        result.items.retain(|trade| trade.side.eq_ignore_ascii_case(side));
+        result
+            .items
+            .retain(|trade| trade.side.eq_ignore_ascii_case(side));
     }
     if let Some(symbol) = query.symbol.as_deref() {
         result
@@ -306,20 +310,27 @@ async fn live_quotes(
     state: &ApiState,
     snapshot: &portfolio_core::service::PortfolioSnapshot,
     as_of: NaiveDate,
-) -> BTreeMap<String, f64> {
-    if as_of < today() {
+) -> BTreeMap<String, QuotePrice> {
+    if as_of != today() {
         return BTreeMap::new();
     }
     let Some(registry) = state.extension::<MarketRegistry>() else {
         return BTreeMap::new();
     };
     let mut symbols: Vec<String> = Vec::new();
-    for position in snapshot.accounts.iter().flat_map(|account| account.positions.iter()) {
+    for position in snapshot
+        .accounts
+        .iter()
+        .flat_map(|account| account.positions.iter())
+    {
         let symbol = position.symbol.trim();
         if symbol.is_empty() {
             continue;
         }
-        if !symbols.iter().any(|existing| existing.eq_ignore_ascii_case(symbol)) {
+        if !symbols
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(symbol))
+        {
             symbols.push(symbol.to_owned());
         }
     }
@@ -331,10 +342,15 @@ async fn live_quotes(
         if !quote.price.is_finite() || quote.price <= 0.0 {
             continue;
         }
-        quotes.insert(symbol.trim().to_ascii_uppercase(), quote.price);
+        let price = QuotePrice {
+            price: quote.price,
+            source: quote.source,
+            as_of: quote.as_of,
+        };
+        quotes.insert(symbol.trim().to_ascii_uppercase(), price.clone());
         quotes.insert(
             market_core::symbol::normalize(&symbol).to_ascii_uppercase(),
-            quote.price,
+            price,
         );
     }
     quotes
@@ -426,7 +442,10 @@ async fn parse_multipart(multipart: &mut Multipart) -> Result<ImportForm, ApiErr
                     .text()
                     .await
                     .map_err(|error| ApiError::bad_request(error.to_string()))?;
-                form.dry_run = matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                form.dry_run = matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                );
             }
             "file" => {
                 form.file = Some(
@@ -622,8 +641,8 @@ async fn parse_xlsx_json(
 ) -> Result<Json<Value>, ApiError> {
     let _service = service(&state)?;
     let bytes = decode_base64(&request.content_base64)?;
-    let parsed = portfolio_core::import::parse_xlsx(&bytes, request.broker.as_deref())
-        .map_err(map_error)?;
+    let parsed =
+        portfolio_core::import::parse_xlsx(&bytes, request.broker.as_deref()).map_err(map_error)?;
     Ok(Json(serde_json::to_value(parsed).unwrap_or(Value::Null)))
 }
 
@@ -633,8 +652,8 @@ async fn commit_xlsx_json(
 ) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
     let bytes = decode_base64(&request.content_base64)?;
-    let parsed = portfolio_core::import::parse_xlsx(&bytes, request.broker.as_deref())
-        .map_err(map_error)?;
+    let parsed =
+        portfolio_core::import::parse_xlsx(&bytes, request.broker.as_deref()).map_err(map_error)?;
     let result = portfolio_core::import::commit(
         &service,
         request.account_id,
@@ -685,8 +704,8 @@ async fn parse_text_json(
 ) -> Result<Json<Value>, ApiError> {
     let _service = service(&state)?;
     let content = resolve_text_content(request.content, request.content_base64.as_deref())?;
-    let parsed =
-        portfolio_core::import::parse_text(&content, request.broker.as_deref()).map_err(map_error)?;
+    let parsed = portfolio_core::import::parse_text(&content, request.broker.as_deref())
+        .map_err(map_error)?;
     Ok(Json(serde_json::to_value(parsed).unwrap_or(Value::Null)))
 }
 
@@ -696,8 +715,8 @@ async fn commit_text_json(
 ) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
     let content = resolve_text_content(request.content, request.content_base64.as_deref())?;
-    let parsed =
-        portfolio_core::import::parse_text(&content, request.broker.as_deref()).map_err(map_error)?;
+    let parsed = portfolio_core::import::parse_text(&content, request.broker.as_deref())
+        .map_err(map_error)?;
     let result = portfolio_core::import::commit(
         &service,
         request.account_id,
@@ -725,66 +744,94 @@ async fn refresh_fx(
     let snapshot = service
         .snapshot(query.account_id, as_of, "fifo")
         .map_err(map_error)?;
-    let mut pairs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
-    for account in &snapshot.accounts {
-        for position in &account.positions {
-            if position.quantity > 0.0
-                && !position.currency.eq_ignore_ascii_case(&account.base_currency)
-            {
-                pairs.insert((
-                    position.currency.to_ascii_uppercase(),
-                    account.base_currency.to_ascii_uppercase(),
-                ));
-            }
-        }
-    }
+    let pairs: std::collections::BTreeSet<(String, String)> = snapshot
+        .accounts
+        .iter()
+        .flat_map(|account| {
+            account
+                .fx_rates
+                .iter()
+                .map(|fx| (fx.from_currency.clone(), fx.to_currency.clone()))
+        })
+        .collect();
     let config = dsa_service_config::load_system_config(&service.db);
     let refresh_enabled = config
         .get("portfolio_fx_refresh_enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let pair_count = pairs.len();
-    if !refresh_enabled {
-        return Ok(Json(serde_json::json!({
-            "as_of": as_of.to_string(),
-            "account_count": snapshot.accounts.len(),
-            "refresh_enabled": false,
-            "disabled_reason": "portfolio_fx_refresh_enabled is false",
-            "pair_count": pair_count,
-            "updated_count": 0,
-            "stale_count": pair_count,
-            "error_count": 0,
-        })));
-    }
-    let conn = service
-        .db
-        .connection()
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
-    let date = as_of.to_string();
-    let mut updated_count = 0usize;
-    for (from, to) in &pairs {
-        let exists: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM portfolio_fx_rates \
-                 WHERE from_currency = ?1 AND to_currency = ?2 AND rate_date = ?3 AND is_stale = 0",
-                (from.as_str(), to.as_str(), date.as_str()),
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        if exists > 0 {
-            updated_count += 1;
+    let pairs: Vec<_> = pairs.into_iter().collect();
+    let registry = state.extension::<MarketRegistry>();
+    let lookups = if !refresh_enabled {
+        vec![None; pairs.len()]
+    } else if let Some(registry) = &registry {
+        registry
+            .lookup_fx_pairs(&pairs, &as_of.to_string())
+            .await
+            .into_iter()
+            .map(Some)
+            .collect()
+    } else {
+        vec![Some(market_core::FxLookup::Unsupported); pairs.len()]
+    };
+    let mut results = Vec::new();
+    let mut updated_count = 0;
+    let mut stale_count = 0;
+    let mut error_count = 0;
+    for ((from, to), result) in pairs.iter().zip(lookups) {
+        let (status, error, rate) = match result {
+            None => ("disabled", None, None),
+            Some(market_core::FxLookup::Unsupported) => ("unsupported", None, None),
+            Some(market_core::FxLookup::Failed(message)) => {
+                error_count += 1;
+                ("failed", Some(message), None)
+            }
+            Some(market_core::FxLookup::Rate(rate)) => {
+                let stale = rate.rate_date != as_of.to_string();
+                // A validated provider response is fresh for its own observation date.
+                // Relative age belongs to the response/snapshot, not the persisted row.
+                let observation_stale = false;
+                service.db.connection().map_err(|e| ApiError::internal_error(e.to_string()))?.execute(
+                    "INSERT INTO portfolio_fx_rates(from_currency,to_currency,rate_date,rate,source,is_stale,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(from_currency,to_currency,rate_date) DO UPDATE SET rate=excluded.rate,source=excluded.source,is_stale=excluded.is_stale,updated_at=excluded.updated_at",
+                    (&rate.from_currency,&rate.to_currency,&rate.rate_date,rate.rate,&rate.source,observation_stale,&rate.updated_at),
+                ).map_err(|e| ApiError::internal_error(e.to_string()))?;
+                updated_count += 1;
+                if stale {
+                    stale_count += 1;
+                }
+                (
+                    if stale { "updated_stale" } else { "updated" },
+                    None,
+                    Some(rate),
+                )
+            }
+        };
+        if rate.is_none() {
+            stale_count += 1;
         }
+        results.push(serde_json::json!({"from_currency":from,"to_currency":to,"status":status,"error":error,"rate":rate}));
     }
     Ok(Json(serde_json::json!({
-        "as_of": date,
-        "account_count": snapshot.accounts.len(),
-        "refresh_enabled": true,
-        "disabled_reason": Value::Null,
-        "pair_count": pair_count,
-        "updated_count": updated_count,
-        "stale_count": pair_count.saturating_sub(updated_count),
-        "error_count": 0,
+        "as_of": as_of.to_string(), "account_count":snapshot.accounts.len(),
+        "refresh_enabled":refresh_enabled,
+        "disabled_reason": if refresh_enabled { Value::Null } else { Value::String("portfolio_fx_refresh_enabled is false".into()) },
+        "pair_count":pairs.len(), "updated_count":updated_count,"stale_count":stale_count,"error_count":error_count,"pairs":results,
     })))
+}
+
+async fn equity_history(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<SnapshotQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let history = service(&state)?
+        .equity_history(
+            query.account_id,
+            query.as_of.unwrap_or_else(today),
+            query.cost_method.as_deref().unwrap_or("fifo"),
+        )
+        .map_err(map_error)?;
+    Ok(Json(
+        serde_json::to_value(history).map_err(|e| ApiError::internal_error(e.to_string()))?,
+    ))
 }
 
 fn normalize_position_symbol(raw: &str) -> String {
@@ -833,7 +880,10 @@ async fn analyze_position(
         .unwrap_or("auto")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(phase.as_str(), "auto" | "premarket" | "intraday" | "postmarket") {
+    if !matches!(
+        phase.as_str(),
+        "auto" | "premarket" | "intraday" | "postmarket"
+    ) {
         return Err(ApiError::bad_request_code(
             "validation_error",
             "analysis_phase must be auto, premarket, intraday or postmarket",
@@ -900,7 +950,10 @@ pub fn routes() -> Router<Arc<ApiState>> {
             "/api/v1/portfolio/cash-ledger",
             get(list_cash).post(create_cash),
         )
-        .route("/api/v1/portfolio/cash-ledger/{entry_id}", delete(delete_cash))
+        .route(
+            "/api/v1/portfolio/cash-ledger/{entry_id}",
+            delete(delete_cash),
+        )
         .route(
             "/api/v1/portfolio/corporate-actions",
             get(list_corporate_actions).post(create_corporate_action),
@@ -911,19 +964,53 @@ pub fn routes() -> Router<Arc<ApiState>> {
         )
         .route("/api/v1/portfolio/snapshot", get(snapshot))
         .route("/api/v1/portfolio/risk", get(risk))
+        .route("/api/v1/portfolio/equity-history", get(equity_history))
         .route("/api/v1/portfolio/imports/csv/brokers", get(import_brokers))
-        .route("/api/v1/portfolio/imports/csv/parse", axum::routing::post(parse_import))
-        .route("/api/v1/portfolio/imports/csv/parse-json", axum::routing::post(parse_import_json))
-        .route("/api/v1/portfolio/imports/csv/commit", axum::routing::post(commit_import))
-        .route("/api/v1/portfolio/imports/csv/commit-json", axum::routing::post(commit_import_json))
+        .route(
+            "/api/v1/portfolio/imports/csv/parse",
+            axum::routing::post(parse_import),
+        )
+        .route(
+            "/api/v1/portfolio/imports/csv/parse-json",
+            axum::routing::post(parse_import_json),
+        )
+        .route(
+            "/api/v1/portfolio/imports/csv/commit",
+            axum::routing::post(commit_import),
+        )
+        .route(
+            "/api/v1/portfolio/imports/csv/commit-json",
+            axum::routing::post(commit_import_json),
+        )
         .route("/api/v1/portfolio/imports/formats", get(import_formats))
-        .route("/api/v1/portfolio/imports/flex/parse-json", axum::routing::post(parse_flex_json))
-        .route("/api/v1/portfolio/imports/flex/commit-json", axum::routing::post(commit_flex_json))
-        .route("/api/v1/portfolio/imports/xlsx/parse-json", axum::routing::post(parse_xlsx_json))
-        .route("/api/v1/portfolio/imports/xlsx/commit-json", axum::routing::post(commit_xlsx_json))
-        .route("/api/v1/portfolio/imports/text/parse-json", axum::routing::post(parse_text_json))
-        .route("/api/v1/portfolio/imports/text/commit-json", axum::routing::post(commit_text_json))
-        .route("/api/v1/portfolio/fx/refresh", axum::routing::post(refresh_fx))
+        .route(
+            "/api/v1/portfolio/imports/flex/parse-json",
+            axum::routing::post(parse_flex_json),
+        )
+        .route(
+            "/api/v1/portfolio/imports/flex/commit-json",
+            axum::routing::post(commit_flex_json),
+        )
+        .route(
+            "/api/v1/portfolio/imports/xlsx/parse-json",
+            axum::routing::post(parse_xlsx_json),
+        )
+        .route(
+            "/api/v1/portfolio/imports/xlsx/commit-json",
+            axum::routing::post(commit_xlsx_json),
+        )
+        .route(
+            "/api/v1/portfolio/imports/text/parse-json",
+            axum::routing::post(parse_text_json),
+        )
+        .route(
+            "/api/v1/portfolio/imports/text/commit-json",
+            axum::routing::post(commit_text_json),
+        )
+        .route(
+            "/api/v1/portfolio/fx/refresh",
+            axum::routing::post(refresh_fx),
+        )
         .route(
             "/api/v1/portfolio/positions/{symbol}/analysis",
             axum::routing::post(analyze_position),
@@ -936,7 +1023,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use dsa_plugin_host::PluginHost;
-    use dsa_service_api::{router_with, AuthState, DesktopProof};
+    use dsa_service_api::{AuthState, DesktopProof, router_with};
     use dsa_service_storage::Database;
     use dsa_ui_api::UiRegistry;
     use http_body_util::BodyExt;
@@ -964,7 +1051,12 @@ mod tests {
         Arc::new(state)
     }
 
-    async fn call(state: Arc<ApiState>, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    async fn call(
+        state: Arc<ApiState>,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut builder = Request::builder().method(method).uri(uri);
         let body = if let Some(body) = body {
             builder = builder.header("content-type", "application/json");
@@ -978,8 +1070,13 @@ mod tests {
             .unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
+
+    include!("fx_equity_tests.rs");
 
     #[tokio::test]
     async fn disabled_plugin_returns_service_unavailable() {
@@ -1017,7 +1114,9 @@ mod tests {
         let (status, snapshot) = call(
             state,
             "GET",
-            &format!("/api/v1/portfolio/snapshot?account_id={id}&as_of=2026-01-05&cost_method=fifo"),
+            &format!(
+                "/api/v1/portfolio/snapshot?account_id={id}&as_of=2026-01-05&cost_method=fifo"
+            ),
             None,
         )
         .await;
@@ -1025,7 +1124,11 @@ mod tests {
         let account = &snapshot["accounts"][0];
         assert_eq!(account["positions"][0]["quantity"], 50.0);
         assert_eq!(account["realized_pnl"], 2470.0);
-        assert_eq!(account["unrealized_pnl"], 0.0);
+        assert!(
+            account["unrealized_pnl"].is_null(),
+            "No dated price means P&L is unknown, not zero"
+        );
+        assert_eq!(snapshot["data_quality"], "incomplete");
     }
 
     #[tokio::test]
@@ -1188,6 +1291,10 @@ mod tests {
         let registry = Arc::new(market_core::MarketRegistry::default());
         registry.register(Arc::new(LiveQuoteStub));
         state.extensions.insert_arc(registry);
+        state.extension::<Database>().unwrap().connection().unwrap().execute(
+            "INSERT INTO portfolio_fx_rates(from_currency,to_currency,rate_date,rate,source) VALUES ('USD','CNY',?1,7,'fixture')",
+            [today().to_string()],
+        ).unwrap();
         let (status, snapshot) = call(
             state,
             "GET",
@@ -1224,12 +1331,19 @@ mod tests {
     async fn position_analysis_accepts_held_symbol_and_rejects_unknown() {
         let state = state(true);
         let db = state.extension::<Database>().unwrap();
-        state.host.register(Box::new(analysis_core::AnalysisCore::new(db.clone()))).unwrap();
+        state
+            .host
+            .register(Box::new(analysis_core::AnalysisCore::new(db.clone())))
+            .unwrap();
         let analysis = analysis_core::service::AnalysisService::new(db.clone());
         let queue = dsa_service_jobs::JobQueue::default();
-        state.extensions.insert(dsa_service_analysis_api::portfolio_jobs::PortfolioAnalysisJobs::new(
-            analysis.clone(), queue.clone(),
-        ).unwrap());
+        state.extensions.insert(
+            dsa_service_analysis_api::portfolio_jobs::PortfolioAnalysisJobs::new(
+                analysis.clone(),
+                queue.clone(),
+            )
+            .unwrap(),
+        );
         state.extensions.insert(analysis);
         state.extensions.insert(queue);
         let (_, account) = call(
@@ -1252,9 +1366,13 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{trade}");
-        db.connection().unwrap().execute(
-            "INSERT INTO stock_daily(code, date, close) VALUES ('600519.SH', '2026-01-02', 42)", [],
-        ).unwrap();
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO stock_daily(code, date, close) VALUES ('600519.SH', '2026-01-02', 42)",
+                [],
+            )
+            .unwrap();
 
         let (status, accepted) = call(
             state.clone(),
@@ -1267,30 +1385,62 @@ mod tests {
         assert_eq!(accepted["status"], "pending");
         assert_eq!(accepted["analysis_phase"], "intraday");
         let db = state.extension::<Database>().unwrap();
-        let count: i64 = db.connection().unwrap().query_row(
-            "SELECT count(*) FROM dsa_jobs WHERE id = ?1",
-            [accepted["task_id"].as_str().unwrap()],
-            |row| row.get(0),
-        ).unwrap();
-        assert_eq!(count, 1, "202 must identify a persistent, queryable analysis job");
+        let count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM dsa_jobs WHERE id = ?1",
+                [accepted["task_id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "202 must identify a persistent, queryable analysis job"
+        );
         let id = accepted["task_id"].as_str().unwrap();
         let completed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                let (status, body) = call(state.clone(), "GET", &format!("/api/v1/analysis/status/{id}"), None).await;
+                let (status, body) = call(
+                    state.clone(),
+                    "GET",
+                    &format!("/api/v1/analysis/status/{id}"),
+                    None,
+                )
+                .await;
                 assert_eq!(status, StatusCode::OK, "{body}");
-                if body["status"] != "pending" && body["status"] != "running" { break body; }
+                if body["status"] != "pending" && body["status"] != "running" {
+                    break body;
+                }
                 tokio::task::yield_now().await;
             }
-        }).await.expect("accepted task must execute");
+        })
+        .await
+        .expect("accepted task must execute");
         assert_eq!(completed["status"], "completed", "{completed}");
-        assert_eq!(completed["result"]["report"]["meta"]["stock_code"], "600519.SH");
+        assert_eq!(
+            completed["result"]["report"]["meta"]["stock_code"],
+            "600519.SH"
+        );
         assert_eq!(completed["result"]["report"]["meta"]["current_price"], 42.0);
-        let (status, history) = call(state.clone(), "GET", &format!("/api/v1/history/{}", completed["record_id"]), None).await;
+        let (status, history) = call(
+            state.clone(),
+            "GET",
+            &format!("/api/v1/history/{}", completed["record_id"]),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{history}");
         assert_eq!(history["meta"]["stock_code"], "600519.SH");
         let (status, tasks) = call(state.clone(), "GET", "/api/v1/analysis/tasks", None).await;
         assert_eq!(status, StatusCode::OK, "{tasks}");
-        assert!(tasks["tasks"].as_array().unwrap().iter().any(|task| task["task_id"] == id));
+        assert!(
+            tasks["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|task| task["task_id"] == id)
+        );
 
         let (status, missing) = call(
             state,
@@ -1307,32 +1457,52 @@ mod tests {
     async fn position_analysis_without_executor_returns_unavailable() {
         let state = state(true);
         let (_, account) = call(
-            state.clone(), "POST", "/api/v1/portfolio/accounts",
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/accounts",
             Some(serde_json::json!({"name": "Main"})),
-        ).await;
+        )
+        .await;
         let (status, trade) = call(
-            state.clone(), "POST", "/api/v1/portfolio/trades",
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/trades",
             Some(serde_json::json!({
                 "account_id": account["id"], "symbol": "600519",
                 "trade_date": "2026-01-02", "side": "buy", "quantity": 100, "price": 10
             })),
-        ).await;
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{trade}");
         let (status, body) = call(
-            state.clone(), "POST", "/api/v1/portfolio/positions/600519/analysis",
+            state.clone(),
+            "POST",
+            "/api/v1/portfolio/positions/600519/analysis",
             Some(serde_json::json!({})),
-        ).await;
+        )
+        .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         let db = state.extension::<Database>().unwrap();
-        let count: i64 = db.connection().unwrap().query_row(
-            "SELECT count(*) FROM dsa_jobs", [], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(count, 0, "unavailable execution must not leave an orphan task");
+        let count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM dsa_jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "unavailable execution must not leave an orphan task"
+        );
     }
 
     #[tokio::test]
     async fn import_formats_lists_supported_and_blocked_formats() {
-        let (status, body) = call(state(true), "GET", "/api/v1/portfolio/imports/formats", None).await;
+        let (status, body) = call(
+            state(true),
+            "GET",
+            "/api/v1/portfolio/imports/formats",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let formats = body["formats"].as_array().unwrap();
         let ids: Vec<&str> = formats
@@ -1341,12 +1511,17 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["csv", "flex", "xlsx", "text", "image"]);
         let csv = formats.iter().find(|item| item["format"] == "csv").unwrap();
-        assert!(csv["brokers"]
-            .as_array()
-            .unwrap()
+        assert!(
+            csv["brokers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|broker| broker == "huatai")
+        );
+        let image = formats
             .iter()
-            .any(|broker| broker == "huatai"));
-        let image = formats.iter().find(|item| item["format"] == "image").unwrap();
+            .find(|item| item["format"] == "image")
+            .unwrap();
         assert_eq!(image["available"], false);
     }
 
@@ -1505,5 +1680,4 @@ mod tests {
         assert_eq!(without_prefix("conflict: "), "conflict: ");
         assert_eq!(without_prefix("plain message"), "plain message");
     }
-
 }

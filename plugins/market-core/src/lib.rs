@@ -257,8 +257,34 @@ pub enum ProviderOperation {
     History,
 }
 
+/// Explicit FX contract. Stock symbol support does not imply FX support.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FxRate {
+    pub from_currency: String,
+    pub to_currency: String,
+    pub rate: f64,
+    pub rate_date: String,
+    pub source: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum FxLookup {
+    Unsupported,
+    Failed(String),
+    Rate(FxRate),
+}
+
 #[async_trait]
 pub trait MarketDataProvider: Send + Sync {
+    fn supports_fx(&self, _from: &str, _to: &str) -> bool {
+        false
+    }
+
+    async fn fx_rate(&self, _from: &str, _to: &str, _as_of: &str) -> Result<Option<FxRate>> {
+        Ok(None)
+    }
+
     fn id(&self) -> &str;
     async fn quote(&self, symbol: &str) -> Result<Quote>;
     async fn history(&self, symbol: &str, days: usize) -> Result<Vec<DailyBar>>;
@@ -420,6 +446,88 @@ pub struct MarketRegistry {
 }
 
 impl MarketRegistry {
+    /// Only explicitly opted-in providers are queried. Invalid responses never reach storage.
+    pub async fn lookup_fx(&self, from: &str, to: &str, as_of: &str) -> FxLookup {
+        self.lookup_fx_until(
+            from,
+            to,
+            as_of,
+            tokio::time::Instant::now() + DEFAULT_LOOKUP_TIMEOUT,
+        )
+        .await
+    }
+
+    /// A refresh shares one provider-lookup budget across every requested pair.
+    /// Persistence is performed by the caller after this network phase.
+    pub async fn lookup_fx_pairs(&self, pairs: &[(String, String)], as_of: &str) -> Vec<FxLookup> {
+        let deadline = tokio::time::Instant::now() + DEFAULT_LOOKUP_TIMEOUT;
+        let mut results = Vec::with_capacity(pairs.len());
+        for (from, to) in pairs {
+            results.push(self.lookup_fx_until(from, to, as_of, deadline).await);
+        }
+        results
+    }
+
+    async fn lookup_fx_until(
+        &self,
+        from: &str,
+        to: &str,
+        as_of: &str,
+        deadline: tokio::time::Instant,
+    ) -> FxLookup {
+        if tokio::time::Instant::now() >= deadline {
+            return FxLookup::Failed("FX lookup timed out (shared lookup budget)".into());
+        }
+        let mut error = None;
+        for (from, to) in [(from, to), (to, from)] {
+            for id in self.default_order() {
+                let Some(provider) = self.provider(&id) else {
+                    continue;
+                };
+                if !provider.supports_fx(from, to) {
+                    continue;
+                }
+                let started = tokio::time::Instant::now();
+                if started >= deadline {
+                    return FxLookup::Failed("FX lookup timed out (shared lookup budget)".into());
+                }
+                let result = tokio::time::timeout_at(
+                    deadline.min(started + DEFAULT_PROVIDER_TIMEOUT),
+                    provider.fx_rate(from, to, as_of),
+                )
+                .await;
+                let message = match result {
+                    Ok(Ok(Some(rate)))
+                        if rate.rate.is_finite()
+                            && rate.rate > 0.0
+                            && rate.from_currency == from
+                            && rate.to_currency == to
+                            && chrono::NaiveDate::parse_from_str(&rate.rate_date, "%Y-%m-%d")
+                                .is_ok()
+                            && rate.rate_date.as_str() <= as_of
+                            && !rate.source.trim().is_empty()
+                            && chrono::DateTime::parse_from_rfc3339(&rate.updated_at).is_ok() =>
+                    {
+                        self.record(&id, true, started.elapsed().as_millis() as u64, None);
+                        return FxLookup::Rate(rate);
+                    }
+                    Ok(Ok(Some(_))) => "invalid FX response".into(),
+                    Ok(Ok(None)) => "FX provider returned no rate".into(),
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "FX provider timed out".into(),
+                };
+                self.record(
+                    &id,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                    Some(message.clone()),
+                );
+                error = Some(message);
+            }
+        }
+        error.map(FxLookup::Failed).unwrap_or(FxLookup::Unsupported)
+    }
+
     pub fn attach_history_store(&self, store: Arc<dyn HistoryStore>) {
         *self
             .history_store
@@ -928,6 +1036,63 @@ mod tests {
                 last_error: None,
             }
         }
+    }
+
+    struct SlowFxProvider {
+        id: &'static str,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl MarketDataProvider for SlowFxProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn supports_fx(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn fx_rate(&self, from: &str, _: &str, _: &str) -> Result<Option<FxRate>> {
+            self.calls.lock().unwrap().push(from.into());
+            tokio::time::sleep(Duration::from_secs(if from == "USD" { 3 } else { 60 })).await;
+            Ok(None)
+        }
+        async fn quote(&self, _: &str) -> Result<Quote> {
+            unreachable!()
+        }
+        async fn history(&self, _: &str, _: usize) -> Result<Vec<DailyBar>> {
+            unreachable!()
+        }
+        fn health(&self) -> ProviderHealth {
+            ProviderHealth {
+                id: self.id.into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fx_direct_and_inverse_providers_share_one_total_budget() {
+        let registry = MarketRegistry::default();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for id in ["a", "b", "c"] {
+            registry.register(Arc::new(SlowFxProvider {
+                id,
+                calls: calls.clone(),
+            }));
+        }
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            registry.lookup_fx("USD", "CNY", "2026-12-31").await,
+            FxLookup::Failed(_)
+        ));
+        assert!(
+            started.elapsed() <= Duration::from_secs(16),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(*calls.lock().unwrap(), ["USD", "USD", "USD", "CNY"]);
     }
 
     fn lookup_error(message: &str) -> dsa_plugin_api::PluginError {
