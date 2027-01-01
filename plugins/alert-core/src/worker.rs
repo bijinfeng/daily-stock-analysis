@@ -1,16 +1,19 @@
 //! Alert evaluation worker with DB cooldowns and per-day trigger dedupe.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::service::{
-    sanitize_message, AlertRule, AlertService, RuleFilter, TargetResult, TestContext,
+    AlertRule, AlertService, RuleFilter, TargetResult, TestContext, sanitize_message,
 };
 
 pub const DEFAULT_COOLDOWN_SECONDS: i64 = 24 * 60 * 60;
-pub const ALERT_WORKER_RULE_LIMIT: i64 = 1000;
+/// Page size supported by AlertService (the former 1000 was clamped to 100).
+pub const ALERT_WORKER_RULE_LIMIT: i64 = 100;
+/// A safety bound, not a silent rule cap: hitting it reports incomplete loading.
+pub const ALERT_WORKER_MAX_PAGES: i64 = 1000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerStats {
@@ -24,6 +27,10 @@ pub struct WorkerStats {
     pub failed: u64,
     pub notification_attempts: u64,
     pub cooldown_suppressed: u64,
+    /// Stable diagnostic when enumeration stopped before exhausting the rules.
+    /// Already-loaded rules are still evaluated; existing counters keep their meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_load_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,15 +94,10 @@ impl AlertWorker {
     /// Runs one exception-contained polling cycle.
     pub async fn run_once(&self) -> WorkerStats {
         let mut stats = WorkerStats::default();
-        let rules = match self.service.list_rules(&RuleFilter {
-            enabled: Some(true),
-            page: 1,
-            page_size: ALERT_WORKER_RULE_LIMIT,
-            ..Default::default()
-        }) {
-            Ok(page) => page.items,
-            Err(_) => return stats,
-        };
+        // Enumerate before any provider/notifier await so this worker's delivery
+        // work cannot move the enabled-rule set between offset-based page reads.
+        let (rules, load_error) = load_enabled_rules(|filter| self.service.list_rules(filter));
+        stats.rule_load_error = load_error.map(str::to_owned);
         stats.loaded = rules.len() as u64;
         for rule in rules {
             stats.evaluated += 1;
@@ -172,6 +174,41 @@ impl AlertWorker {
     }
 }
 
+fn load_enabled_rules(
+    mut list_rules: impl FnMut(&RuleFilter) -> crate::service::Result<crate::service::RulePage>,
+) -> (Vec<AlertRule>, Option<&'static str>) {
+    let mut rules = Vec::new();
+    let mut seen = HashSet::new();
+    for page_number in 1..=ALERT_WORKER_MAX_PAGES {
+        let page = match list_rules(&RuleFilter {
+            enabled: Some(true),
+            page: page_number,
+            page_size: ALERT_WORKER_RULE_LIMIT,
+            ..Default::default()
+        }) {
+            Ok(page) => page,
+            Err(_) => return (rules, Some("list_rules_failed")),
+        };
+        // Numbered pages are the existing API contract; there is no cursor.
+        if page.page != page_number || page.page_size != ALERT_WORKER_RULE_LIMIT {
+            return (rules, Some("invalid_rule_page"));
+        }
+        if page.items.is_empty() {
+            let error = ((rules.len() as u64) < page.total).then_some("empty_rule_page");
+            return (rules, error);
+        }
+        let before = rules.len();
+        rules.extend(page.items.into_iter().filter(|rule| seen.insert(rule.id)));
+        if rules.len() == before {
+            return (rules, Some("rule_page_no_progress"));
+        }
+        if rules.len() as u64 >= page.total {
+            return (rules, None);
+        }
+    }
+    (rules, Some("rule_page_limit_reached"))
+}
+
 pub fn cooldown_seconds(rule: &AlertRule) -> i64 {
     rule.cooldown_policy
         .as_ref()
@@ -215,7 +252,12 @@ fn record_attempts(
         if service
             .record_notification(
                 trigger_id,
-                attempt.channel.chars().take(32).collect::<String>().as_str(),
+                attempt
+                    .channel
+                    .chars()
+                    .take(32)
+                    .collect::<String>()
+                    .as_str(),
                 index as i64 + 1,
                 attempt.success,
                 attempt.error_code.as_deref(),
@@ -259,7 +301,11 @@ mod tests {
 
     #[async_trait]
     impl AlertNotifier for CountingNotifier {
-        async fn dispatch(&self, _rule: &AlertRule, _result: &TargetResult) -> NotificationDispatch {
+        async fn dispatch(
+            &self,
+            _rule: &AlertRule,
+            _result: &TargetResult,
+        ) -> NotificationDispatch {
             self.calls.fetch_add(1, Ordering::SeqCst);
             NotificationDispatch {
                 dispatched: true,
@@ -326,6 +372,364 @@ mod tests {
             })
             .unwrap();
         assert_eq!(attempts.total, 1);
+    }
+
+    #[tokio::test]
+    async fn worker_evaluates_all_enabled_rule_pages_and_preserves_cooldown() {
+        let (service, oldest) = setup();
+        let mut newest = oldest.clone();
+        for index in 1..205 {
+            newest = service
+                .create_rule(&RuleInput {
+                    name: Some(format!("breakout {index}")),
+                    target: Some("600519".into()),
+                    alert_type: Some("price_cross".into()),
+                    parameters: Some(json!({"direction":"above","price":1800})),
+                    cooldown_policy: Some(json!({"cooldown_seconds": 3600})),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        // Disabled rules must not consume an enabled-rule page slot.
+        let disabled = service
+            .create_rule(&RuleInput {
+                target: Some("000001".into()),
+                alert_type: Some("price_cross".into()),
+                parameters: Some(json!({"direction":"above","price":10})),
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        let notifier = Arc::new(CountingNotifier {
+            calls: AtomicU32::new(0),
+        });
+        let worker = AlertWorker::new(service.clone(), Arc::new(FixedProvider), notifier.clone());
+
+        let first = worker.run_once().await;
+        assert_eq!(
+            first.loaded, 205,
+            "rules beyond the first 100 must be loaded"
+        );
+        assert_eq!(first.evaluated, 205);
+        assert_eq!(first.recorded, 205);
+        assert_eq!(first.triggered, 205);
+        assert_eq!(first.notified, 205);
+        assert_eq!(first.notification_attempts, 205);
+        for rule in [&oldest, &newest] {
+            assert_eq!(
+                service
+                    .list_triggers(&TriggerFilter {
+                        rule_id: Some(rule.id),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .total,
+                1,
+                "both oldest and newest enabled rules must be processed"
+            );
+        }
+        assert_eq!(
+            service
+                .list_triggers(&TriggerFilter {
+                    rule_id: Some(disabled.id),
+                    ..Default::default()
+                })
+                .unwrap()
+                .total,
+            0
+        );
+
+        let second = worker.run_once().await;
+        assert_eq!(second.loaded, 205);
+        assert_eq!(second.evaluated, 205);
+        assert_eq!(second.recorded, 0, "trigger dedup must work on every page");
+        assert_eq!(second.cooldown_suppressed, 205);
+        assert_eq!(second.notified, 0);
+        assert_eq!(second.notification_attempts, 205);
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 205);
+        assert_eq!(
+            service
+                .list_triggers(&TriggerFilter::default())
+                .unwrap()
+                .total,
+            205
+        );
+        assert_eq!(
+            service
+                .list_notifications(&NotificationFilter {
+                    channel: Some("fixture".into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .total,
+            205
+        );
+    }
+
+    struct NoChannelNotifier;
+
+    #[async_trait]
+    impl AlertNotifier for NoChannelNotifier {
+        async fn dispatch(
+            &self,
+            _rule: &AlertRule,
+            _result: &TargetResult,
+        ) -> NotificationDispatch {
+            NotificationDispatch {
+                status: "no_channel".into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paginated_worker_preserves_skipped_scopes_and_no_channel_status() {
+        let (service, first) = setup();
+        service.set_enabled(first.id, false).unwrap();
+        let watchlist = service
+            .create_rule(&RuleInput {
+                target_scope: Some("watchlist".into()),
+                target: Some("default".into()),
+                alert_type: Some("price_cross".into()),
+                parameters: Some(json!({"price":1800})),
+                ..Default::default()
+            })
+            .unwrap();
+        for _ in 0..104 {
+            service
+                .create_rule(&RuleInput {
+                    target: Some("600519".into()),
+                    alert_type: Some("price_cross".into()),
+                    parameters: Some(json!({"price":1800})),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let worker = AlertWorker::new(
+            service.clone(),
+            Arc::new(FixedProvider),
+            Arc::new(NoChannelNotifier),
+        );
+        for _ in 0..2 {
+            let stats = worker.run_once().await;
+            assert_eq!(stats.loaded, 105);
+            assert_eq!(stats.evaluated, 105);
+            assert_eq!(
+                stats.skipped, 1,
+                "watchlist on the final page remains skipped"
+            );
+            assert_eq!(stats.triggered, 104);
+            assert_eq!(stats.notified, 0);
+            assert_eq!(
+                stats.cooldown_suppressed, 0,
+                "no channel success must not start cooldown"
+            );
+            assert_eq!(stats.notification_attempts, 104);
+            assert_eq!(stats.rule_load_error, None);
+        }
+        assert_eq!(
+            service
+                .list_triggers(&TriggerFilter {
+                    rule_id: Some(watchlist.id),
+                    status: Some("skipped".into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .total,
+            2
+        );
+        assert_eq!(
+            service
+                .list_triggers(&TriggerFilter {
+                    status: Some("triggered".into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .total,
+            104
+        );
+        assert_eq!(
+            service
+                .list_notifications(&NotificationFilter {
+                    channel: Some("__no_channel__".into()),
+                    success: Some(false),
+                    ..Default::default()
+                })
+                .unwrap()
+                .total,
+            208
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_reports_rule_loading_failure_without_evaluating() {
+        let (service, _) = setup();
+        service
+            .db
+            .connection()
+            .unwrap()
+            .execute("DROP TABLE alert_rules", [])
+            .unwrap();
+        let notifier = Arc::new(CountingNotifier {
+            calls: AtomicU32::new(0),
+        });
+        let worker = AlertWorker::new(service, Arc::new(FixedProvider), notifier.clone());
+        let stats = worker.run_once().await;
+        assert_eq!(stats.loaded, 0);
+        assert_eq!(stats.evaluated, 0);
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            serde_json::to_value(&stats).unwrap()["rule_load_error"],
+            "list_rules_failed"
+        );
+    }
+
+    fn fixture_page(
+        rule: &AlertRule,
+        page: i64,
+        ids: &[i64],
+        total: u64,
+    ) -> crate::service::RulePage {
+        crate::service::RulePage {
+            items: ids
+                .iter()
+                .map(|id| AlertRule {
+                    id: *id,
+                    ..rule.clone()
+                })
+                .collect(),
+            total,
+            page,
+            page_size: 100,
+            rule_sources: None,
+        }
+    }
+
+    #[test]
+    fn loading_stops_on_empty_pages_and_exact_full_final_pages() {
+        let (_, rule) = setup();
+        for total in [0, 100, 200] {
+            let mut calls = 0;
+            let (rules, error) = load_enabled_rules(|filter| {
+                calls += 1;
+                assert_eq!(filter.enabled, Some(true));
+                assert_eq!(filter.page, calls);
+                assert_eq!(filter.page_size, 100);
+                let ids: Vec<i64> =
+                    ((filter.page - 1) * 100..total.min(filter.page * 100)).collect();
+                Ok(fixture_page(&rule, filter.page, &ids, total as u64))
+            });
+            assert_eq!(rules.len(), total as usize);
+            assert_eq!(error, None);
+            assert_eq!(calls, if total == 200 { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn loading_deduplicates_overlapping_pages() {
+        let (_, rule) = setup();
+        let (rules, error) = load_enabled_rules(|filter| {
+            Ok(match filter.page {
+                1 => fixture_page(&rule, 1, &[3, 2], 3),
+                2 => fixture_page(&rule, 2, &[2, 1], 3),
+                _ => fixture_page(&rule, filter.page, &[], 3),
+            })
+        });
+        assert_eq!(
+            rules.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn loading_stops_on_repeated_rule_ids_without_progress() {
+        let (_, rule) = setup();
+        let mut calls = 0;
+        let (rules, error) = load_enabled_rules(|filter| {
+            calls += 1;
+            // The finite fallback also makes a missing guard fail rather than hang.
+            let ids: &[i64] = if calls <= 2 { &[3, 2] } else { &[] };
+            Ok(fixture_page(&rule, filter.page, ids, 1000))
+        });
+        assert_eq!(rules.len(), 2);
+        assert_eq!(calls, 2);
+        assert_eq!(error, Some("rule_page_no_progress"));
+    }
+
+    #[test]
+    fn loading_rejects_repeated_page_numbers_and_invalid_page_sizes() {
+        let (_, rule) = setup();
+        for (response_page, response_size) in [(1, 100), (2, 0), (2, -1), (2, 101)] {
+            let mut calls = 0;
+            let (rules, error) = load_enabled_rules(|filter| {
+                calls += 1;
+                let mut page = match filter.page {
+                    1 => fixture_page(&rule, 1, &[3], 1000),
+                    2 => fixture_page(&rule, response_page, &[2], 1000),
+                    _ => fixture_page(&rule, filter.page, &[], 1000),
+                };
+                if filter.page == 2 {
+                    page.page_size = response_size;
+                }
+                Ok(page)
+            });
+            assert_eq!(rules.len(), 1);
+            assert_eq!(calls, 2);
+            assert_eq!(error, Some("invalid_rule_page"));
+        }
+    }
+
+    #[test]
+    fn loading_reports_empty_page_before_advertised_total() {
+        let (_, rule) = setup();
+        let (rules, error) = load_enabled_rules(|filter| {
+            Ok(fixture_page(
+                &rule,
+                filter.page,
+                if filter.page == 1 { &[1] } else { &[] },
+                200,
+            ))
+        });
+        assert_eq!(rules.len(), 1);
+        assert_eq!(error, Some("empty_rule_page"));
+    }
+
+    #[test]
+    fn loading_preserves_prior_pages_on_service_error() {
+        let (_, rule) = setup();
+        let (rules, error) = load_enabled_rules(|filter| {
+            if filter.page == 1 {
+                Ok(fixture_page(&rule, 1, &[3, 2], 3))
+            } else {
+                Err(crate::service::AlertError::Storage(
+                    "fixture failure".into(),
+                ))
+            }
+        });
+        assert_eq!(
+            rules.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        assert_eq!(error, Some("list_rules_failed"));
+    }
+
+    #[test]
+    fn loading_enforces_maximum_pages_without_claiming_completion() {
+        let (_, rule) = setup();
+        let mut calls = 0;
+        let (rules, error) = load_enabled_rules(|filter| {
+            calls += 1;
+            let ids: Vec<i64> = if calls <= 1001 {
+                vec![filter.page]
+            } else {
+                vec![]
+            };
+            Ok(fixture_page(&rule, filter.page, &ids, 100_001))
+        });
+        assert_eq!(calls, 1000);
+        assert_eq!(rules.len(), 1000);
+        assert_eq!(error, Some("rule_page_limit_reached"));
     }
 
     #[test]
