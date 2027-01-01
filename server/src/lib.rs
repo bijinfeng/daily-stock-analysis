@@ -580,6 +580,14 @@ fn api_state(
         state.extensions.insert(service);
     }
     if let Some(service) = analysis {
+        let queue = state.extension::<dsa_service_jobs::JobQueue>()
+            .expect("job queue attached before domain services");
+        match dsa_service_analysis_api::portfolio_jobs::PortfolioAnalysisJobs::new(
+            service.clone(), (*queue).clone(),
+        ) {
+            Ok(runtime) => state.extensions.insert(runtime),
+            Err(error) => tracing::error!(?error, "portfolio analysis executor unavailable"),
+        }
         state.extensions.insert(service);
     }
     if let Some(service) = decision_signals {

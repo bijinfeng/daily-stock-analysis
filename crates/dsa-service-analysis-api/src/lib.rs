@@ -4,6 +4,8 @@
 //! It does not own providers or models: snapshot inputs and LLM outputs are
 //! accepted explicitly or left to phase-4 plugins.
 
+pub mod portfolio_jobs;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -989,6 +991,7 @@ fn list_task_rows(
                 "progress": payload.get("progress").cloned().unwrap_or(json!(if status == "completed" { 100 } else { 0 })),
                 "message": payload.get("message").cloned().unwrap_or(Value::Null),
                 "error": payload.get("error").cloned().unwrap_or(Value::Null),
+                "error_code": payload.get("error_code").cloned().unwrap_or(Value::Null),
                 "stock_code": stock_code,
                 "record_id": payload.get("record_id").cloned().unwrap_or(Value::Null),
                 "created_at": rfc3339(created_at),
@@ -1556,6 +1559,9 @@ async fn list_tasks(
     Query(query): Query<TaskListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
+    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
+        runtime.reconcile_pending()?;
+    }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let mut tasks = list_task_rows(service.database(), limit)?;
     if let Some(status) = query
@@ -1575,6 +1581,9 @@ async fn task_status(
     Path(task_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
+    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
+        runtime.reconcile_task(&task_id)?;
+    }
     let (kind, state_str, payload) = load_job(service.database(), &task_id)?
         .ok_or_else(|| {
             ApiError::not_found_code(
@@ -1607,6 +1616,7 @@ async fn task_status(
         "progress": payload.get("progress").cloned().unwrap_or(json!(if status == "completed" { 100 } else { 0 })),
         "message": payload.get("message").cloned().unwrap_or(Value::Null),
         "error": payload.get("error").cloned().unwrap_or(Value::Null),
+        "error_code": payload.get("error_code").cloned().unwrap_or(Value::Null),
         "record_id": payload.get("record_id").cloned().unwrap_or(Value::Null),
         "result": result,
         "flow": flow,
@@ -1618,6 +1628,9 @@ async fn task_flow(
     Path(task_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
+    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
+        runtime.reconcile_task(&task_id)?;
+    }
     let (_, state_str, payload) = load_job(service.database(), &task_id)?
         .ok_or_else(|| {
             ApiError::not_found_code(
@@ -1647,6 +1660,9 @@ async fn task_flow(
 
 async fn tasks_stream(State(state): State<Arc<ApiState>>) -> Result<Response, ApiError> {
     let service = service(&state)?;
+    if let Some(runtime) = state.extension::<portfolio_jobs::PortfolioAnalysisJobs>() {
+        runtime.reconcile_pending()?;
+    }
     let tasks = list_task_rows(service.database(), 100)?;
     let snapshot = json!({"type": "tasks", "tasks": tasks});
     let body = format!(
