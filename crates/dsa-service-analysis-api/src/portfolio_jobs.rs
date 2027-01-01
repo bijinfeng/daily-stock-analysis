@@ -1,4 +1,4 @@
-//! Durable portfolio submissions over the existing cooperative analysis queue.
+//! Durable analysis supervision and portfolio submissions over the cooperative queue.
 //!
 //! Initialize once per database owner at startup. The queue is not durable: an
 //! interrupted task is explicitly failed, never silently replayed on restart.
@@ -25,6 +25,13 @@ pub struct PortfolioAnalysisRequest {
     pub force: bool,
 }
 
+// Only finance-agnostic control data lives with the Database owner: no service,
+// executor, or Database reference can form an owner/runtime reference cycle.
+struct AnalysisJobOwner {
+    queue: JobQueue,
+    pending_writes: Arc<Mutex<BTreeMap<String, (String, Value)>>>,
+}
+
 #[derive(Clone)]
 pub struct PortfolioAnalysisJobs {
     service: AnalysisService,
@@ -35,34 +42,79 @@ pub struct PortfolioAnalysisJobs {
 }
 
 impl PortfolioAnalysisJobs {
-    /// Must be called once at startup, before accepting requests (not per request).
-    /// Existing pending/running portfolio jobs belonged to a lost in-memory
-    /// executor. Mark them failed; resubmission is explicit and gets a new ID.
+    /// Construct an adapter over this Database owner's shared control state.
+    /// Only the first successful initialization recovers abandoned active rows;
+    /// later adapters reuse live ownership and pending writes. Failed recovery
+    /// is retryable. Recovery never replays execution; resubmission gets a new ID.
     pub fn new(service: AnalysisService, queue: JobQueue) -> Result<Self, ApiError> {
-        let runtime = Self {
+        let owner = service.database().owner_local(|| {
+            recover_jobs(service.database()).map_err(|error| {
+                tracing::error!(?error, "analysis recovery unavailable");
+                ApiError::service_unavailable(
+                    "analysis startup recovery unavailable; retry request",
+                )
+            })?;
+            Ok::<_, ApiError>(AnalysisJobOwner {
+                queue,
+                pending_writes: Arc::new(Mutex::new(BTreeMap::new())),
+            })
+        })?;
+        Ok(Self {
             service,
-            queue,
+            queue: owner.queue.clone(),
             timeout: Duration::from_secs(30),
-            pending_writes: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_writes: owner.pending_writes.clone(),
             executor: Arc::new(|service, registry, request| {
                 Box::pin(execute_analysis(service, registry, request))
             }),
-        };
-        let conn = runtime
-            .service
-            .database()
-            .connection()
-            .map_err(storage_error)?;
-        conn.execute(
-            "UPDATE dsa_jobs SET state = 'failed', updated_at = ?1, \
-             payload = json_set(payload, '$.status', 'failed', '$.progress', 100, \
-             '$.error_code', 'interrupted', '$.error', 'server restarted; resubmit analysis explicitly') \
-             WHERE kind = 'analysis' AND state IN ('pending', 'running') \
-             AND json_extract(payload, '$.task_type') = 'portfolio_analysis'",
-            [chrono::Utc::now().timestamp()],
-        ).map_err(storage_error)?;
-        drop(conn);
-        Ok(runtime)
+        })
+    }
+
+    fn retained_outcome(
+        &self,
+        id: &str,
+        fallback: (&'static str, Option<&'static str>, Option<String>),
+    ) -> (&'static str, Option<&'static str>, Option<String>) {
+        use dsa_service_jobs::JobState;
+        match self.queue.get(id) {
+            Some(job) if job.state == JobState::Succeeded => ("completed", None, None),
+            Some(job) if job.state == JobState::Failed && fallback.0 != "failed" => {
+                ("failed", Some("execution_failed"), Some(job.message))
+            }
+            Some(job) if job.state == JobState::Cancelled => (
+                "cancelled",
+                Some("cancelled"),
+                Some("analysis cancelled".into()),
+            ),
+            Some(job) if job.state == JobState::TimedOut => (
+                "timed_out",
+                Some("timed_out"),
+                Some("analysis exceeded execution timeout".into()),
+            ),
+            _ => fallback,
+        }
+    }
+
+    // Queue success carries no analysis output. Only a durable completed result
+    // or this supervisor's worker output can authorize analysis completion.
+    fn stored_completed_result(&self, id: &str) -> Result<Option<Value>, ApiError> {
+        let row = load_job(self.service.database(), id).map_err(|error| {
+            tracing::error!(task_id = %id, ?error, "completed analysis result unavailable");
+            Self::result_unavailable()
+        })?;
+        Ok(row.and_then(|(_, state, payload)| {
+            let has_result = payload["results"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+                || payload
+                    .get("report")
+                    .is_some_and(|report| !report.is_null());
+            (state == "completed" && has_result).then_some(payload)
+        }))
+    }
+
+    fn result_unavailable() -> ApiError {
+        ApiError::service_unavailable("winning analysis result unavailable; retry status query")
     }
 
     // Retry failed terminal writes on query/resubmission. Until storage accepts
@@ -72,14 +124,78 @@ impl PortfolioAnalysisJobs {
             .pending_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.reconcile_locked(&mut pending, id)
+    }
+
+    fn reconcile_locked(
+        &self,
+        pending: &mut BTreeMap<String, (String, Value)>,
+        id: &str,
+    ) -> Result<(), ApiError> {
         if let Some((state, payload)) = pending.get(id) {
             update_job(self.service.database(), id, state, payload).map_err(|error| {
-                tracing::error!(task_id = %id, ?error, "portfolio analysis state persistence unavailable");
-                ApiError::service_unavailable("portfolio analysis state could not be persisted; retry status query")
+                tracing::error!(task_id = %id, ?error, "analysis state persistence unavailable");
+                ApiError::service_unavailable(
+                    "analysis state could not be persisted; retry status query",
+                )
             })?;
             pending.remove(id);
         }
         Ok(())
+    }
+
+    // Lock order: pending writes -> SQLite -> queue (SQLite is released before
+    // inspecting the queue). Finalizers never hold a queue lock while registering
+    // a write. Everything here is synchronous; no guard crosses an await.
+    fn snapshot<T>(
+        &self,
+        load: impl FnOnce() -> Result<(T, Vec<String>), ApiError>,
+    ) -> Result<T, ApiError> {
+        let mut pending = self
+            .pending_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in pending.keys().cloned().collect::<Vec<_>>() {
+            self.reconcile_locked(&mut pending, &id)?;
+        }
+        let (result, active_ids) = load()?;
+        for id in active_ids {
+            if self.queue.get(&id).is_some_and(|job| {
+                !matches!(
+                    job.state,
+                    dsa_service_jobs::JobState::Queued | dsa_service_jobs::JobState::Running
+                )
+            }) {
+                // The queue may terminate before its finalizer acquires pending.
+                // Do not expose that known stale active DB row in the meantime.
+                return Err(ApiError::service_unavailable(
+                    "analysis terminal state awaits finalization; retry status query",
+                ));
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn read_task(&self, id: &str) -> Result<Option<(String, String, Value)>, ApiError> {
+        self.snapshot(|| {
+            let row = load_job(self.service.database(), id)?;
+            let active = row
+                .as_ref()
+                .is_some_and(|(_, state, _)| matches!(state.as_str(), "pending" | "running"));
+            Ok((row, if active { vec![id.to_owned()] } else { vec![] }))
+        })
+    }
+
+    pub(super) fn read_tasks(&self, limit: i64) -> Result<Vec<Value>, ApiError> {
+        self.snapshot(|| {
+            let rows = list_task_rows(self.service.database(), limit)?;
+            let active = rows
+                .iter()
+                .filter(|row| matches!(row["status"].as_str(), Some("pending" | "running")))
+                .filter_map(|row| row["task_id"].as_str().map(str::to_owned))
+                .collect();
+            Ok((rows, active))
+        })
     }
 
     pub(super) fn reconcile_pending(&self) -> Result<(), ApiError> {
@@ -102,7 +218,7 @@ impl PortfolioAnalysisJobs {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_owned(), (state.to_owned(), payload));
         if let Err(error) = self.reconcile_task(id) {
-            tracing::error!(task_id = %id, ?error, "terminal portfolio analysis state awaits persistence retry");
+            tracing::error!(task_id = %id, ?error, "terminal analysis state awaits persistence retry");
         }
     }
 
@@ -161,7 +277,13 @@ impl PortfolioAnalysisJobs {
              VALUES (?1, 'analysis', 'pending', 0, ?2, ?3, ?3)",
                 rusqlite::params![id, payload.to_string(), now],
             )
-            .and_then(|_| tx.commit());
+            .and_then(|changed| {
+                if changed == 1 {
+                    tx.commit()
+                } else {
+                    Err(rusqlite::Error::QueryReturnedNoRows)
+                }
+            });
         if let Err(error) = persisted {
             // No runner was dispatched; do not acknowledge a phantom durable job.
             let _ = self.queue.cancel(&id);
@@ -176,25 +298,9 @@ impl PortfolioAnalysisJobs {
         Ok(response)
     }
 
-    async fn run(self, id: String, mut payload: Value, registry: Option<LlmRegistry>) {
-        payload["status"] = json!("running");
-        payload["progress"] = json!(10);
-        if let Err(error) = update_job(self.service.database(), &id, "running", &payload) {
-            tracing::error!(task_id = %id, ?error, "cannot persist running portfolio analysis");
-            let _ = self.queue.cancel(&id);
-            payload["status"] = json!("failed");
-            payload["progress"] = json!(100);
-            payload["error_code"] = json!("state_persistence_failed");
-            payload["error"] = json!(format!("cannot persist running state: {error:?}"));
-            self.persist_terminal(&id, "failed", payload);
-            return;
-        }
-        let output = Arc::new(Mutex::new(None));
-        let queue = self.queue.clone();
+    async fn run(self, id: String, payload: Value, registry: Option<LlmRegistry>) {
         let service = self.service.clone();
         let executor = self.executor.clone();
-        let task_id = id.clone();
-        let timeout = self.timeout;
         let request = AnalyzeRequest {
             codes: vec![
                 payload["stock_code"]
@@ -205,13 +311,98 @@ impl PortfolioAnalysisJobs {
             report_type: "detailed".into(),
             language: "zh".into(),
         };
+        let result = self
+            .run_task(id, payload, move || {
+                let future = executor(service.clone(), registry.clone(), request.clone());
+                Box::pin(async move {
+                    let (results, flow) = future.await?;
+                    Ok(analysis_result(results, flow))
+                })
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::debug!(?error, "portfolio analysis finished with an error");
+        }
+    }
+
+    /// Persist acceptance before dispatch, then detach supervision from the HTTP
+    /// future. Dropping a request must not drop the acknowledged job's finalizer.
+    pub(super) async fn execute<F>(
+        &self,
+        kind: &str,
+        mut payload: Value,
+        executor: F,
+    ) -> Result<Value, ApiError>
+    where
+        F: Fn() -> BoxFuture<Result<Value, String>> + Send + Sync + 'static,
+    {
+        self.reconcile_pending()?;
+        let id = self.queue.enqueue(kind, payload.clone());
+        payload["task_id"] = json!(id);
+        if let Err(error) = insert_job(self.service.database(), &id, kind, "pending", &payload) {
+            let _ = self.queue.cancel(&id);
+            return Err(error);
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move { runtime.run_task(id, payload, executor).await })
+            .await
+            .map_err(|error| ApiError::internal_error(format!("job supervisor failed: {error}")))?
+    }
+
+    async fn run_task<F>(
+        self,
+        id: String,
+        mut payload: Value,
+        executor: F,
+    ) -> Result<Value, ApiError>
+    where
+        F: Fn() -> BoxFuture<Result<Value, String>> + Send + Sync + 'static,
+    {
+        payload["status"] = json!("running");
+        payload["progress"] = json!(10);
+        if let Err(error) = update_job(self.service.database(), &id, "running", &payload) {
+            let _ = self
+                .queue
+                .fail(&id, "cannot persist running analysis state");
+            let (state, code, message) = self.retained_outcome(
+                &id,
+                (
+                    "failed",
+                    Some("state_persistence_failed"),
+                    Some(format!("cannot persist running state: {error:?}")),
+                ),
+            );
+            if state == "completed" {
+                // Do not overwrite a stored winner with the unexecuted initial
+                // payload, or invent one when the queue has no analysis result.
+                if self.stored_completed_result(&id)?.is_none() {
+                    return Err(Self::result_unavailable());
+                }
+                return Err(ApiError::internal_error(
+                    "cannot persist running analysis state",
+                ));
+            }
+            payload["status"] = json!(job_status(state));
+            payload["progress"] = json!(100);
+            payload["error_code"] = json!(code);
+            payload["error"] = json!(message);
+            self.persist_terminal(&id, state, payload);
+            self.reconcile_task(&id)?;
+            return Err(ApiError::internal_error(
+                "cannot persist running analysis state",
+            ));
+        }
+        let output = Arc::new(Mutex::new(None));
+        let queue = self.queue.clone();
+        let task_id = id.clone();
+        let timeout = self.timeout;
         let slot = output.clone();
-        // Supervise a separate task so even an executor panic becomes a durable
-        // terminal failure instead of leaving the acknowledged job running forever.
+        // The separate worker converts panics (including executor construction)
+        // into terminal failures. No database write lives in the timed future.
         let outcome = tokio::spawn(async move {
             queue
                 .run(&task_id, 1, timeout, move |_, _| {
-                    let future = executor(service.clone(), registry.clone(), request.clone());
+                    let future = executor();
                     let slot = slot.clone();
                     Box::pin(async move {
                         let result = future.await?;
@@ -244,28 +435,63 @@ impl PortfolioAnalysisJobs {
                 Some(format!("analysis executor panic/join failure: {error}")),
             ),
         };
-        payload["status"] = json!(if state == "timed_out" {
-            "failed"
-        } else {
-            state
-        });
+        let (state, error_code, error) = self.retained_outcome(&id, (state, error_code, error));
+        let result = output.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if state == "completed" {
+            if let Some(stored) = self.stored_completed_result(&id)? {
+                return Ok(stored);
+            }
+            if result.is_none() {
+                // Retain queue Succeeded, but leave the active durable row for
+                // valid finalization/restart recovery. Snapshot readers reject it.
+                return Err(Self::result_unavailable());
+            }
+        }
+        payload["status"] = json!(job_status(state));
         payload["progress"] = json!(100);
         if let Some(error) = error {
             payload["error"] = json!(error);
             payload["error_code"] = json!(error_code);
-        } else if let Some((results, flow)) =
-            output.lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
-            let first = results.first().cloned().unwrap_or(Value::Null);
-            payload["record_id"] = first["record_id"].clone();
-            payload["query_id"] = first["query_id"].clone();
-            payload["report"] = first["report"].clone();
-            payload["message"] = json!(format!("分析完成，共 {} 条", results.len()));
-            payload["results"] = json!(results);
-            payload["flow"] = json!(flow);
+        } else if let Some(result) = result {
+            if let (Some(payload), Some(result)) = (payload.as_object_mut(), result.as_object()) {
+                payload.extend(result.clone());
+            }
         }
-        self.persist_terminal(&id, state, payload);
+        self.persist_terminal(&id, state, payload.clone());
+        self.reconcile_task(&id)?;
+        if state == "completed" {
+            Ok(payload)
+        } else {
+            Err(ApiError::internal_error(format!(
+                "analysis task failed: {}",
+                payload["error"]
+            )))
+        }
     }
+}
+
+fn recover_jobs(db: &dsa_service_storage::Database) -> Result<(), ApiError> {
+    const OWNED_ACTIVE: &str = "state IN ('pending', 'running') AND (\
+        (kind = 'analysis' AND json_extract(payload, '$.task_type') IN ('analysis', 'portfolio_analysis')) \
+        OR (kind = 'market_review' AND json_extract(payload, '$.task_type') = 'market_review'))";
+    let mut conn = db.connection().map_err(storage_error)?;
+    let tx = conn.transaction().map_err(storage_error)?;
+    tx.execute(&format!(
+        "UPDATE dsa_jobs SET state = 'failed', updated_at = ?1, \
+         payload = json_set(payload, '$.status', 'failed', '$.progress', 100, \
+         '$.error_code', 'interrupted', '$.error', 'server restarted; resubmit analysis explicitly') \
+         WHERE {OWNED_ACTIVE}"), [chrono::Utc::now().timestamp()]).map_err(storage_error)?;
+    let remaining: i64 = tx
+        .query_row(
+            &format!("SELECT count(*) FROM dsa_jobs WHERE {OWNED_ACTIVE}"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if remaining != 0 {
+        return Err(storage_error("analysis recovery left active rows"));
+    }
+    tx.commit().map_err(storage_error)
 }
 
 fn acknowledgement(payload: &Value, duplicate: bool) -> Value {

@@ -632,10 +632,21 @@ pub struct AppliedMigration {
     pub name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Database {
     path: PathBuf,
     connection: Arc<Mutex<Connection>>,
+    owner_local: Arc<
+        Mutex<std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>>,
+    >,
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Database {
@@ -648,6 +659,7 @@ impl Database {
         Ok(Self {
             path,
             connection: Arc::new(Mutex::new(connection)),
+            owner_local: Arc::default(),
         })
     }
 
@@ -657,7 +669,36 @@ impl Database {
         Ok(Self {
             path: PathBuf::from(":memory:"),
             connection: Arc::new(Mutex::new(connection)),
+            owner_local: Arc::default(),
         })
+    }
+
+    /// Initialize one typed, process-local control value per connection owner.
+    /// Clones share it; separately opened databases do not. Failed initialization
+    /// is not cached. The initializer is synchronous and must not re-enter this
+    /// facility. Values must not retain this Database (directly or indirectly),
+    /// since that would create a reference cycle.
+    pub fn owner_local<T, E>(
+        &self,
+        initialize: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Arc<T>, E>
+    where
+        T: Send + Sync + 'static,
+    {
+        let mut values = self
+            .owner_local
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = std::any::TypeId::of::<T>();
+        if let Some(value) = values.get(&key) {
+            return Ok(value
+                .clone()
+                .downcast::<T>()
+                .expect("owner-local type matches key"));
+        }
+        let value = Arc::new(initialize()?);
+        values.insert(key, value.clone());
+        Ok(value)
     }
 
     pub fn path(&self) -> &Path {
@@ -792,9 +833,8 @@ impl Database {
 
     pub fn applied_migrations(&self) -> Result<Vec<AppliedMigration>> {
         let conn = self.connection()?;
-        let mut stmt = conn.prepare(
-            "SELECT version, name FROM schema_migrations ORDER BY version ASC",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT version, name FROM schema_migrations ORDER BY version ASC")?;
         let rows = stmt.query_map([], |row| {
             Ok(AppliedMigration {
                 version: row.get(0)?,
@@ -826,8 +866,7 @@ impl Database {
                 let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
                 backup.run_to_completion(32, Duration::from_millis(10), None)?;
             }
-            let check: String =
-                target.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            let check: String = target.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
             if check != "ok" {
                 return Err(StorageError::Integrity(check));
             }
@@ -847,8 +886,7 @@ impl Database {
             let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
             backup.run_to_completion(32, Duration::from_millis(10), None)?;
         }
-        let restored: String =
-            target.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        let restored: String = target.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         if restored != "ok" {
             return Err(StorageError::Integrity(restored));
         }
@@ -859,6 +897,63 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_local_initializes_once_across_concurrent_clones() {
+        let db = Database::in_memory().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                let calls = calls.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    db.owner_local(|| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<_, ()>(String::from("control"))
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        barrier.wait();
+        let values: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(values.iter().all(|value| Arc::ptr_eq(value, &values[0])));
+    }
+
+    #[test]
+    fn owner_local_failure_is_retryable_and_storage_does_not_extend_owner_lifetime() {
+        let db = Database::in_memory().unwrap();
+        assert!(db.owner_local::<String, _>(|| Err("unavailable")).is_err());
+        let value = db
+            .owner_local(|| Ok::<_, ()>(String::from("retried")))
+            .unwrap();
+        let weak = Arc::downgrade(&value);
+        let clone = db.clone();
+        drop(value);
+        drop(db);
+        assert!(weak.upgrade().is_some());
+        drop(clone);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn independently_opened_connections_have_separate_owner_local_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owners.sqlite");
+        let first = Database::open(&path).unwrap();
+        let second = Database::open(&path).unwrap();
+        let a = first.owner_local(|| Ok::<_, ()>(1_u32)).unwrap();
+        let b = second.owner_local(|| Ok::<_, ()>(2_u32)).unwrap();
+        assert_eq!((*a, *b), (1, 2));
+        assert!(!Arc::ptr_eq(&a, &b));
+    }
 
     #[test]
     fn migrations_are_idempotent() {
@@ -887,7 +982,11 @@ mod tests {
         let value: String = restored
             .connection()
             .unwrap()
-            .query_row("SELECT value FROM dsa_runtime_meta WHERE key='probe'", [], |row| row.get(0))
+            .query_row(
+                "SELECT value FROM dsa_runtime_meta WHERE key='probe'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(value, "ok");
     }
@@ -923,7 +1022,13 @@ mod tests {
         let backup = outcome.backup_path.expect("pending migrations need backup");
         assert!(backup.is_file());
         assert_eq!(backup.parent().unwrap(), backup_dir.as_path());
-        assert!(backup.file_name().unwrap().to_string_lossy().starts_with("pre-migrate-"));
+        assert!(
+            backup
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("pre-migrate-")
+        );
 
         // Second start: no pending migrations, no new backup.
         let again = db.migrate_with_backup(Some(&backup_dir)).unwrap();
@@ -948,7 +1053,9 @@ mod tests {
     #[test]
     fn in_memory_migrate_with_backup_is_harmless() {
         let db = Database::in_memory().unwrap();
-        let outcome = db.migrate_with_backup(Some(Path::new("/nonexistent/backups"))).unwrap();
+        let outcome = db
+            .migrate_with_backup(Some(Path::new("/nonexistent/backups")))
+            .unwrap();
         assert_eq!(outcome.applied.len(), MIGRATIONS.len());
         assert!(outcome.backup_path.is_none());
     }
@@ -976,11 +1083,11 @@ mod tests {
             matches!(error, StorageError::MigrationRolledBack { .. }),
             "{message}"
         );
-        assert!(message.contains("restored from pre-migration backup"), "{message}");
-        let backups: Vec<_> = std::fs::read_dir(&backup_dir)
-            .unwrap()
-            .flatten()
-            .collect();
+        assert!(
+            message.contains("restored from pre-migration backup"),
+            "{message}"
+        );
+        let backups: Vec<_> = std::fs::read_dir(&backup_dir).unwrap().flatten().collect();
         assert_eq!(backups.len(), 1);
         let conn = db.connection().unwrap();
         let marker: String = conn
@@ -994,6 +1101,9 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(ledger, 0, "failed migration must be rolled back to pre-migrate state");
+        assert_eq!(
+            ledger, 0,
+            "failed migration must be rolled back to pre-migrate state"
+        );
     }
 }
