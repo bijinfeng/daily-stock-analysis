@@ -757,6 +757,422 @@ test("marks a decision signal closed after confirmation", async () => {
   expect(body?.status).toBe("closed");
 });
 
+// These exercise the real page and API client; only the HTTP boundary is stubbed.
+const outcomeRunResult = {
+  items: [signalOutcome], evaluated: 1, created: 1, updated: 0, skipped: 0, engine_version: "v1",
+};
+const reassessPreview = {
+  preview: { action: "hold", score: 64, reason: "复用报告快照", horizon: "5d" },
+  item: null, created: false, persist_status: null,
+  warnings: [{ code: "snapshot_only", message: "报告快照警告" }], blocked_reason: null,
+};
+
+async function openSignalActions(
+  overrides: Record<string, unknown> = {},
+  dimensions = { width: 1440, height: 900 },
+) {
+  const app = await open("./App.tsx", {
+    ...dimensions,
+    storage: { [SERVER_BASE_KEY]: API },
+    network: signalRoutes({
+      [`GET ${API}/api/v1/decision-signals/11`]: { body: decisionSignal },
+      ...overrides,
+    }),
+  });
+  if (app.shows("label:打开导航")) await app.press("label:打开导航");
+  await app.press("label:决策信号");
+  await app.waitFor("贵州茅台");
+  await app.press("label:查看 600519 信号详情");
+  await app.waitFor("后验结果");
+  await app.press("label:打开信号操作菜单");
+  return app;
+}
+
+test("signal actions run outcomes only after confirmation and refresh detail outcomes and stats", async () => {
+  const bodies: unknown[] = [];
+  let outcomesGets = 0;
+  let statsGets = 0;
+  let detailGets = 0;
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/outcomes/run`]: (request: { body: string }) => {
+      bodies.push(JSON.parse(request.body));
+      return { body: outcomeRunResult, delay: 500 };
+    },
+    [`GET ${API}/api/v1/decision-signals/outcomes?signal_id=11&page_size=50`]: () => {
+      outcomesGets++;
+      return { body: { items: [{ ...signalOutcome, stock_return_pct: bodies.length ? 8.5 : 4.17 }], total: 1, page: 1, page_size: 50 } };
+    },
+    [`GET ${API}/api/v1/decision-signals/outcomes/stats`]: () => {
+      statsGets++;
+      return { body: { total: bodies.length ? 2 : 1 } };
+    },
+    [`GET ${API}/api/v1/decision-signals/11`]: () => {
+      detailGets++;
+      return { body: { ...decisionSignal, reason: bodies.length ? "已刷新信号依据" : decisionSignal.reason } };
+    },
+  });
+  await app.press("label:运行后验评估");
+  await app.waitFor("确认运行后验评估？");
+  expect(bodies.length).toBe(0);
+  await app.press("label:取消后验评估");
+  expect(bodies.length).toBe(0);
+  await app.press("label:打开信号操作菜单");
+  await app.press("label:运行后验评估");
+  const beforeOutcomes = outcomesGets;
+  const beforeStats = statsGets;
+  const beforeDetail = detailGets;
+  await app.press("label:确认运行后验评估");
+  await app.waitFor("后验评估完成");
+  expect(bodies).toEqual([{ signal_id: 11 }]);
+  await app.waitFor("+8.50%");
+  await app.waitFor("已刷新信号依据");
+  expect(outcomesGets).toBeGreaterThan(beforeOutcomes);
+  expect(statsGets).toBeGreaterThan(beforeStats);
+  expect(detailGets).toBeGreaterThan(beforeDetail);
+  expect(app.texts().join(" ")).toContain("评估 1 · 新建 1 · 更新 0 · 跳过 0");
+});
+
+test("signal actions preview reassessment then explicitly persist the selected profile", async () => {
+  const bodies: unknown[] = [];
+  let listGets = 0;
+  let outcomeGets = 0;
+  let statsGets = 0;
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/reassess`]: (request: { body: string }) => {
+      const body = JSON.parse(request.body);
+      bodies.push(body);
+      return { body: body.persist ? {
+        ...reassessPreview, item: { ...decisionSignal, id: 12, decision_profile: "aggressive" },
+        created: true, persist_status: "created",
+      } : reassessPreview };
+    },
+    [`GET ${API}/api/v1/decision-signals?page=1&page_size=12`]: () => {
+      listGets++;
+      return { body: { items: [decisionSignal], total: 1, page: 1, page_size: 12 } };
+    },
+    [`GET ${API}/api/v1/decision-signals/12`]: { body: { ...decisionSignal, id: 12, decision_profile: "aggressive", reason: "持久化后的信号详情" } },
+    [`GET ${API}/api/v1/decision-signals/outcomes?signal_id=12&page_size=50`]: () => {
+      outcomeGets++;
+      return { body: { items: [], total: 0, page: 1, page_size: 50 } };
+    },
+    [`GET ${API}/api/v1/decision-signals/12/feedback`]: { body: { signal_id: 12, feedback_value: null } },
+    [`GET ${API}/api/v1/decision-signals/outcomes/stats`]: () => { statsGets++; return { body: { total: 1 } }; },
+  });
+  await app.press("label:重评估现有报告");
+  await app.waitFor("label:预览重评估");
+  expect(app.texts().join(" ")).toContain("基于已保存的现有报告");
+  await app.press("label:重评估画像");
+  await app.press("激进");
+  await app.press("label:预览重评估");
+  await app.waitFor("重评估预览");
+  expect(bodies).toEqual([{ source_report_id: 3, decision_profile: "aggressive", persist: false }]);
+  expect(app.texts().join(" ")).toContain("报告快照警告");
+  await app.press("label:持久化重评估");
+  await app.waitFor("确认持久化重评估？");
+  await app.press("label:取消持久化重评估");
+  expect(bodies.length).toBe(1);
+  await app.press("label:持久化重评估");
+  const beforeList = listGets;
+  const beforeStats = statsGets;
+  await app.press("label:确认持久化重评估");
+  await app.waitFor("重评估已持久化");
+  expect(bodies).toEqual([
+    { source_report_id: 3, decision_profile: "aggressive", persist: false },
+    { source_report_id: 3, decision_profile: "aggressive", persist: true },
+  ]);
+  await app.press("label:关闭重评估");
+  await app.waitFor("持久化后的信号详情");
+  expect(listGets).toBeGreaterThan(beforeList);
+  expect(statsGets).toBeGreaterThan(beforeStats);
+  expect(outcomeGets).toBeGreaterThan(0);
+});
+
+test("signal actions prevent duplicate outcome submits while busy", async () => {
+  let calls = 0;
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/outcomes/run`]: () => {
+      calls++;
+      return { body: outcomeRunResult, delay: 1500 };
+    },
+  });
+  await app.press("label:运行后验评估");
+  await app.press("label:确认运行后验评估");
+  await expect(app.press("label:确认运行后验评估")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  await app.waitFor("后验评估完成");
+  expect(calls).toBe(1);
+});
+
+test("signal actions hide reassessment without a source report", async () => {
+  const app = await openSignalActions({
+    [`GET ${API}/api/v1/decision-signals?page=1&page_size=12`]: {
+      body: { items: [{ ...decisionSignal, source_report_id: null }], total: 1, page: 1, page_size: 12 },
+    },
+  });
+  await app.waitFor("label:运行后验评估");
+  expect(app.texts().join(" ").includes("重评估现有报告")).toBe(false);
+  expect(app.requests().filter((r) => r.method === "POST").length).toBe(0);
+});
+
+for (const status of [400, 401, 409, 422, 503, 500]) {
+  test(`signal actions outcome HTTP ${status} preserves server error and retries the same request`, async () => {
+    const bodies: unknown[] = [];
+    const app = await openSignalActions({
+      [`POST ${API}/api/v1/decision-signals/outcomes/run`]: (request: { body: string }) => {
+        bodies.push(JSON.parse(request.body));
+        return bodies.length === 1
+          ? { status, body: { error: `fixture_${status}`, message: `后验错误 ${status}` } }
+          : { body: outcomeRunResult };
+      },
+    });
+    await app.press("label:运行后验评估");
+    await app.press("label:确认运行后验评估");
+    await app.waitFor("label:重试后验评估");
+    expect(app.texts().join(" ")).toContain(`后验错误 ${status}`);
+    const guidance: Record<number, string> = { 400: "检查参数", 401: "重新登录", 409: "状态冲突", 422: "参数校验", 503: "服务暂不可用", 500: "手动重试" };
+    expect(app.texts().join(" ")).toContain(guidance[status]);
+    expect(bodies.length).toBe(1);
+    await app.press("label:重试后验评估");
+    await app.waitFor("后验评估完成");
+    expect(bodies).toEqual([{ signal_id: 11 }, { signal_id: 11 }]);
+  });
+}
+
+test("signal actions reassessment error retains preview and retries persistence, never previewing implicitly", async () => {
+  const bodies: unknown[] = [];
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/reassess`]: (request: { body: string }) => {
+      const body = JSON.parse(request.body);
+      bodies.push(body);
+      if (!body.persist) return { body: reassessPreview };
+      if (bodies.length === 2) return { status: 400, body: { error: "guardrail_blocked", message: "风控阻止持久化" } };
+      return { body: { ...reassessPreview, item: decisionSignal, persist_status: "existing" } };
+    },
+  });
+  await app.press("label:重评估现有报告");
+  await app.press("label:预览重评估");
+  await app.waitFor("重评估预览");
+  await app.press("label:持久化重评估");
+  await app.press("label:确认持久化重评估");
+  await app.waitFor("label:重试持久化重评估");
+  expect(app.texts().join(" ")).toContain("风控阻止持久化");
+  await app.press("label:重试持久化重评估");
+  await app.waitFor("重评估已持久化");
+  expect(bodies).toEqual([
+    { source_report_id: 3, decision_profile: "balanced", persist: false },
+    { source_report_id: 3, decision_profile: "balanced", persist: true },
+    { source_report_id: 3, decision_profile: "balanced", persist: true },
+  ]);
+});
+
+for (const status of [400, 401, 409, 422, 503, 500]) {
+  test(`signal actions reassessment preview HTTP ${status} retries without persisting`, async () => {
+    const bodies: unknown[] = [];
+    const app = await openSignalActions({
+      [`POST ${API}/api/v1/decision-signals/reassess`]: (request: { body: string }) => {
+        bodies.push(JSON.parse(request.body));
+        return bodies.length === 1
+          ? { status, body: { error: `preview_${status}`, message: `预览错误 ${status}` } }
+          : { body: reassessPreview };
+      },
+    });
+    await app.press("label:重评估现有报告");
+    await app.press("label:预览重评估");
+    await app.waitFor("label:重试重评估预览");
+    expect(app.texts().join(" ")).toContain(`预览错误 ${status}`);
+    expect(bodies.length).toBe(1);
+    await app.press("label:重试重评估预览");
+    await app.waitFor("重评估预览");
+    expect(bodies).toEqual([
+      { source_report_id: 3, decision_profile: "balanced", persist: false },
+      { source_report_id: 3, decision_profile: "balanced", persist: false },
+    ]);
+  });
+}
+
+test("signal actions close preview without a request and invalidate preview when profile changes", async () => {
+  const bodies: unknown[] = [];
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/reassess`]: (request: { body: string }) => {
+      bodies.push(JSON.parse(request.body));
+      return { body: reassessPreview, delay: 1200 };
+    },
+  });
+  await app.press("label:重评估现有报告");
+  await app.press("label:关闭重评估");
+  expect(bodies.length).toBe(0);
+  await app.press("label:打开信号操作菜单");
+  await app.press("label:重评估现有报告");
+  await app.press("label:预览重评估");
+  await expect(app.press("label:预览重评估")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  await app.waitFor("重评估预览");
+  expect(bodies.length).toBe(1);
+  await app.press("label:重评估画像");
+  await app.press("保守");
+  expect(app.texts().join(" ").includes("持久化重评估")).toBe(false);
+  await app.press("label:预览重评估");
+  await app.waitFor("重评估预览");
+  expect(bodies[1]).toEqual({ source_report_id: 3, decision_profile: "conservative", persist: false });
+});
+
+test("signal actions block persistence for a guardrail-blocked preview", async () => {
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/reassess`]: {
+      body: { ...reassessPreview, blocked_reason: "fixture_guardrail_block" },
+    },
+  });
+  await app.press("label:重评估现有报告");
+  await app.press("label:预览重评估");
+  await app.waitFor("重评估预览");
+  expect(app.texts().join(" ")).toContain("fixture_guardrail_block");
+  expect(app.texts().join(" ").includes("持久化重评估")).toBe(false);
+  expect(app.requests().filter((r) => r.method === "POST").length).toBe(1);
+});
+
+test("signal actions retry failed detail refresh without repeating a successful mutation", async () => {
+  let runs = 0;
+  let details = 0;
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/outcomes/run`]: () => { runs++; return { body: outcomeRunResult }; },
+    [`GET ${API}/api/v1/decision-signals/11`]: () => {
+      details++;
+      return details === 1 ? { status: 503, body: { message: "刷新详情失败" } }
+        : { body: { ...decisionSignal, reason: "详情刷新重试成功" } };
+    },
+  });
+  await app.press("label:运行后验评估");
+  await app.press("label:确认运行后验评估");
+  await app.waitFor("label:重试刷新信号详情");
+  expect(runs).toBe(1);
+  await app.press("label:重试刷新信号详情");
+  await app.waitFor("详情刷新重试成功");
+  expect(runs).toBe(1);
+  expect(details).toBe(2);
+});
+
+test("signal actions recover from network errors with manual retry", async () => {
+  let runs = 0;
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/outcomes/run`]: () => {
+      runs++;
+      return runs === 1 ? { error: "fixture connection reset" } : { body: outcomeRunResult };
+    },
+  });
+  await app.press("label:运行后验评估");
+  await app.press("label:确认运行后验评估");
+  await app.waitFor("label:重试后验评估");
+  expect(runs).toBe(1);
+  await app.press("label:重试后验评估");
+  await app.waitFor("后验评估完成");
+  expect(runs).toBe(2);
+});
+
+test("signal actions review regression uses same-ID persisted item even if detail refresh fails", async () => {
+  let detailGets = 0;
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/outcomes/run`]: { body: outcomeRunResult },
+    [`GET ${API}/api/v1/decision-signals/11`]: () => {
+      detailGets++;
+      return detailGets === 1 ? { body: decisionSignal }
+        : { status: 503, body: { message: "最新详情暂不可用" } };
+    },
+    [`POST ${API}/api/v1/decision-signals/reassess`]: (request: { body: string }) => ({
+      body: JSON.parse(request.body).persist
+        ? { ...reassessPreview, item: { ...decisionSignal, reason: "已保存的新信号依据" }, persist_status: "refreshed" }
+        : reassessPreview,
+    }),
+  });
+  await app.press("label:运行后验评估");
+  await app.press("label:确认运行后验评估");
+  await app.waitFor("后验评估完成");
+  await app.waitUntil(() => detailGets === 1);
+  await app.press("label:打开信号操作菜单");
+  await app.press("label:重评估现有报告");
+  await app.press("label:预览重评估");
+  await app.waitFor("重评估预览");
+  await app.press("label:持久化重评估");
+  await app.press("label:确认持久化重评估");
+  await app.waitFor("重评估已持久化");
+  await app.press("label:关闭重评估");
+  await app.waitFor("label:重试刷新信号详情");
+  await app.waitFor("已保存的新信号依据");
+});
+
+test("signal actions review regression isolates feedback and outcome counts after changing signal identity", async () => {
+  let feedbackGets = 0;
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/outcomes/run`]: { body: outcomeRunResult },
+    [`GET ${API}/api/v1/decision-signals/11/feedback`]: { body: { signal_id: 11, feedback_value: "useful" } },
+    [`POST ${API}/api/v1/decision-signals/reassess`]: (request: { body: string }) => ({
+      body: JSON.parse(request.body).persist
+        ? { ...reassessPreview, item: { ...decisionSignal, id: 12 }, persist_status: "created" }
+        : reassessPreview,
+    }),
+    [`GET ${API}/api/v1/decision-signals/12`]: { body: { ...decisionSignal, id: 12 } },
+    [`GET ${API}/api/v1/decision-signals/outcomes?signal_id=12&page_size=50`]: { body: { items: [], total: 0, page: 1, page_size: 50 } },
+    [`GET ${API}/api/v1/decision-signals/12/feedback`]: () => {
+      feedbackGets++;
+      return feedbackGets === 1 ? { status: 503, body: { message: "新信号反馈暂不可用" } }
+        : { body: { signal_id: 12, feedback_value: null } };
+    },
+  });
+  await app.press("label:运行后验评估");
+  await app.press("label:确认运行后验评估");
+  await app.waitFor("后验评估完成");
+  await app.press("label:打开信号操作菜单");
+  await app.press("label:重评估现有报告");
+  await app.press("label:预览重评估");
+  await app.waitFor("重评估预览");
+  await app.press("label:持久化重评估");
+  await app.press("label:确认持久化重评估");
+  await app.waitFor("重评估已持久化");
+  await app.press("label:关闭重评估");
+  expect(app.texts().join(" ").includes("你标记了：有用")).toBe(false);
+  expect(app.shows("label:后验执行结果")).toBe(false);
+  await app.press("label:重试信号反馈");
+  await app.waitFor("尚未反馈");
+  expect(feedbackGets).toBe(2);
+});
+
+test("signal actions review regression long preview scrolls without hiding confirmation controls", async () => {
+  const app = await openSignalActions({
+    [`POST ${API}/api/v1/decision-signals/reassess`]: { body: {
+      ...reassessPreview,
+      preview: { ...reassessPreview.preview, reason: "这是已保存报告中的长篇分析摘要。".repeat(160) },
+      warnings: Array.from({ length: 15 }, (_, i) => ({ message: `风险警告 ${i + 1}：需要核对现有报告与当前市场的时效差异。` })),
+    } },
+  }, { width: 960, height: 640 });
+  await app.press("label:重评估现有报告");
+  await app.press("label:预览重评估");
+  await app.waitFor("重评估预览");
+  await app.scroll("label:重评估预览滚动区", 10000);
+  const warning = app.layout("风险警告 15：需要核对现有报告与当前市场的时效差异。");
+  expect(warning?.clipped).toBe(false);
+  const persist = app.layout("label:持久化重评估");
+  expect(persist?.clipped).toBe(false);
+  expect((persist?.y ?? 999) + (persist?.height ?? 999) <= 640).toBe(true);
+  await app.press("label:持久化重评估");
+  await app.waitFor("确认持久化重评估？");
+});
+
+test("signal actions review regression serializes a pending status change against other operations", async () => {
+  let patches = 0;
+  const app = await openSignalActions({
+    [`PATCH ${API}/api/v1/decision-signals/11/status`]: () => {
+      patches++;
+      return { body: { ...decisionSignal, status: "closed" }, delay: 2500 };
+    },
+  });
+  await app.keyboard.press("escape");
+  await app.press("label:标记已结束");
+  await app.press("label:确认标记状态");
+  await app.keyboard.press("escape");
+  expect(app.shows("确认更新信号状态？")).toBe(true);
+  await expect(app.press("label:取消状态更新")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  await app.waitFor("已标记已结束");
+  expect(patches).toBe(1);
+  expect(app.requests().filter((r) => r.method === "POST").length).toBe(0);
+});
+
 test("deletes an alert rule after confirmation", async () => {
   let deleted = false;
   const app = await open("./App.tsx", {

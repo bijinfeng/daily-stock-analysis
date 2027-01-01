@@ -26,6 +26,8 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuItem,
   Field,
   FieldError,
   FieldLabel,
@@ -41,16 +43,24 @@ import {
 } from "nsh-ui";
 import { Button, Input, Select, Textarea } from "../components/ui";
 import {
+  ApiError,
   createDecisionSignal,
   errorMessage,
+  fetchDecisionSignal,
   fetchDecisionSignals,
   fetchOutcomeStats,
   fetchSignalFeedback,
   fetchSignalOutcomes,
   isServiceUnavailable,
   putSignalFeedback,
+  reassessDecisionSignal,
+  runDecisionSignalOutcomes,
   updateDecisionSignalStatus,
+  type DecisionProfile,
   type DecisionSignal,
+  type OutcomeRunResult,
+  type ReassessInput,
+  type ReassessResponse,
   type Page,
   type SignalFeedback,
   type SignalOutcome,
@@ -558,28 +568,177 @@ function OutcomeRow(props: { outcome: SignalOutcome }) {
   );
 }
 
+const REASSESS_PROFILES: SelectItem[] = [
+  { value: "conservative", title: "保守" },
+  { value: "balanced", title: "均衡" },
+  { value: "aggressive", title: "激进" },
+];
+
+function isDecisionProfile(value: string | null | undefined): value is DecisionProfile {
+  return value === "conservative" || value === "balanced" || value === "aggressive";
+}
+
+function actionError(error: unknown): Error {
+  const guidance: Record<number, string> = {
+    400: "请检查参数或风控限制后重试。",
+    401: "登录已失效，请重新登录后重试。",
+    409: "状态冲突，请刷新并核对后重试。",
+    422: "参数校验失败，请检查输入后重试。",
+    503: "服务暂不可用，请稍后重试。",
+  };
+  return new Error(`${errorMessage(error)} · ${error instanceof ApiError
+    ? guidance[error.status] ?? "请求失败，可手动重试。"
+    : "请求失败，可手动重试。"}`);
+}
+
+function warningText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && "message" in value && typeof value.message === "string") return value.message;
+  return JSON.stringify(value) ?? "未知警告";
+}
+
 function SignalDetailSheet(props: {
   signal: DecisionSignal | null;
   onClose: () => void;
-  onChanged: () => void;
+  onChanged: (item?: DecisionSignal) => void;
 }) {
   const outcomesTick = signal(0);
-  const feedbackTick = signal(0);
+  const detailTick = signal(0);
+  const runOpen = signal(false);
+  const runBusy = signal(false);
+  const runError = signal<Error | null>(null);
+  const runResult = signal<OutcomeRunResult | null>(null);
+  const reassessOpen = signal(false);
+  const profile = signal<string>("balanced");
+  const reassessBusy = signal(false);
+  const reassessError = signal<Error | null>(null);
+  const reassessment = signal<ReassessResponse | null>(null);
+  const previewInput = signal<ReassessInput | null>(null);
+  const persistOpen = signal(false);
+  const persistError = signal<Error | null>(null);
+  const persisted = signal(false);
   const saving = signal(false);
+  const actionBusy = () => runBusy() || reassessBusy() || saving();
+  const feedbackTick = signal(0);
   const pending = signal<{ status: string; label: string } | null>(null);
   const feedbackBusy = signal(false);
 
   const activeId = () => props.signal?.id ?? 0;
+  // Refresh errors are separate from mutation errors: retrying a failed GET must
+  // never resend a mutation that the server already completed.
+  const detail = resource(
+    () => `${activeId()}|${detailTick()}`,
+    async (_key, { signal: abort }) => detailTick() > 0 && activeId() > 0
+      ? fetchDecisionSignal(activeId(), abort) : null,
+  );
+  const current = () => detail()?.id === activeId() ? detail() : props.signal;
+  const sourceReportId = () => current()?.source_report_id ?? 0;
+  const canReassess = () => Number.isSafeInteger(sourceReportId()) && sourceReportId() > 0;
+  const refreshAfterAction = (item?: DecisionSignal) => {
+    if (item) {
+      // The POST response is newer than any cached GET, even for the same ID.
+      detail.mutate(item);
+      if (item.id !== activeId()) runResult.set(null);
+    }
+    props.onChanged(item);
+    detailTick.set(detailTick() + 1);
+    outcomesTick.set(outcomesTick() + 1);
+  };
+  const closeDetail = () => {
+    if (actionBusy()) return;
+    runOpen.set(false);
+    reassessOpen.set(false);
+    persistOpen.set(false);
+    runResult.set(null);
+    props.onClose();
+  };
+  const runOutcomes = async () => {
+    if (actionBusy()) return;
+    if (!Number.isSafeInteger(activeId()) || activeId() <= 0) {
+      runError.set(new Error("请选择有效的信号。"));
+      return;
+    }
+    runBusy.set(true);
+    runError.set(null);
+    try {
+      const result = await runDecisionSignalOutcomes(activeId());
+      runResult.set(result);
+      runOpen.set(false);
+      toast("后验评估完成", { kind: "success" });
+      refreshAfterAction();
+    } catch (err) {
+      runError.set(actionError(err));
+    } finally {
+      runBusy.set(false);
+    }
+  };
+  const openReassess = () => {
+    if (!canReassess() || actionBusy()) return;
+    profile.set(isDecisionProfile(current()?.decision_profile) ? current()!.decision_profile! : "balanced");
+    reassessment.set(null);
+    previewInput.set(null);
+    reassessError.set(null);
+    persistError.set(null);
+    persisted.set(false);
+    reassessOpen.set(true);
+  };
+  const previewReassess = async () => {
+    if (actionBusy()) return;
+    if (!canReassess() || !isDecisionProfile(profile())) {
+      reassessError.set(new Error("需要有效的来源报告和保守、均衡或激进画像。"));
+      return;
+    }
+    const input: ReassessInput = {
+      source_report_id: sourceReportId(), decision_profile: profile() as DecisionProfile, persist: false,
+    };
+    reassessBusy.set(true);
+    reassessError.set(null);
+    reassessment.set(null);
+    previewInput.set(null);
+    persisted.set(false);
+    try {
+      const result = await reassessDecisionSignal(input);
+      previewInput.set(input);
+      reassessment.set(result);
+    } catch (err) {
+      reassessError.set(actionError(err));
+    } finally {
+      reassessBusy.set(false);
+    }
+  };
+  const persistReassess = async () => {
+    const input = previewInput();
+    if (actionBusy() || !input || !reassessment()?.preview || reassessment()?.blocked_reason || persisted()) return;
+    reassessBusy.set(true);
+    persistError.set(null);
+    try {
+      const result = await reassessDecisionSignal({ ...input, persist: true });
+      reassessment.set(result);
+      persisted.set(true);
+      persistOpen.set(false);
+      toast("重评估已持久化", { kind: "success" });
+      refreshAfterAction(result.item ?? undefined);
+    } catch (err) {
+      persistError.set(actionError(err));
+    } finally {
+      reassessBusy.set(false);
+    }
+  };
   const outcomes = resource(
     () => `${activeId()}|${outcomesTick()}`,
-    async (_key, { signal: abort }) =>
-      activeId() > 0 ? fetchSignalOutcomes({ signal_id: activeId(), page_size: 50 }, abort) : null,
+    async (_key, { signal: abort }) => {
+      const id = activeId();
+      return id > 0 ? { ...await fetchSignalOutcomes({ signal_id: id, page_size: 50 }, abort), signalId: id } : null;
+    },
   );
+  const activeOutcomes = () => outcomes()?.signalId === activeId() ? outcomes() : null;
   const feedback = resource(
     () => `${activeId()}|${feedbackTick()}`,
     async (_key, { signal: abort }) =>
       activeId() > 0 ? fetchSignalFeedback(activeId(), abort) : null,
   );
+
+  const activeFeedback = () => feedback()?.signal_id === activeId() ? feedback() : null;
 
   const submitFeedback = async (value: "useful" | "not_useful") => {
     if (feedbackBusy()) return;
@@ -597,7 +756,7 @@ function SignalDetailSheet(props: {
 
   const changeStatus = async () => {
     const next = pending();
-    if (!next || saving()) return;
+    if (!next || actionBusy()) return;
     saving.set(true);
     try {
       await updateDecisionSignalStatus(activeId(), next.status);
@@ -614,36 +773,48 @@ function SignalDetailSheet(props: {
 
   return (
     <>
-      <Sheet open={props.signal !== null} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
+      <Sheet open={props.signal !== null} onOpenChange={({ open }) => { if (!open) closeDetail(); }}>
         <SheetContent side="right" class="sm:max-w-[560px] p-0" accessibilityLabel="决策信号详情">
           <If when={props.signal}>
             <SheetHeader class="border-b border-border p-4 pr-12">
               <SheetTitle class="min-w-0">
                 <Text class="line-clamp-2 text-base font-semibold text-foreground">
-                  {props.signal?.stock_name || props.signal?.stock_code}
+                  {current()?.stock_name || current()?.stock_code}
                 </Text>
               </SheetTitle>
               <View class="flex-row flex-wrap items-center gap-2">
-                <Badge variant={actionTone(props.signal?.action ?? "watch")} class={actionClass(props.signal?.action ?? "")}>
-                  {actionLabel(props.signal?.action, props.signal?.action_label)}
+                <Badge variant={actionTone(current()?.action ?? "watch")} class={actionClass(current()?.action ?? "")}>
+                  {actionLabel(current()?.action, current()?.action_label)}
                 </Badge>
-                <Badge variant={STATUS_TONE[props.signal?.status ?? "active"] ?? "secondary"}>
-                  {signalStatusLabel(props.signal?.status ?? "")}
+                <Badge variant={STATUS_TONE[current()?.status ?? "active"] ?? "secondary"}>
+                  {signalStatusLabel(current()?.status ?? "")}
                 </Badge>
               </View>
               <SheetDescription>
-                {props.signal?.stock_code} · {MARKET_LABEL[props.signal?.market ?? ""] ?? props.signal?.market} ·
-                画像 {PROFILE_LABEL[props.signal?.decision_profile ?? "unknown"] ?? "未知"} · 创建于{" "}
-                {fmtDateTime(props.signal?.created_at)}
+                {current()?.stock_code} · {MARKET_LABEL[current()?.market ?? ""] ?? current()?.market} ·
+                画像 {PROFILE_LABEL[current()?.decision_profile ?? "unknown"] ?? "未知"} · 创建于{" "}
+                {fmtDateTime(current()?.created_at)}
               </SheetDescription>
             </SheetHeader>
 
             <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4">
+              <If when={detail.error()}>
+                <ErrorAlert title="操作已完成，详情刷新失败" error={detail.error()}
+                  onRetry={() => detailTick.set(detailTick() + 1)} retryLabel="重试刷新信号详情" />
+              </If>
+              <If when={runResult()}>
+                <View class="gap-1" accessibilityLabel="后验执行结果">
+                  <Text class="text-sm font-medium text-foreground">后验评估完成</Text>
+                  <Text class="text-xs text-muted-foreground">
+                    评估 {runResult()?.evaluated} · 新建 {runResult()?.created} · 更新 {runResult()?.updated} · 跳过 {runResult()?.skipped}
+                  </Text>
+                </View>
+              </If>
               <View class="flex-row flex-wrap gap-3">
-                <MetricCell label="评分" value={fmtScore(props.signal?.score ?? null)} />
-                <MetricCell label="置信度" value={fmtConfidence(props.signal?.confidence ?? null)} />
-                <MetricCell label="周期" value={horizonLabel(props.signal?.horizon ?? null)} />
-                <MetricCell label="计划质量" value={planQualityLabel(props.signal?.plan_quality)} />
+                <MetricCell label="评分" value={fmtScore(current()?.score ?? null)} />
+                <MetricCell label="置信度" value={fmtConfidence(current()?.confidence ?? null)} />
+                <MetricCell label="周期" value={horizonLabel(current()?.horizon ?? null)} />
+                <MetricCell label="计划质量" value={planQualityLabel(current()?.plan_quality)} />
               </View>
 
               <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
@@ -651,27 +822,27 @@ function SignalDetailSheet(props: {
                 <View class="gap-0.5">
                   <Text class="text-xs text-muted-foreground">入场区间</Text>
                   <Text accessibilityLabel="信号详情入场区间" class="font-mono text-sm font-semibold tabular-nums text-foreground">
-                    {entryRange(props.signal ?? ({} as DecisionSignal))}
+                    {entryRange(current() ?? ({} as DecisionSignal))}
                   </Text>
                 </View>
                 <View class="flex-row flex-wrap gap-3">
-                  <MetricCell label="止损" value={fmtPrice(props.signal?.stop_loss ?? null)} tone="destructive" />
-                  <MetricCell label="目标价" value={fmtPrice(props.signal?.target_price ?? null)} tone="success" />
+                  <MetricCell label="止损" value={fmtPrice(current()?.stop_loss ?? null)} tone="destructive" />
+                  <MetricCell label="目标价" value={fmtPrice(current()?.target_price ?? null)} tone="success" />
                 </View>
               </View>
 
               <View class="gap-2">
-                <TextBlock label="依据" value={props.signal?.reason} />
-                <TextBlock label="催化剂" value={props.signal?.catalyst_summary} />
-                <TextBlock label="观察条件" value={props.signal?.watch_conditions} />
-                <TextBlock label="风险" value={props.signal?.risk_summary} />
-                <TextBlock label="失效条件" value={props.signal?.invalidation} />
+                <TextBlock label="依据" value={current()?.reason} />
+                <TextBlock label="催化剂" value={current()?.catalyst_summary} />
+                <TextBlock label="观察条件" value={current()?.watch_conditions} />
+                <TextBlock label="风险" value={current()?.risk_summary} />
+                <TextBlock label="失效条件" value={current()?.invalidation} />
               </View>
 
               <View class="gap-2">
                 <SectionHeading
                   title="后验结果"
-                  meta={`${outcomes()?.total ?? 0} 条`}
+                  meta={`${activeOutcomes()?.total ?? 0} 条`}
                   action={
                     <Button
                       variant="ghost"
@@ -691,14 +862,14 @@ function SignalDetailSheet(props: {
                     onRetry={() => outcomesTick.set(outcomesTick() + 1)}
                   />
                 </If>
-                <If when={outcomes.loading() && !outcomes()}>
+                <If when={outcomes.loading() && !activeOutcomes()}>
                   <LoadingCard rows={2} label="正在加载后验结果" />
                 </If>
-                <If when={outcomes() && !outcomes.error()}>
-                  <If when={(outcomes()?.items ?? []).length === 0}>
+                <If when={activeOutcomes() && !outcomes.error()}>
+                  <If when={(activeOutcomes()?.items ?? []).length === 0}>
                     <Text class="text-sm text-muted-foreground">尚无后验评估；在评估窗口结束后运行后验任务生成。</Text>
                   </If>
-                  <Each of={outcomes()?.items ?? []} key={(item) => item.id}>
+                  <Each of={activeOutcomes()?.items ?? []} key={(item) => item.id}>
                     {(item) => <OutcomeRow outcome={item()} />}
                   </Each>
                 </If>
@@ -706,16 +877,20 @@ function SignalDetailSheet(props: {
 
               <View class="gap-2">
                 <SectionHeading title="信号反馈" meta="用于后续策略校准" />
+                <If when={feedback.error()}>
+                  <ErrorAlert title="无法加载信号反馈" error={feedback.error()}
+                    onRetry={() => feedbackTick.set(feedbackTick() + 1)} retryLabel="重试信号反馈" />
+                </If>
                 <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-md) border border-border bg-card p-3">
                   <View class="min-w-0 flex-1 gap-0.5">
-                    <Text class="text-sm text-foreground">{feedbackLabel(feedback() ?? null)}</Text>
-                    <If when={feedback()?.reason_code}>
-                      <Text class="text-xs text-muted-foreground">{feedback()?.reason_code}</Text>
+                    <Text class="text-sm text-foreground">{feedback.error() ? "反馈未加载" : feedback.loading() && !activeFeedback() ? "正在加载反馈" : feedbackLabel(activeFeedback() ?? null)}</Text>
+                    <If when={activeFeedback()?.reason_code}>
+                      <Text class="text-xs text-muted-foreground">{activeFeedback()?.reason_code}</Text>
                     </If>
                   </View>
                   <View class="flex-row gap-2">
                     <Button
-                      variant={feedback()?.feedback_value === "useful" ? "default" : "outline"}
+                      variant={activeFeedback()?.feedback_value === "useful" ? "default" : "outline"}
                       size="sm"
                       loading={feedbackBusy()}
                       onPress={() => submitFeedback("useful")}
@@ -725,7 +900,7 @@ function SignalDetailSheet(props: {
                       <Text class="text-sm text-current">有用</Text>
                     </Button>
                     <Button
-                      variant={feedback()?.feedback_value === "not_useful" ? "default" : "outline"}
+                      variant={activeFeedback()?.feedback_value === "not_useful" ? "default" : "outline"}
                       size="sm"
                       loading={feedbackBusy()}
                       onPress={() => submitFeedback("not_useful")}
@@ -740,13 +915,30 @@ function SignalDetailSheet(props: {
             </Scroll>
 
             <SheetFooter class="flex-row flex-wrap items-center justify-end gap-2 border-t border-border p-4">
-              <If when={props.signal?.status === "active"}>
+              <DropdownMenu trigger={
+                <Button variant="outline" size="sm" disabled={actionBusy()} accessibilityLabel="打开信号操作菜单">
+                  <Text class="text-sm text-current">操作</Text>
+                </Button>
+              }>
+                <DropdownMenuItem accessibilityLabel="运行后验评估" onSelect={() => {
+                  runError.set(null); runOpen.set(true);
+                }}>
+                  <Text class="text-sm text-current">运行后验评估</Text>
+                </DropdownMenuItem>
+                <If when={canReassess()}>
+                  <DropdownMenuItem accessibilityLabel="重评估现有报告" onSelect={openReassess}>
+                    <Text class="text-sm text-current">重评估现有报告</Text>
+                  </DropdownMenuItem>
+                </If>
+              </DropdownMenu>
+              <If when={current()?.status === "active"}>
                 <Each of={STATUS_ACTIONS} key={(item) => item.status}>
                   {(item) => (
                     <Button
                       variant="outline"
                       size="sm"
                       onPress={() => pending.set({ status: item().status, label: item().label })}
+                      disabled={actionBusy()}
                       accessibilityLabel={item().label}
                     >
                       <Text class="text-sm text-current">{item().label}</Text>
@@ -754,12 +946,12 @@ function SignalDetailSheet(props: {
                   )}
                 </Each>
               </If>
-              <If when={TERMINAL_STATUSES.includes(props.signal?.status ?? "")}>
+              <If when={TERMINAL_STATUSES.includes(current()?.status ?? "")}>
                 <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
-                  当前为{signalStatusLabel(props.signal?.status ?? "")}状态，属于终态，不可重新激活。
+                  当前为{signalStatusLabel(current()?.status ?? "")}状态，属于终态，不可重新激活。
                 </Text>
               </If>
-              <Button size="sm" onPress={props.onClose}>
+              <Button size="sm" onPress={closeDetail} disabled={actionBusy()}>
                 <Text class="text-sm text-current">关闭</Text>
               </Button>
             </SheetFooter>
@@ -767,24 +959,133 @@ function SignalDetailSheet(props: {
         </SheetContent>
       </Sheet>
 
+      <AlertDialog open={runOpen()} onOpenChange={({ open, reason }) => {
+        if (!open && reason !== "select" && !runBusy()) runOpen.set(false);
+      }}>
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认运行后验评估？</AlertDialogTitle>
+            <AlertDialogDescription>
+              仅评估当前信号（{activeId()}），使用默认评估周期；已有结果不会强制重算。不涉及交易执行。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <If when={runError()}>
+            <ErrorAlert title="后验评估失败" error={runError()} onRetry={runOutcomes} retryLabel="重试后验评估" />
+          </If>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={runBusy()} accessibilityLabel="取消后验评估">
+              <Text class="text-sm text-current">取消</Text>
+            </AlertDialogCancel>
+            <AlertDialogAction onPress={runOutcomes} loading={runBusy()} disabled={runBusy()} accessibilityLabel="确认运行后验评估">
+              <Text class="text-sm text-current">运行评估</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <Dialog open={reassessOpen()} onOpenChange={({ open }) => {
+        if (!open && !reassessBusy()) { reassessOpen.set(false); persistOpen.set(false); }
+      }}>
+        <DialogContent class="max-w-[425px]">
+          <DialogHeader>
+            <DialogTitle>重评估现有报告</DialogTitle>
+            <DialogDescription>
+              基于已保存的现有报告（{sourceReportId()}）快照应用所选画像，不重新抓取数据或调用模型分析。预览不会保存信号。
+            </DialogDescription>
+          </DialogHeader>
+          <Scroll class="min-h-0 shrink" contentClass="gap-3" accessibilityLabel="重评估预览滚动区">
+            <Field>
+              <FieldLabel>决策画像</FieldLabel>
+              <Select items={REASSESS_PROFILES} value={profile()} disabled={reassessBusy() || persisted()} accessibilityLabel="重评估画像"
+                onChange={({ value }) => {
+                  profile.set(value ?? ""); reassessment.set(null); previewInput.set(null);
+                  reassessError.set(null); persistError.set(null);
+                }} />
+            </Field>
+            <If when={reassessError()}>
+              <ErrorAlert title="重评估预览失败" error={reassessError()} onRetry={previewReassess} retryLabel="重试重评估预览" />
+            </If>
+            <If when={reassessment()}>
+              <View class="gap-2">
+                <Text class="text-sm font-medium text-foreground">{persisted() ? "重评估已持久化" : "重评估预览"}</Text>
+                <If when={reassessment()?.preview}>
+                  <Text class="text-sm text-foreground">
+                    操作 {actionLabel(String(reassessment()?.preview?.action ?? "watch"))} · 评分 {String(reassessment()?.preview?.score ?? "—")}
+                  </Text>
+                  <Text class="text-xs text-muted-foreground">{String(reassessment()?.preview?.reason ?? "无补充依据")}</Text>
+                </If>
+                <Each of={reassessment()?.warnings ?? []}>{(warning) => (
+                  <Text class="text-xs text-warning">{warningText(warning())}</Text>
+                )}</Each>
+                <If when={reassessment()?.blocked_reason}>
+                  <Text class="text-sm text-destructive">风控阻止持久化：{reassessment()?.blocked_reason}</Text>
+                </If>
+                <If when={persisted()}>
+                  <Text class="text-xs text-muted-foreground">保存状态：{reassessment()?.persist_status ?? "已保存"}</Text>
+                </If>
+              </View>
+            </If>
+          </Scroll>
+          <DialogFooter>
+            <Button variant="outline" size="sm" disabled={reassessBusy()} accessibilityLabel="关闭重评估" onPress={() => reassessOpen.set(false)}>
+              <Text class="text-sm text-current">关闭</Text>
+            </Button>
+            <If when={!persisted()}>
+              <Button size="sm" variant="outline" loading={reassessBusy() && !persistOpen()} disabled={reassessBusy()} accessibilityLabel="预览重评估" onPress={previewReassess}>
+                <Text class="text-sm text-current">预览</Text>
+              </Button>
+              <If when={reassessment()?.preview && !reassessment()?.blocked_reason}>
+                <Button size="sm" disabled={reassessBusy()} accessibilityLabel="持久化重评估" onPress={() => { persistError.set(null); persistOpen.set(true); }}>
+                  <Text class="text-sm text-current">持久化重评估</Text>
+                </Button>
+              </If>
+            </If>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={persistOpen()} onOpenChange={({ open, reason }) => {
+        if (!open && reason !== "select" && !reassessBusy()) persistOpen.set(false);
+      }}>
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认持久化重评估？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将现有报告 {previewInput()?.source_report_id} 的{PROFILE_LABEL[previewInput()?.decision_profile ?? ""]}画像重评估写入信号，可能创建或刷新已有信号；不是重新抓取或重新分析。取消不会保存。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <If when={persistError()}>
+            <ErrorAlert title="重评估持久化失败" error={persistError()} onRetry={persistReassess} retryLabel="重试持久化重评估" />
+          </If>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={reassessBusy()} accessibilityLabel="取消持久化重评估">
+              <Text class="text-sm text-current">取消</Text>
+            </AlertDialogCancel>
+            <AlertDialogAction loading={reassessBusy()} disabled={reassessBusy()} accessibilityLabel="确认持久化重评估" onPress={persistReassess}>
+              <Text class="text-sm text-current">确认保存</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <AlertDialog
         open={pending() !== null}
         onOpenChange={({ open, reason }) => {
-          // A select action keeps the dialog open while the request runs;
-          // cancel and Escape close it immediately.
-          if (!open && reason !== "select") pending.set(null);
+          // Once sent, keep the status mutation serialized with other actions.
+          // Idle confirmations can still be canceled without sending a PATCH.
+          if (!open && reason !== "select" && !saving()) pending.set(null);
         }}
       >
         <AlertDialogContent size="sm">
           <AlertDialogHeader>
             <AlertDialogTitle>确认更新信号状态？</AlertDialogTitle>
             <AlertDialogDescription>
-              将把「{props.signal?.stock_name || props.signal?.stock_code}」的信号状态改为「
+              将把「{current()?.stock_name || current()?.stock_code}」的信号状态改为「
               {pending()?.label}」，该操作不可撤销，可在列表中按状态筛选查看。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel accessibilityLabel="取消状态更新">
+            <AlertDialogCancel disabled={saving()} accessibilityLabel="取消状态更新">
               <Text class="text-sm text-current">取消</Text>
             </AlertDialogCancel>
             <AlertDialogAction accessibilityLabel="确认标记状态" onPress={changeStatus} loading={saving()}>
@@ -1107,7 +1408,12 @@ export function SignalsPage() {
         </If>
       </If>
 
-      <SignalDetailSheet signal={selected()} onClose={() => selected.set(null)} onChanged={refresh} />
+      <If when={selected()}>
+        <SignalDetailSheet signal={selected()} onClose={() => selected.set(null)} onChanged={(item) => {
+          if (item) selected.set(item);
+          refresh();
+        }} />
+      </If>
       <If when={createOpen()}>
         <CreateSignalDialog onClose={() => createOpen.set(false)} onCreated={refresh} />
       </If>

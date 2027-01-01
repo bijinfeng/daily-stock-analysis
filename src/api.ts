@@ -1011,6 +1011,40 @@ export interface SignalOutcome {
   plan_quality: string | null;
 }
 
+export interface OutcomeRunResult {
+  items: SignalOutcome[];
+  evaluated: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  engine_version: string;
+}
+
+export type DecisionProfile = "conservative" | "balanced" | "aggressive";
+
+export interface ReassessInput {
+  source_report_id: number;
+  decision_profile: DecisionProfile;
+  persist: boolean;
+}
+
+export interface ReassessResponse {
+  preview: Record<string, unknown> | null;
+  item: DecisionSignal | null;
+  created: boolean;
+  persist_status: string | null;
+  warnings: unknown[];
+  blocked_reason: string | null;
+}
+
+export function runDecisionSignalOutcomes(signalId: number): Promise<OutcomeRunResult> {
+  return postJson<OutcomeRunResult>("/api/v1/decision-signals/outcomes/run", { signal_id: signalId });
+}
+
+export function reassessDecisionSignal(input: ReassessInput): Promise<ReassessResponse> {
+  return postJson<ReassessResponse>("/api/v1/decision-signals/reassess", input);
+}
+
 export interface SignalFeedback {
   signal_id: number;
   feedback_value: string | null;
