@@ -67,7 +67,7 @@ Source anchors at baseline: crates/dsa-service-jobs/src/lib.rs:78-213; crates/ds
 - [x] Write durable regressions exercising real SQLite and actual handlers/common runner: analysis and market-review timeout, cancellation, business error, panic, insert/running/completed/failed write rejection, restart and status/list/flow/SSE agreement. Use short controllable execution without real provider/network calls; do not add test-only methods to production classes.
 - [x] Run focused tests and record failures (running vs terminal / false completed / stale read) before durable production edits. Controller read the original red logs, including zero-row write/insert, adapter gating and interrupted token regressions.
 - [x] Implement outer durable finalization with checked writes and shared reconciliation; guarantee request cancellation cannot strand acknowledged work. Preserve completed side effects; never claim durability when storage rejects a terminal write. Recovery covers current process-owned analysis/market_review jobs and never automatically executes them.
-- [x] Run jobs/analysis/storage/portfolio tests green; existing normal completion, active duplicate and terminal resubmission tests must stay green. Controller final post-review-fix scoped run: 130 passed; full workspace: 609 passed.
+- [x] Run jobs/analysis/storage/portfolio tests green; existing normal completion, active duplicate and terminal resubmission tests must stay green. Controller final post-review-fix scoped run: 130 passed; full workspace: 630 passed after integration with origin/main ad90216 (609 before integration).
 - [x] Review the diff against the requested scope. Record TDD evidence and limitations in docs/reports/2027-01-01-jobs-terminal-state-consistency.md. Self/scope review done; independent whole-branch gate tracked below.
 
 ### Task 2: Independent review, verification and gated delivery
@@ -75,7 +75,7 @@ Source anchors at baseline: crates/dsa-service-jobs/src/lib.rs:78-213; crates/ds
 **Files:** entire Task 1 diff, report and plan.
 
 - [x] Independent whole-branch review, six-finding scoped re-review and focused result-guard re-review completed. All actionable Important findings addressed with assertion-red regressions; final focused review found no new Important regression.
-- [x] Run cargo test --workspace (609 passed), scoped jobs/analysis/storage/portfolio (130 passed), composed server/portfolio (1), exact server CI command (43), xtask (2), scoped formatting of six changed Rust source files, git diff --check. All exit 0. UI: nsh check passed; nsh test 398/398. Workspace-wide rustfmt still reports pre-existing drift in unchanged files, explicitly recorded in the report.
+- [x] Run cargo test --workspace (630 passed after merging current main ad90216), scoped jobs/analysis/storage/portfolio (130 passed), composed server/portfolio (1), exact server CI command (43), xtask (2), scoped formatting of six changed Rust source files, git diff --check. All exit 0. UI: nsh check passed; nsh test 398/398. Workspace-wide rustfmt still reports pre-existing drift in unchanged files, explicitly recorded in the report.
 - [ ] Commit with Co-Authored-By: Claude Code <noreply@anthropic.com>; push fix/jobs-terminal-state-consistency and open PR to main, with required generated-by footer.
 - [ ] Wait for current-head Rust/UI CI to succeed and CLEAN/mergeable. Ordinary merge via GitHub only, never override. If blocked, report exact blocker.
 - [ ] Report state machine, red/green, actual commands/results, commits/PR/merge SHA and untested limitations to lead.

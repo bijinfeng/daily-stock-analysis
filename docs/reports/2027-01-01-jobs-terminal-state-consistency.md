@@ -4,6 +4,7 @@
 
 - 分支：`fix/jobs-terminal-state-consistency`。
 - 在独立 worktree 中，从 fetch 后的 `origin/main` 开始；基线 `b0a21a114a9d8c4cbdd350c9897c9dd8892b076e`。
+- 交付前 main 已推进到 `ad90216feff9684bd5428189723033231686d0a1`；以普通 merge 合入，无冲突。该上游改动新增市场 freshness 迁移，本任务相对 main 仍不新增 schema。合并后的完整 Rust 验证重新执行。
 - 只修复现有单进程协作式 jobs/analysis/market-review/portfolio 执行模型，不增加分布式队列、租约、状态枚举或 schema。
 
 ## 实际状态机与映射
@@ -87,13 +88,13 @@ running/cancelled -> 原值
 
 ## 控制线程独立验证
 
-所有命令均退出 0，以下 scoped 和独立 CI 命令之间存在测试重叠，不相加为独立用例总数。
+所有命令均退出 0，以下 scoped 和独立 CI 命令之间存在测试重叠，不相加为独立用例总数。Rust 命令及 scoped rustfmt 在合入最新 main 后重新执行；本地 UI 命令在合入前执行，合入后的当前 head UI 仍由远程 CI 再验证。
 
 | 命令 | 结果 |
 | --- | --- |
 | `cargo test -p dsa-service-jobs -p dsa-service-analysis-api -p dsa-service-storage -p dsa-service-portfolio-api -p analysis-core -p portfolio-core` | 130 passed，0 failure lines |
 | `cargo test -p dsa-server --test portfolio_analysis_job` | 1 passed |
-| `cargo test --workspace` | 609 passed，0 failed |
+| `cargo test --workspace` | 630 passed，0 failed（合入最新 main 后；合入前 609） |
 | `cargo test --manifest-path server/Cargo.toml` | 43 passed |
 | `cargo test --manifest-path xtask/Cargo.toml` | 2 passed |
 | `rustfmt --edition 2024 --config skip_children=true --check`，传入六个变更 Rust 源文件 | 通过 |
