@@ -237,7 +237,13 @@ pub async fn market_context_for(
     rule: &alert_core::service::AlertRule,
 ) -> TestContext {
     if rule.target_scope != "single_symbol" {
-        return TestContext::default();
+        return TestContext {
+            evaluation_error: Some(format!(
+                "target scope '{}' data source is unavailable for dry-run",
+                rule.target_scope
+            )),
+            ..Default::default()
+        };
     }
     let Some(registry) = registry else {
         return TestContext {
@@ -517,6 +523,41 @@ mod tests {
         let (_, notifications) =
             request(state, "GET", "/api/v1/alerts/notifications", None).await;
         assert_eq!(notifications["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn non_single_dry_run_is_explicitly_unavailable_without_history() {
+        let state = state(true);
+        let (_, created) = request(
+            state.clone(),
+            "POST",
+            "/api/v1/alerts/rules",
+            Some(json!({
+                "name": "Watchlist breakout",
+                "target_scope": "watchlist",
+                "target": "default",
+                "alert_type": "price_cross",
+                "parameters": {"direction": "above", "price": 1800}
+            })),
+        )
+        .await;
+        let id = created["id"].as_i64().unwrap();
+        let (status, response) = request(
+            state.clone(),
+            "POST",
+            &format!("/api/v1/alerts/rules/{id}/test"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["status"], "evaluation_error");
+        assert_eq!(response["failed_count"], 1);
+        assert!(response["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("target scope"));
+        let (_, triggers) = request(state, "GET", "/api/v1/alerts/triggers", None).await;
+        assert_eq!(triggers["total"], 0);
     }
 
     #[tokio::test]
