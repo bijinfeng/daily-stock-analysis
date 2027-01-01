@@ -9,6 +9,7 @@ rust-version.workspace = true
 axum.workspace = true
 chrono.workspace = true
 dsa-service-api = { path = "../dsa-service-api" }
+dsa-service-analysis-api = { path = "../dsa-service-analysis-api" }
 dsa-service-config = { path = "../dsa-service-config" }
 rusqlite.workspace = true
 screening-core = { path = "../../plugins/screening-core" }

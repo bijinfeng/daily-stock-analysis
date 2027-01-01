@@ -25,6 +25,14 @@ pub struct PortfolioAnalysisRequest {
     pub force: bool,
 }
 
+/// One screening pick, keyed durably by run, stock and report type.
+pub struct ScreeningAnalysisRequest {
+    pub run_id: String,
+    pub stock_code: String,
+    pub stock_name: String,
+    pub report_type: String,
+}
+
 // Only finance-agnostic control data lives with the Database owner: no service,
 // executor, or Database reference can form an owner/runtime reference cycle.
 struct AnalysisJobOwner {
@@ -298,6 +306,116 @@ impl PortfolioAnalysisJobs {
         Ok(response)
     }
 
+    fn submit_screening_batch(
+        &self,
+        requests: Vec<ScreeningAnalysisRequest>,
+        registry: Option<LlmRegistry>,
+    ) -> Result<Vec<Value>, ApiError> {
+        // Non-HTTP callers must obey the same report policy and batch bound.
+        // Validate the entire batch before creating queue or database entries.
+        if requests.len() > 10
+            || requests.iter().any(|request| {
+                request.run_id.trim().is_empty()
+                    || request.stock_code.trim().is_empty()
+                    || !matches!(
+                        request.report_type.as_str(),
+                        "simple" | "detailed" | "full" | "brief"
+                    )
+            })
+        {
+            return Err(ApiError::bad_request_code(
+                "screening_invalid_request",
+                "screening analysis requires run_id, stock_code, at most 10 picks and a supported report_type",
+            ));
+        }
+        // Same ownership barrier as snapshot: no finalizer can register a write
+        // between reconciliation and duplicate lookup. Order is pending -> DB ->
+        // queue; queue operations release their own lock before returning.
+        let mut pending = self
+            .pending_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in pending.keys().cloned().collect::<Vec<_>>() {
+            self.reconcile_locked(&mut pending, &id)?;
+        }
+        let mut created: Vec<(String, Value)> = Vec::new();
+        let persisted = (|| {
+            let mut conn = self
+                .service
+                .database()
+                .connection()
+                .map_err(storage_error)?;
+            let tx = conn.transaction().map_err(storage_error)?;
+            let mut responses = Vec::new();
+            for request in requests {
+                let existing: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT id, state FROM dsa_jobs WHERE kind = 'analysis' \
+                     AND json_extract(payload, '$.task_type') = 'screening_analysis' \
+                     AND json_extract(payload, '$.run_id') = ?1 \
+                     AND json_extract(payload, '$.stock_code') = ?2 \
+                     AND json_extract(payload, '$.report_type') = ?3 LIMIT 1",
+                        rusqlite::params![request.run_id, request.stock_code, request.report_type],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                let (id, status) = if let Some((id, state)) = existing {
+                    // This is acceptance, not a result query: reuse the durable
+                    // identity even if queue termination precedes finalization.
+                    // Query readers still guard that gap; registered failed
+                    // writes were reconciled (or returned 503) above.
+                    (id, job_status(&state))
+                } else {
+                    let mut payload = json!({
+                        "task_type": "screening_analysis", "query_source": "screening",
+                        "run_id": request.run_id, "stock_code": request.stock_code,
+                        "stock_name": request.stock_name, "report_type": request.report_type,
+                        "language": "zh", "status": "pending", "progress": 0, "flow": [],
+                    });
+                    let id = self.queue.enqueue("analysis", payload.clone());
+                    payload["task_id"] = json!(id);
+                    payload["trace_id"] = json!(id);
+                    // Register cancellation before any fallible storage operation.
+                    created.push((id.clone(), payload.clone()));
+                    let now = chrono::Utc::now().timestamp();
+                    let changed = tx.execute(
+                        "INSERT INTO dsa_jobs(id, kind, state, attempts, payload, created_at, updated_at) \
+                         VALUES (?1, 'analysis', 'pending', 0, ?2, ?3, ?3)",
+                        rusqlite::params![id, payload.to_string(), now],
+                    ).map_err(storage_error)?;
+                    if changed != 1 {
+                        return Err(storage_error("job insert did not persist a row"));
+                    }
+                    (id, "pending")
+                };
+                responses.push(json!({
+                    "code": request.stock_code, "name": request.stock_name,
+                    "task_id": id, "status": status,
+                }));
+            }
+            tx.commit().map_err(storage_error)?;
+            Ok(responses)
+        })();
+        let responses = match persisted {
+            Ok(responses) => responses,
+            Err(error) => {
+                // The transaction has rolled back; nothing was dispatched.
+                for (id, _) in created {
+                    let _ = self.queue.cancel(&id);
+                }
+                return Err(error);
+            }
+        };
+        drop(pending);
+        for (id, payload) in created {
+            let runtime = self.clone();
+            let registry = registry.clone();
+            tokio::spawn(async move { runtime.run(id, payload, registry).await });
+        }
+        Ok(responses)
+    }
+
     async fn run(self, id: String, payload: Value, registry: Option<LlmRegistry>) {
         let service = self.service.clone();
         let executor = self.executor.clone();
@@ -308,11 +426,18 @@ impl PortfolioAnalysisJobs {
                     .unwrap_or_default()
                     .to_owned(),
             ],
-            report_type: "detailed".into(),
+            report_type: payload["report_type"]
+                .as_str()
+                .unwrap_or("detailed")
+                .to_owned(),
             language: "zh".into(),
         };
+        let task_type = payload["task_type"]
+            .as_str()
+            .unwrap_or("analysis")
+            .to_owned();
         let result = self
-            .run_task(id, payload, move || {
+            .run_task(id.clone(), payload, move || {
                 let future = executor(service.clone(), registry.clone(), request.clone());
                 Box::pin(async move {
                     let (results, flow) = future.await?;
@@ -321,7 +446,7 @@ impl PortfolioAnalysisJobs {
             })
             .await;
         if let Err(error) = result {
-            tracing::debug!(?error, "portfolio analysis finished with an error");
+            tracing::debug!(task_id = %id, %task_type, ?error, "analysis finished with an error");
         }
     }
 
@@ -472,7 +597,8 @@ impl PortfolioAnalysisJobs {
 
 fn recover_jobs(db: &dsa_service_storage::Database) -> Result<(), ApiError> {
     const OWNED_ACTIVE: &str = "state IN ('pending', 'running') AND (\
-        (kind = 'analysis' AND json_extract(payload, '$.task_type') IN ('analysis', 'portfolio_analysis')) \
+        (kind = 'analysis' AND (json_extract(payload, '$.task_type') IN ('analysis', 'portfolio_analysis', 'screening_analysis') \
+         OR (json_extract(payload, '$.task_type') IS NULL AND json_extract(payload, '$.query_source') = 'screening'))) \
         OR (kind = 'market_review' AND json_extract(payload, '$.task_type') = 'market_review'))";
     let mut conn = db.connection().map_err(storage_error)?;
     let tx = conn.transaction().map_err(storage_error)?;
@@ -513,6 +639,16 @@ pub fn submit_position_analysis(
         ApiError::service_unavailable("portfolio analysis executor is not attached")
     })?;
     runtime.submit(request, llm_registry(state))
+}
+
+/// Submit durable screening picks using the same owner/runtime as analysis
+/// queries. Missing or disabled analysis support is an explicit 503.
+pub fn submit_screening_analysis(
+    state: &ApiState,
+    requests: Vec<ScreeningAnalysisRequest>,
+) -> Result<Vec<Value>, ApiError> {
+    service(state)?;
+    job_runtime(state)?.submit_screening_batch(requests, llm_registry(state))
 }
 
 #[cfg(test)]
