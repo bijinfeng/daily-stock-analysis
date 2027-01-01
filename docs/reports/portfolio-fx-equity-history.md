@@ -131,3 +131,14 @@ NSH regenerated unrelated dependency drift in `ext/dsa-native/Cargo.lock` (marke
 > Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Irreversible Local Destruction] `git restore -- ext/dsa-native/Cargo.lock` may discard pre-existing uncommitted work; explicit user approval to discard changes in that exact file would clear this block.
 
 No alternate command/tool was used to discard it. The generated diff is preserved unstaged and excluded from the PR. This does not block source validation or normal PR delivery. Final pushed head CI/merge outcome is reported in the delivery reply and PR, never inferred from old-head CI.
+
+## Latest-main advancement during CI
+
+- Combined head `07a943cf6576676710bb6f0ad812262f92bb2404` obtained its own Rust/UI SUCCESS results and CLEAN/MERGEABLE status. A watcher request encountered a transient GitHub TLS handshake timeout; a fresh read confirmed both completed checks.
+- Before merge, formal main had advanced to `c13d9e3aa5fae1e6ee82145b9aa4286eb86e2885` through logo PR #10 and jobs terminal-state PR #11. To verify current integration, ordinary `git merge --no-ff origin/main` formed `adb2553d200fe120f445f66aac7b4ef41211ab6c` without conflicts, preserving the unstaged generated native lockfile drift. No force-push.
+- Re-ran `cargo test -p portfolio-core -p market-core -p dsa-service-portfolio-api -p dsa-service-market-api`: 89 passed, no failures.
+- Re-ran `cargo test`: 655 passed, no failures (includes the newly integrated jobs tests).
+- Re-ran `nsh check`: no type errors; 17 existing native warnings and API-record notices remain.
+- Re-ran `nsh test --reporter json`: 404 passed, zero failed/skipped/todo/flaky.
+- `git diff --check`: passed. Storage migration 14 still uniquely belongs to market history; ledger remains unchanged relative to formal main.
+- The previous `07a943c` CI is not reused as evidence for this later merged head. Delivery requires fresh CI for the final pushed SHA.
