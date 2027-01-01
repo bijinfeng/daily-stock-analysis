@@ -157,8 +157,34 @@ pub enum ProviderOperation {
     History,
 }
 
+/// Explicit FX contract. Stock symbol support does not imply FX support.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FxRate {
+    pub from_currency: String,
+    pub to_currency: String,
+    pub rate: f64,
+    pub rate_date: String,
+    pub source: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum FxLookup {
+    Unsupported,
+    Failed(String),
+    Rate(FxRate),
+}
+
 #[async_trait]
 pub trait MarketDataProvider: Send + Sync {
+    fn supports_fx(&self, _from: &str, _to: &str) -> bool {
+        false
+    }
+
+    async fn fx_rate(&self, _from: &str, _to: &str, _as_of: &str) -> Result<Option<FxRate>> {
+        Ok(None)
+    }
+
     fn id(&self) -> &str;
     async fn quote(&self, symbol: &str) -> Result<Quote>;
     async fn history(&self, symbol: &str, days: usize) -> Result<Vec<DailyBar>>;
@@ -284,6 +310,55 @@ pub struct MarketRegistry {
 }
 
 impl MarketRegistry {
+    /// Only explicitly opted-in providers are queried. Invalid responses never reach storage.
+    pub async fn lookup_fx(&self, from: &str, to: &str, as_of: &str) -> FxLookup {
+        let mut error = None;
+        for (from, to) in [(from, to), (to, from)] {
+            for id in self.default_order() {
+                let Some(provider) = self.provider(&id) else {
+                    continue;
+                };
+                if !provider.supports_fx(from, to) {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let result = tokio::time::timeout(
+                    DEFAULT_PROVIDER_TIMEOUT,
+                    provider.fx_rate(from, to, as_of),
+                )
+                .await;
+                let message = match result {
+                    Ok(Ok(Some(rate)))
+                        if rate.rate.is_finite()
+                            && rate.rate > 0.0
+                            && rate.from_currency == from
+                            && rate.to_currency == to
+                            && chrono::NaiveDate::parse_from_str(&rate.rate_date, "%Y-%m-%d")
+                                .is_ok()
+                            && rate.rate_date.as_str() <= as_of
+                            && !rate.source.trim().is_empty()
+                            && chrono::DateTime::parse_from_rfc3339(&rate.updated_at).is_ok() =>
+                    {
+                        self.record(&id, true, started.elapsed().as_millis() as u64, None);
+                        return FxLookup::Rate(rate);
+                    }
+                    Ok(Ok(Some(_))) => "invalid FX response".into(),
+                    Ok(Ok(None)) => "FX provider returned no rate".into(),
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "FX provider timed out".into(),
+                };
+                self.record(
+                    &id,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                    Some(message.clone()),
+                );
+                error = Some(message);
+            }
+        }
+        error.map(FxLookup::Failed).unwrap_or(FxLookup::Unsupported)
+    }
+
     pub fn attach_history_store(&self, store: Arc<dyn HistoryStore>) {
         *self
             .history_store

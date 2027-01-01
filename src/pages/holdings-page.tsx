@@ -72,13 +72,13 @@ import {
   parsePortfolioImport,
   refreshPortfolioFx,
   updatePortfolioAccount,
-  type AccountSnapshot,
   type CsvCommitResult,
   type CsvParseResult,
   type FxRefreshResult,
   type PortfolioAccount,
   type PortfolioImportFormat,
   type PortfolioPosition,
+  type PortfolioSnapshot,
   type PortfolioTrade,
   type PositionAnalysisResult,
   type RiskReport,
@@ -113,6 +113,9 @@ const MARKET_ITEMS: SelectItem[] = [
 ];
 const SIDE_LABEL: Record<string, string> = { buy: "买入", sell: "卖出" };
 const MARKET_LABEL: Record<string, string> = { cn: "A 股", hk: "港股", us: "美股" };
+const FX_STATUS_LABEL: Record<string, string> = {
+  updated: "已更新", updated_stale: "已更新但过期", unsupported: "不支持", failed: "失败", disabled: "未启用",
+};
 
 function fmtQuantity(value: number): string {
   return fmtQty(value);
@@ -649,6 +652,7 @@ function PositionRow(props: {
 }) {
   const position = () => props.position;
   const pricePending = () => !position().price_available && props.loading;
+  const valuationMissing = () => position().market_value_base === null || position().unrealized_pnl_base === null;
   return (
     <TableRow>
       <TableCell class="w-[128px] flex-none px-3">
@@ -683,9 +687,9 @@ function PositionRow(props: {
         <SignedNumber value={position().price_available ? position().unrealized_pnl_pct : null} percent={true} size="sm" />
       </TableCell>
       <TableCell class="w-[76px] flex-none items-start px-2">
-        <Badge variant={position().price_available ? (position().price_stale ? "warning" : "success") : "secondary"}>
+        <Badge variant={position().price_available ? (valuationMissing() || position().price_stale ? "warning" : "success") : "secondary"}>
           {position().price_available
-            ? (position().price_stale ? "估值过期" : "已估值")
+            ? (valuationMissing() ? "估值不完整" : position().price_stale ? "估值过期" : "已估值")
             : pricePending() ? "加载中" : "无价格"}
         </Badge>
       </TableCell>
@@ -705,7 +709,7 @@ function PositionRow(props: {
 }
 
 function PositionsTab(props: {
-  snapshot: PortfolioSnapshotLike;
+  snapshot: PortfolioSnapshot;
   risk: RiskReport | null;
   accounts: PortfolioAccount[];
   analyzingSymbol: string;
@@ -719,27 +723,12 @@ function PositionsTab(props: {
     snapshot().accounts.flatMap((account) => account.positions);
   const currency = () => snapshot().currency || "CNY";
   const missingPriceCount = () => positions().filter((position) => !position.price_available).length;
-  // Overview metrics aggregate the same live position rows shown in the
-  // detail table (and the per-account cards) so the numbers always agree.
-  const hasAccounts = () => snapshot().accounts.length > 0;
-  const totalCash = () =>
-    hasAccounts()
-      ? snapshot().accounts.reduce((sum, account) => sum + account.total_cash, 0)
-      : snapshot().total_cash;
-  const totalMarketValue = () =>
-    hasAccounts()
-      ? positions().reduce((sum, position) => sum + (position.price_available ? position.market_value_base : 0), 0)
-      : snapshot().total_market_value;
-  const totalEquity = () =>
-    hasAccounts() ? totalCash() + totalMarketValue() : snapshot().total_equity;
-  const unrealizedPnl = () =>
-    hasAccounts()
-      ? positions().reduce((sum, position) => sum + (position.price_available ? position.unrealized_pnl_base : 0), 0)
-      : snapshot().unrealized_pnl;
-  const realizedPnl = () =>
-    hasAccounts()
-      ? snapshot().accounts.reduce((sum, account) => sum + account.realized_pnl, 0)
-      : snapshot().realized_pnl;
+  // Backend aggregates preserve unknown valuations and incomparable account bases.
+  const totalCash = () => snapshot().total_cash;
+  const totalMarketValue = () => snapshot().total_market_value;
+  const totalEquity = () => snapshot().total_equity;
+  const unrealizedPnl = () => snapshot().unrealized_pnl;
+  const realizedPnl = () => snapshot().realized_pnl;
   return (
     <View class="gap-4">
       <View class="flex-row flex-wrap gap-3">
@@ -760,7 +749,7 @@ function PositionsTab(props: {
         <StatTile
           label="总市值"
           value={fmtMoney(totalMarketValue())}
-          hint={missingPriceCount() > 0 ? `${missingPriceCount()} 只持仓缺价，市值仅含已估值持仓` : `${snapshot().account_count} 个账户`}
+          hint={missingPriceCount() > 0 ? `${missingPriceCount()} 只持仓缺价，市值暂不完整` : `${snapshot().account_count} 个账户`}
           icon={Briefcase}
         />
         <StatTile
@@ -778,11 +767,15 @@ function PositionsTab(props: {
         />
       </View>
 
-      <If when={snapshot().limitations.length > 0 || snapshot().fx_stale}>
+      <If when={snapshot().data_quality === "incomplete" || snapshot().limitations.length > 0 || snapshot().fx_stale}>
         <View class="flex-row items-start gap-2 rounded-(--radius-md) bg-warning-soft px-3 py-2">
           <Icon icon={CircleAlert} size={14} class="shrink-0 text-warning" />
           <Text class="min-w-0 flex-1 text-xs text-warning">
-            {snapshot().limitations.length > 0 ? snapshot().limitations.join("；") : "汇率数据可能过期"}
+            {[
+              snapshot().data_quality === "incomplete" ? "估值数据不完整" : "",
+              ...snapshot().limitations,
+              snapshot().fx_stale ? "汇率数据可能过期" : "",
+            ].filter(Boolean).join("；")}
           </Text>
         </View>
       </If>
@@ -870,13 +863,13 @@ function PositionsTab(props: {
                 </View>
               </View>
               <View class="flex-row flex-wrap gap-3">
-                <MetricCell label="总权益" value={fmtMoney(accountCash(account()) + accountMarketValue(account()))} />
-                <MetricCell label="现金" value={fmtMoney(accountCash(account()))} />
-                <MetricCell label="市值" value={fmtMoney(accountMarketValue(account()))} />
+                <MetricCell label="总权益" value={fmtMoney(account().total_equity)} />
+                <MetricCell label="现金" value={fmtMoney(account().total_cash)} />
+                <MetricCell label="市值" value={fmtMoney(account().total_market_value)} />
               </View>
               <View class="flex-row flex-wrap gap-3">
                 <MetricCell label="已实现" value={fmtSigned(account().realized_pnl)} tone={pnlTone(account().realized_pnl)} />
-                <MetricCell label="浮盈" value={fmtSigned(accountUnrealized(account()))} tone={pnlTone(accountUnrealized(account()))} />
+                <MetricCell label="浮盈" value={fmtSigned(account().unrealized_pnl)} tone={pnlTone(account().unrealized_pnl)} />
                 <MetricCell label="持仓数" value={String(account().positions.length)} />
               </View>
             </View>
@@ -886,42 +879,6 @@ function PositionsTab(props: {
     </View>
   );
 }
-
-function accountCash(account: AccountSnapshot): number {
-  return account.total_cash;
-}
-
-function accountMarketValue(account: AccountSnapshot): number {
-  return account.positions.reduce(
-    (sum, position) => sum + (position.price_available ? position.market_value_base : 0),
-    0,
-  );
-}
-
-function accountUnrealized(account: AccountSnapshot): number {
-  return account.positions.reduce(
-    (sum, position) => sum + (position.price_available ? position.unrealized_pnl_base : 0),
-    0,
-  );
-}
-
-type PortfolioSnapshotLike = {
-  as_of: string;
-  cost_method: string;
-  currency: string;
-  account_count: number;
-  total_cash: number;
-  total_market_value: number;
-  total_equity: number;
-  realized_pnl: number;
-  unrealized_pnl: number;
-  fee_total: number;
-  tax_total: number;
-  fx_stale: boolean;
-  data_quality: string;
-  limitations: string[];
-  accounts: AccountSnapshot[];
-};
 
 // ---------------------------------------------------------------------------
 // Trades tab
@@ -1612,8 +1569,10 @@ export function HoldingsPage() {
     try {
       const result = await refreshPortfolioFx({ account_id: accountId() ?? undefined });
       fxResult.set(result);
-      toast("汇率刷新完成", {
-        kind: "success",
+      const incomplete = !result.refresh_enabled || result.stale_count > 0 || result.error_count > 0 ||
+        (result.pairs ?? []).some((pair) => pair.status !== "updated");
+      toast(incomplete ? "汇率刷新未完整完成" : "汇率刷新完成", {
+        kind: incomplete ? "error" : "success",
         description: result.refresh_enabled
           ? `更新 ${result.updated_count} 对，过期 ${result.stale_count} 对`
           : result.disabled_reason || "汇率刷新未启用",
@@ -1712,6 +1671,13 @@ export function HoldingsPage() {
           <If when={!fxResult()!.refresh_enabled}>
             <Badge variant="warning">未启用{fxResult()!.disabled_reason ? `：${fxResult()!.disabled_reason}` : ""}</Badge>
           </If>
+          <Each of={fxResult()!.pairs ?? []} key={(pair) => `${pair.from_currency}-${pair.to_currency}`}>
+            {(pair) => (
+              <Text class={`text-xs ${pair().status === "updated" ? "text-muted-foreground" : "text-warning"}`}>
+                {`${pair().from_currency}/${pair().to_currency}：${FX_STATUS_LABEL[pair().status] ?? pair().status}${pair().error ? ` · ${pair().error}` : ""}`}
+              </Text>
+            )}
+          </Each>
         </View>
       </If>
       <If when={analysisError()}>
