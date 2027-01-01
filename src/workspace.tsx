@@ -62,6 +62,7 @@ import {
 import { DisabledAlert, EmptyState, ErrorAlert, LoadingCard } from "./components";
 import { fmtDateTime, fmtPct, fmtPrice } from "./format";
 import { RightContextPanel } from "./chrome";
+import { MarketFreshnessLine } from "./data-page";
 
 function DirectionText(props: { change: number | null | undefined; size?: "sm" | "lg" }) {
   const value = () => props.change;
@@ -264,7 +265,7 @@ function MarketOverview(props: {
           action={<Button variant="outline" size="sm" onPress={props.onRetry}>重试</Button>}
         />
       </If>
-      <If when={props.quote}>
+      <If when={!props.loading && !props.error && props.quote}>
         <View class="gap-2 overflow-hidden rounded-(--radius-md) border border-border bg-card p-3">
           <View class="flex-row items-center justify-between gap-3">
             <View class="min-w-0 gap-0.5">
@@ -281,8 +282,9 @@ function MarketOverview(props: {
             </View>
           </View>
           <Text class="text-xs text-muted-foreground">
-            更新于 {props.quote?.update_time || "—"} · 今开 {fmtPrice(props.quote?.open)} · 最高 {fmtPrice(props.quote?.high)} · 最低 {fmtPrice(props.quote?.low)}
+            行情时间 {props.quote?.update_time || "—"} · 今开 {fmtPrice(props.quote?.open)} · 最高 {fmtPrice(props.quote?.high)} · 最低 {fmtPrice(props.quote?.low)}
           </Text>
+          <MarketFreshnessLine label="报价" freshness={props.quote?.freshness} />
         </View>
       </If>
     </View>
@@ -299,6 +301,7 @@ const WATCH_COL = {
 function WatchlistTable(props: {
   codes: string[];
   quotes: Record<string, StockQuote | null>;
+  quoteErrors: Record<string, unknown>;
   loading: boolean;
   error: unknown;
   onRetry: () => void;
@@ -346,7 +349,7 @@ function WatchlistTable(props: {
                           ? fmtPrice(props.quotes[code()]!.current_price)
                           : props.loading
                             ? "—"
-                            : "暂无行情"}
+                            : props.quoteErrors[code()] ? "行情获取失败" : "暂无行情"}
                       </Text>
                     </TableCell>
                     <TableCell class={WATCH_COL.change}>
@@ -376,6 +379,13 @@ function WatchlistTable(props: {
               </Each>
             </TableBody>
           </Table>
+          <Each of={props.codes.filter((code) => !!props.quotes[code])} key={(code) => code}>
+            {(code) => (
+              <View class="border-t border-border px-3 py-2">
+                <MarketFreshnessLine label={code()} freshness={props.quotes[code()]?.freshness} />
+              </View>
+            )}
+          </Each>
         </View>
       </If>
     </View>
@@ -548,13 +558,16 @@ export function HomePage(props: {
       const entries = await Promise.all(
         list.map(async (code) => {
           try {
-            return [code, await fetchQuote(code, abort)] as const;
-          } catch {
-            return [code, null] as const;
+            return { code, quote: await fetchQuote(code, abort), error: null };
+          } catch (error) {
+            return { code, quote: null, error };
           }
         }),
       );
-      return Object.fromEntries(entries) as Record<string, StockQuote | null>;
+      return {
+        values: Object.fromEntries(entries.map((entry) => [entry.code, entry.quote])) as Record<string, StockQuote | null>,
+        errors: Object.fromEntries(entries.filter((entry) => entry.error).map((entry) => [entry.code, entry.error])) as Record<string, unknown>,
+      };
     },
   );
   const tasks = resource(tasksTick, async (_tick, { signal: abort }) =>
@@ -702,9 +715,9 @@ export function HomePage(props: {
                   <View class="min-w-80 flex-[1.3] gap-4">
                     <If when={codes().length > 0 || watchlist.loading() || watchlist.error()}>
                       <MarketOverview
-                        quote={quotes()?.[firstCode()] ?? null}
-                        loading={(quotes.loading() && !quotes()) || (watchlist.loading() && !watchlist())}
-                        error={watchlist.error() ?? quotes.error()}
+                        quote={quotes()?.values[firstCode()] ?? null}
+                        loading={quotes.loading() || watchlist.loading()}
+                        error={watchlist.error() ?? quotes.error() ?? quotes()?.errors[firstCode()]}
                         hasWatchlist={codes().length > 0}
                         onRetry={() => { refresh(); quotes.refetch(); }}
                       />
@@ -728,9 +741,10 @@ export function HomePage(props: {
                     <View class="min-w-[392px] flex-1">
                       <WatchlistTable
                         codes={codes()}
-                        quotes={quotes() ?? {}}
-                        loading={(quotes.loading() && !quotes()) || (watchlist.loading() && !watchlist())}
-                        error={watchlist.error()}
+                        quotes={quotes()?.values ?? {}}
+                        quoteErrors={quotes()?.errors ?? {}}
+                        loading={quotes.loading() || watchlist.loading()}
+                        error={watchlist.error() ?? quotes.error()}
                         onRetry={() => { refresh(); quotes.refetch(); }}
                         onPick={props.onPick}
                         onOpenData={props.onOpenData}

@@ -219,13 +219,25 @@ test("loads quotes for every watchlist symbol and retries failures", async () =>
   });
   await app.waitFor("重点自选");
   await app.waitFor("36.50");
+  await app.waitFor("text:行情获取失败");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("1,728.00");
   expect(text).toContain("36.50");
-  expect(text).toContain("暂无行情");
+  expect(text).toContain("000001");
+  expect(text).toContain("行情获取失败");
+  expect(text).not.toContain("暂无行情");
+  expect(text).not.toContain("还没有自选股票");
+  const attemptsBeforeRetry = retries;
+  expect(attemptsBeforeRetry).toBeGreaterThan(0);
   await app.press("label:重试 000001 行情");
-  await app.waitFor("重点自选");
-  expect(retries).toBeGreaterThan(1);
+  await app.waitUntil(() => retries > attemptsBeforeRetry);
+  await app.waitFor("text:行情获取失败");
+  const retriedText = app.texts().join(" ").replace(/\s+/g, " ");
+  expect(retriedText).toContain("1,728.00");
+  expect(retriedText).toContain("36.50");
+  expect(retriedText).toContain("行情获取失败");
+  expect(retriedText).not.toContain("暂无行情");
+  expect(retriedText).not.toContain("还没有自选股票");
 });
 
 test("quick analysis calls the real analyze API and refreshes recent analyses", async () => {
