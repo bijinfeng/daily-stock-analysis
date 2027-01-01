@@ -62,9 +62,22 @@ impl NotificationDispatch {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct AlertTargetContext {
+    pub target: String,
+    pub context: TestContext,
+}
+
 #[async_trait]
 pub trait AlertContextProvider: Send + Sync {
     async fn context_for(&self, rule: &AlertRule) -> TestContext;
+
+    async fn contexts_for(&self, rule: &AlertRule) -> Vec<AlertTargetContext> {
+        vec![AlertTargetContext {
+            target: rule.target.clone(),
+            context: self.context_for(rule).await,
+        }]
+    }
 }
 
 #[async_trait]
@@ -101,77 +114,115 @@ impl AlertWorker {
         stats.loaded = rules.len() as u64;
         for rule in rules {
             stats.evaluated += 1;
-            let context = self.provider.context_for(&rule).await;
-            let result = self.service.evaluate_rule(&rule, &context);
-            let status = result
-                .record_status
-                .clone()
-                .unwrap_or_else(|| result.status.clone());
-            let writable = matches!(
-                status.as_str(),
-                "triggered" | "skipped" | "degraded" | "failed"
-            );
-            let mut trigger_id = None;
-            if writable {
-                let source = context.data_source.as_deref().unwrap_or("unknown");
-                if let Ok((id, created)) = self.service.record_trigger_if_absent(
+            let contexts = self.provider.contexts_for(&rule).await;
+            let contexts = if contexts.is_empty() {
+                vec![AlertTargetContext {
+                    target: rule.target.clone(),
+                    context: TestContext {
+                        evaluation_error: Some(format!(
+                            "target scope '{}' has no available targets",
+                            rule.target_scope
+                        )),
+                        ..Default::default()
+                    },
+                }]
+            } else {
+                contexts
+            };
+            for target_context in contexts {
+                let evaluation_rule = rule_with_target(&rule, &target_context.target);
+                let result = self.service.evaluate_rule_for_target(
                     &rule,
-                    &result,
-                    source,
-                    context.data_timestamp.as_deref(),
-                ) {
-                    trigger_id = Some(id);
-                    if created {
-                        stats.recorded += 1;
+                    &target_context.target,
+                    &target_context.context,
+                );
+                let status = result
+                    .record_status
+                    .clone()
+                    .unwrap_or_else(|| result.status.clone());
+                let writable = matches!(
+                    status.as_str(),
+                    "triggered" | "skipped" | "degraded" | "failed"
+                );
+                let mut trigger_id = None;
+                if writable {
+                    let source = target_context
+                        .context
+                        .data_source
+                        .as_deref()
+                        .unwrap_or("unknown");
+                    if let Ok((id, created)) = self.service.record_trigger_if_absent(
+                        &evaluation_rule,
+                        &result,
+                        source,
+                        target_context.context.data_timestamp.as_deref(),
+                    ) {
+                        trigger_id = Some(id);
+                        if created {
+                            stats.recorded += 1;
+                        }
+                    }
+                    match status.as_str() {
+                        "skipped" => stats.skipped += 1,
+                        "degraded" => stats.degraded += 1,
+                        "failed" => stats.failed += 1,
+                        _ => {}
                     }
                 }
-                match status.as_str() {
-                    "skipped" => stats.skipped += 1,
-                    "degraded" => stats.degraded += 1,
-                    "failed" => stats.failed += 1,
-                    _ => {}
+                if status != "triggered" {
+                    continue;
                 }
-            }
-            if status != "triggered" {
-                continue;
-            }
-            stats.triggered += 1;
-            let cooldown = cooldown_seconds(&rule);
-            if cooldown > 0
-                && self
-                    .service
-                    .cooldown_active(rule.id, &rule.target, &rule.severity)
-                    .unwrap_or(false)
-            {
-                stats.cooldown_suppressed += 1;
-                stats.notification_attempts += 1;
-                let _ = self.service.record_notification(
-                    trigger_id.unwrap_or_default(),
-                    "__cooldown__",
-                    1,
-                    false,
-                    Some("cooldown_active"),
-                    false,
-                    None,
-                );
-                continue;
-            }
-            let dispatch = self.notifier.dispatch(&rule, &result).await;
-            let attempts = record_attempts(&self.service, trigger_id, &dispatch);
-            stats.notification_attempts += attempts;
-            if dispatch.has_real_channel_success() {
-                let _ = self.service.upsert_cooldown(
-                    rule.id,
-                    &rule.target,
-                    &rule.severity,
-                    cooldown,
-                    Some(&sanitize_message(&result.message)),
-                );
-                stats.notified += 1;
+                stats.triggered += 1;
+                let cooldown = cooldown_seconds(&evaluation_rule);
+                if cooldown > 0
+                    && self
+                        .service
+                        .cooldown_active(
+                            evaluation_rule.id,
+                            &evaluation_rule.target,
+                            &evaluation_rule.severity,
+                        )
+                        .unwrap_or(false)
+                {
+                    stats.cooldown_suppressed += 1;
+                    stats.notification_attempts += 1;
+                    let _ = self.service.record_notification(
+                        trigger_id.unwrap_or_default(),
+                        "__cooldown__",
+                        1,
+                        false,
+                        Some("cooldown_active"),
+                        false,
+                        None,
+                    );
+                    continue;
+                }
+                let dispatch = self.notifier.dispatch(&evaluation_rule, &result).await;
+                let attempts = record_attempts(&self.service, trigger_id, &dispatch);
+                stats.notification_attempts += attempts;
+                if dispatch.has_real_channel_success() {
+                    let _ = self.service.upsert_cooldown(
+                        evaluation_rule.id,
+                        &evaluation_rule.target,
+                        &evaluation_rule.severity,
+                        cooldown,
+                        Some(&sanitize_message(&result.message)),
+                    );
+                    stats.notified += 1;
+                }
             }
         }
         stats
     }
+}
+
+fn rule_with_target(rule: &AlertRule, target: &str) -> AlertRule {
+    let mut scoped = rule.clone();
+    scoped.target = target.to_owned();
+    if matches!(rule.target_scope.as_str(), "watchlist" | "portfolio_holdings") {
+        scoped.target_scope = "single_symbol".into();
+    }
+    scoped
 }
 
 fn load_enabled_rules(
@@ -295,6 +346,53 @@ mod tests {
         }
     }
 
+    struct MultiTargetProvider {
+        contexts: Vec<AlertTargetContext>,
+    }
+
+    #[async_trait]
+    impl AlertContextProvider for MultiTargetProvider {
+        async fn context_for(&self, _rule: &AlertRule) -> TestContext {
+            self.contexts
+                .first()
+                .map(|item| item.context.clone())
+                .unwrap_or_default()
+        }
+
+        async fn contexts_for(&self, _rule: &AlertRule) -> Vec<AlertTargetContext> {
+            self.contexts.clone()
+        }
+    }
+
+    struct ScopedProvider;
+
+    #[async_trait]
+    impl AlertContextProvider for ScopedProvider {
+        async fn context_for(&self, _rule: &AlertRule) -> TestContext {
+            TestContext {
+                price: Some(1900.0),
+                data_timestamp: Some("2026-01-05T15:00:00".into()),
+                data_source: Some("fixture".into()),
+                ..Default::default()
+            }
+        }
+
+        async fn contexts_for(&self, rule: &AlertRule) -> Vec<AlertTargetContext> {
+            let context = if rule.target_scope == "watchlist" {
+                TestContext {
+                    evaluation_error: Some("watchlist data source is unavailable".into()),
+                    ..Default::default()
+                }
+            } else {
+                self.context_for(rule).await
+            };
+            vec![AlertTargetContext {
+                target: rule.target.clone(),
+                context,
+            }]
+        }
+    }
+
     struct CountingNotifier {
         calls: AtomicU32,
     }
@@ -372,6 +470,209 @@ mod tests {
             })
             .unwrap();
         assert_eq!(attempts.total, 1);
+    }
+
+    #[tokio::test]
+    async fn worker_evaluates_supported_portfolio_holdings_scope() {
+        let (service, existing) = setup();
+        service.set_enabled(existing.id, false).unwrap();
+        let rule = service
+            .create_rule(&RuleInput {
+                target_scope: Some("portfolio_holdings".into()),
+                target: Some("all".into()),
+                alert_type: Some("price_cross".into()),
+                parameters: Some(json!({"direction":"above","price":1800})),
+                cooldown_policy: Some(json!({"cooldown_seconds": 0})),
+                ..Default::default()
+            })
+            .unwrap();
+        let notifier = Arc::new(CountingNotifier {
+            calls: AtomicU32::new(0),
+        });
+        let worker = AlertWorker::new(service.clone(), Arc::new(FixedProvider), notifier.clone());
+
+        let stats = worker.run_once().await;
+
+        assert_eq!(stats.triggered, 1, "supported holdings scope must be evaluated");
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(stats.recorded, 1);
+        assert_eq!(stats.notified, 1);
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 1);
+        let trigger = service
+            .list_triggers(&TriggerFilter {
+                rule_id: Some(rule.id),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(trigger.total, 1);
+        assert_eq!(trigger.items[0].status, "triggered");
+    }
+
+    #[tokio::test]
+    async fn worker_evaluates_each_target_and_records_sibling_errors() {
+        let (service, existing) = setup();
+        service.set_enabled(existing.id, false).unwrap();
+        let rule = service
+            .create_rule(&RuleInput {
+                target_scope: Some("portfolio_holdings".into()),
+                target: Some("all".into()),
+                alert_type: Some("price_cross".into()),
+                parameters: Some(json!({"direction":"above","price":1800})),
+                cooldown_policy: Some(json!({"cooldown_seconds": 0})),
+                ..Default::default()
+            })
+            .unwrap();
+        let notifier = Arc::new(CountingNotifier {
+            calls: AtomicU32::new(0),
+        });
+        let provider = MultiTargetProvider {
+            contexts: vec![
+                AlertTargetContext {
+                    target: "600519".into(),
+                    context: TestContext {
+                        price: Some(1900.0),
+                        data_timestamp: Some("2026-01-05T15:00:00".into()),
+                        data_source: Some("fixture".into()),
+                        ..Default::default()
+                    },
+                },
+                AlertTargetContext {
+                    target: "000001".into(),
+                    context: TestContext {
+                        price: Some(1700.0),
+                        data_timestamp: Some("2026-01-05T15:00:00".into()),
+                        data_source: Some("fixture".into()),
+                        ..Default::default()
+                    },
+                },
+                AlertTargetContext {
+                    target: "300999".into(),
+                    context: TestContext {
+                        evaluation_error: Some("quote unavailable".into()),
+                        ..Default::default()
+                    },
+                },
+            ],
+        };
+        let worker = AlertWorker::new(service.clone(), Arc::new(provider), notifier.clone());
+
+        let stats = worker.run_once().await;
+
+        assert_eq!(stats.evaluated, 1);
+        assert_eq!(stats.triggered, 1);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.recorded, 2);
+        assert_eq!(stats.notified, 1);
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 1);
+        let triggers = service
+            .list_triggers(&TriggerFilter {
+                rule_id: Some(rule.id),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(triggers.total, 2);
+        assert!(triggers
+            .items
+            .iter()
+            .any(|item| item.target == "600519" && item.status == "triggered"));
+        assert!(triggers
+            .items
+            .iter()
+            .any(|item| item.target == "300999" && item.status == "failed"));
+    }
+
+    #[tokio::test]
+    async fn worker_reports_empty_scope_without_defaulting_to_triggered() {
+        let (service, existing) = setup();
+        service.set_enabled(existing.id, false).unwrap();
+        let rule = service
+            .create_rule(&RuleInput {
+                target_scope: Some("portfolio_holdings".into()),
+                target: Some("all".into()),
+                alert_type: Some("price_cross".into()),
+                parameters: Some(json!({"direction":"above","price":1800})),
+                ..Default::default()
+            })
+            .unwrap();
+        let worker = AlertWorker::new(
+            service.clone(),
+            Arc::new(MultiTargetProvider { contexts: Vec::new() }),
+            Arc::new(NoChannelNotifier),
+        );
+
+        let stats = worker.run_once().await;
+
+        assert_eq!(stats.triggered, 0);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.recorded, 1);
+        let trigger = service
+            .list_triggers(&TriggerFilter {
+                rule_id: Some(rule.id),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(trigger.total, 1);
+        assert_eq!(trigger.items[0].status, "failed");
+        assert!(trigger.items[0]
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no available targets"));
+    }
+
+    #[tokio::test]
+    async fn worker_preserves_single_symbol_and_unavailable_scope_statuses() {
+        let (service, existing) = setup();
+        service.set_enabled(existing.id, false).unwrap();
+        let single = service
+            .create_rule(&RuleInput {
+                target: Some("600519".into()),
+                alert_type: Some("price_cross".into()),
+                parameters: Some(json!({"direction":"above","price":1800})),
+                cooldown_policy: Some(json!({"cooldown_seconds": 0})),
+                ..Default::default()
+            })
+            .unwrap();
+        let watchlist = service
+            .create_rule(&RuleInput {
+                target_scope: Some("watchlist".into()),
+                target: Some("default".into()),
+                alert_type: Some("price_cross".into()),
+                parameters: Some(json!({"direction":"above","price":1800})),
+                ..Default::default()
+            })
+            .unwrap();
+        let market = service
+            .create_rule(&RuleInput {
+                target_scope: Some("market".into()),
+                target: Some("cn".into()),
+                alert_type: Some("market_light_status".into()),
+                parameters: Some(json!({"statuses":["red"]})),
+                ..Default::default()
+            })
+            .unwrap();
+        let worker = AlertWorker::new(
+            service.clone(),
+            Arc::new(ScopedProvider),
+            Arc::new(NoChannelNotifier),
+        );
+
+        let stats = worker.run_once().await;
+
+        assert_eq!(stats.evaluated, 3);
+        assert_eq!(stats.triggered, 1);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.skipped, 1);
+        for (rule, status) in [(single, "triggered"), (watchlist, "failed"), (market, "skipped")] {
+            let triggers = service
+                .list_triggers(&TriggerFilter {
+                    rule_id: Some(rule.id),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(triggers.total, 1);
+            assert_eq!(triggers.items[0].status, status);
+        }
     }
 
     #[tokio::test]
@@ -483,7 +784,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paginated_worker_preserves_skipped_scopes_and_no_channel_status() {
+    async fn paginated_worker_preserves_unavailable_scope_and_no_channel_status() {
         let (service, first) = setup();
         service.set_enabled(first.id, false).unwrap();
         let watchlist = service
@@ -507,17 +808,14 @@ mod tests {
         }
         let worker = AlertWorker::new(
             service.clone(),
-            Arc::new(FixedProvider),
+            Arc::new(ScopedProvider),
             Arc::new(NoChannelNotifier),
         );
         for _ in 0..2 {
             let stats = worker.run_once().await;
             assert_eq!(stats.loaded, 105);
             assert_eq!(stats.evaluated, 105);
-            assert_eq!(
-                stats.skipped, 1,
-                "watchlist on the final page remains skipped"
-            );
+            assert_eq!(stats.failed, 1, "watchlist data remains explicitly unavailable");
             assert_eq!(stats.triggered, 104);
             assert_eq!(stats.notified, 0);
             assert_eq!(
@@ -531,7 +829,7 @@ mod tests {
             service
                 .list_triggers(&TriggerFilter {
                     rule_id: Some(watchlist.id),
-                    status: Some("skipped".into()),
+                    status: Some("failed".into()),
                     ..Default::default()
                 })
                 .unwrap()

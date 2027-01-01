@@ -516,6 +516,23 @@ impl AlertService {
         })
     }
 
+    pub fn evaluate_rule_for_target(
+        &self,
+        rule: &AlertRule,
+        target: &str,
+        context: &TestContext,
+    ) -> TargetResult {
+        let mut scoped = rule.clone();
+        scoped.target = target.to_owned();
+        if matches!(rule.target_scope.as_str(), "watchlist" | "portfolio_holdings")
+            && (LEGACY_RUNTIME_ALERT_TYPES.contains(&rule.alert_type.as_str())
+                || is_technical_alert_type(&rule.alert_type))
+        {
+            scoped.target_scope = "single_symbol".into();
+        }
+        self.evaluate_rule(&scoped, context)
+    }
+
     pub fn evaluate_rule(&self, rule: &AlertRule, context: &TestContext) -> TargetResult {
         let base = |status: &str,
                     record_status: Option<&str>,
