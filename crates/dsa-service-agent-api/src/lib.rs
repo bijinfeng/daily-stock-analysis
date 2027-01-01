@@ -943,6 +943,80 @@ fn run_row_json(
     })
 }
 
+const INTERRUPTED_RUN_ERROR: &str = "agent run interrupted by process restart";
+const MISSING_TERMINAL_EVENT_ERROR: &str = "agent stream ended without a terminal event";
+
+/// Mark active persisted runs as interrupted without replaying them.
+pub fn recover_agent_runs(db: &Database) -> Result<usize, String> {
+    let mut conn = db.connection().map_err(|error| error.to_string())?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let changed = tx
+        .execute(
+            "UPDATE agent_runs SET status = 'failed', error = ?1, finished_at = ?2 \
+             WHERE status IN ('queued', 'running')",
+            params![INTERRUPTED_RUN_ERROR, Utc::now().to_rfc3339()],
+        )
+        .map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(changed)
+}
+
+/// Persist one terminal outcome, preserving rows already finalized by recovery.
+fn finalize_agent_run(
+    db: &Database,
+    run_id: &str,
+    session_id: &str,
+    content: &str,
+    observed_finished: bool,
+    error: Option<&str>,
+) -> Result<bool, String> {
+    let failure = error.or_else(|| (!observed_finished).then_some(MISSING_TERMINAL_EVENT_ERROR));
+    let mut conn = db.connection().map_err(|error| error.to_string())?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let finished_at = Utc::now().to_rfc3339();
+
+    if let Some(error) = failure {
+        let changed = tx
+            .execute(
+                "UPDATE agent_runs SET status = 'failed', content = ?1, error = ?2, finished_at = ?3 \
+                 WHERE run_id = ?4 AND status IN ('queued', 'running')",
+                params![content, error, finished_at, run_id],
+            )
+            .map_err(|error| error.to_string())?;
+        if changed == 0 {
+            tx.rollback().map_err(|error| error.to_string())?;
+            return Ok(false);
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        return Ok(true);
+    }
+
+    let changed = tx
+        .execute(
+            "UPDATE agent_runs SET status = 'succeeded', content = ?1, finished_at = ?2 \
+             WHERE run_id = ?3 AND status IN ('queued', 'running')",
+            params![content, finished_at, run_id],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        tx.rollback().map_err(|error| error.to_string())?;
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO conversation_messages(session_id, role, content, created_at) \
+         VALUES (?1, 'assistant', ?2, ?3)",
+        params![session_id, content, finished_at],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute(
+        "UPDATE conversation_sessions SET updated_at = ?1 WHERE id = ?2",
+        params![finished_at, session_id],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 async fn create_run(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<RunCreateBody>,
@@ -990,6 +1064,7 @@ async fn create_run(
     let run_id_for_task = run_id.clone();
     tokio::spawn(async move {
         let mut content = String::new();
+        let mut observed_finished = false;
         let mut error: Option<String> = None;
         while let Some(event) = core_rx.recv().await {
             match event["type"].as_str().unwrap_or_default() {
@@ -998,7 +1073,10 @@ async fn create_run(
                         content.push_str(delta);
                     }
                 }
-                "RUN_FINISHED" => break,
+                "RUN_FINISHED" => {
+                    observed_finished = true;
+                    break;
+                }
                 "RUN_ERROR" => {
                     error = Some(
                         event["message"]
@@ -1011,21 +1089,30 @@ async fn create_run(
                 _ => {}
             }
         }
-        let finished_at = Utc::now().to_rfc3339();
-        if error.is_none() {
-            let _ = persist_assistant(&db, &session_id, &content);
-            if let Ok(conn) = db.connection() {
-                let _ = conn.execute(
-                    "UPDATE agent_runs SET status = 'succeeded', content = ?1, finished_at = ?2 WHERE run_id = ?3",
-                    params![content, finished_at, run_id_for_task],
-                );
-            }
-        } else {
-            let message = error.unwrap_or_else(|| "agent stream ended without a terminal event".into());
-            if let Ok(conn) = db.connection() {
-                let _ = conn.execute(
-                    "UPDATE agent_runs SET status = 'failed', content = ?1, error = ?2, finished_at = ?3 WHERE run_id = ?4",
-                    params![content, message, finished_at, run_id_for_task],
+        if let Err(finalization_error) = finalize_agent_run(
+            &db,
+            &run_id_for_task,
+            &session_id,
+            &content,
+            observed_finished,
+            error.as_deref(),
+        ) {
+            eprintln!(
+                "failed to persist agent run terminal state: run_id={}, error={finalization_error}",
+                run_id_for_task
+            );
+            let fallback = format!("agent run finalization failed: {finalization_error}");
+            if let Err(fallback_error) = finalize_agent_run(
+                &db,
+                &run_id_for_task,
+                &session_id,
+                &content,
+                false,
+                Some(&fallback),
+            ) {
+                eprintln!(
+                    "failed to persist agent run finalization failure: run_id={}, error={fallback_error}",
+                    run_id_for_task
                 );
             }
         }
@@ -1642,7 +1729,7 @@ mod tests {
 
         let conn = db.connection().unwrap();
         let mut stmt = conn
-            .prepare("SELECT status, error, finished_at FROM agent_runs ORDER BY run_id")
+            .prepare("SELECT status, error, finished_at FROM agent_runs ORDER BY CASE run_id WHEN 'queued-run' THEN 1 WHEN 'running-run' THEN 2 ELSE 3 END")
             .unwrap();
         let rows = stmt
             .query_map([], |row| {
@@ -1659,7 +1746,10 @@ mod tests {
         assert!(rows[0].1.as_deref().unwrap().contains("interrupted"));
         assert!(rows[0].2.is_some());
         assert_eq!(rows[1].0, "failed");
-        assert_eq!(rows[1].1.as_deref(), Some("already failed"));
+        assert!(rows[1].1.as_deref().unwrap().contains("interrupted"));
+        assert!(rows[1].2.is_some());
+        assert_eq!(rows[2].0, "failed");
+        assert_eq!(rows[2].1.as_deref(), Some("already failed"));
     }
 
     #[test]
