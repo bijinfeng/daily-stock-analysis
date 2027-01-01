@@ -2461,8 +2461,8 @@ test("lists notify channels and sends a test notification", async () => {
   expect(listText).toContain("未配置");
   expect(listText).toContain("邮件");
   await app.press("label:发送测试 企业微信机器人");
-  await app.waitFor("企业微信机器人 · 测试通知已投递");
-  expect(app.texts().join(" ")).toContain("已投递");
+  await app.waitFor("企业微信机器人 · 测试通知已被渠道接受（不代表收件人已收到）");
+  expect(app.texts().join(" ")).toContain("渠道已接受");
   const body = posted as Record<string, unknown> | null;
   expect(body?.channel).toBe("wecom");
   expect(typeof body?.title).toBe("string");
@@ -2628,7 +2628,8 @@ test("runs the legacy import wizard: scan, validate, apply", async () => {
   expect(text).toContain("自选股票");
   expect(text).toContain("openai");
   const validate = validateBody as Record<string, unknown> | null;
-  expect(validate?.path).toBe("legacy");
+  expect(validate?.path).toBe("/home/user/.daily_stock_analysis");
+  expect(validate?.kinds).toEqual(["env", "database", "strategies", "oauth"]);
 
   await app.press("label:确认导入旧数据");
   await app.waitFor("role:alertdialog");
@@ -2638,7 +2639,8 @@ test("runs the legacy import wizard: scan, validate, apply", async () => {
   expect(text).toContain("/tmp/backup-20261230");
   expect(text).toContain("登录凭据");
   const apply = applyBody as Record<string, unknown> | null;
-  expect(apply?.path).toBe("legacy");
+  expect(apply?.path).toBe("/home/user/.daily_stock_analysis");
+  expect(apply?.kinds).toEqual(["env", "database", "strategies", "oauth"]);
   expect(apply?.confirm).toBe(true);
 });
 
@@ -2994,6 +2996,7 @@ test("Round B: edits validates saves exports and imports system config", async (
   const app = await open("./App.tsx", {
     width: 1440,
     height: 900,
+    storage: { [SERVER_BASE_KEY]: API },
     network: settingsBaseRoutes({
       [`GET ${API}/api/v1/system/config`]: { body: systemConfigFixture },
       [`GET ${API}/api/v1/system/config/schema`]: { body: systemConfigSchemaFixture },
@@ -3008,7 +3011,7 @@ test("Round B: edits validates saves exports and imports system config", async (
         };
       },
       [`GET ${API}/api/v1/system/config/export`]: {
-        body: { config_version: "v1", content: "llm.model: gpt-x", exported_at: "2026-12-30T10:00:00Z" },
+        body: { config_version: "v1", content: "LLM_MODEL=gpt-x", exported_at: "2026-12-30T10:00:00Z" },
       },
       [`POST ${API}/api/v1/system/config/import`]: (request: { body: string }) => {
         imported = JSON.parse(request.body);
@@ -3028,13 +3031,14 @@ test("Round B: edits validates saves exports and imports system config", async (
   expect(validatedItems?.[0]?.key).toBe("llm.model");
   expect(validatedItems?.[0]?.value).toBe("gpt-y");
   await app.press("label:保存系统配置");
-  await app.waitFor("已保存 1 项配置");
+  await app.waitFor("已保存 1 项配置。服务商及通知等配置可能需要重启服务端后生效。");
   const savedBody = saved as Record<string, unknown> | null;
   expect(savedBody?.config_version).toBe("v1");
   const savedItems = savedBody?.items as { key: string; value: string }[] | undefined;
   expect(savedItems?.[0]?.value).toBe("gpt-y");
   await app.press("label:导出系统配置");
-  await app.waitFor("llm.model: gpt-x");
+  await app.waitFor("导出预览（所有值已隐藏，不能用作备份）");
+  expect(app.texts().join(" ").includes("LLM_MODEL=gpt-x")).toBe(false);
   await app.type("label:导入配置内容", "llm.model=other");
   await app.press("label:导入系统配置");
   await app.waitFor("role:alertdialog");
@@ -3111,9 +3115,9 @@ test("Round B: shows doctor, scheduler busy conflict and successful run", async 
   expect(app.texts().join(" ")).toContain("/data/dsa.db");
   expect(text).toContain("进程内");
   await app.press("label:立即运行一次");
-  await app.waitFor("已有分析任务正在运行，请稍后重试");
+  await app.waitFor("已有调度任务正在运行，请刷新状态后重试");
   await app.press("label:立即运行一次");
-  await app.waitFor("调度已执行：analysis completed");
+  await app.waitFor("调度任务已结束");
   expect(app.texts().join(" ")).toContain("task-run-1");
 });
 
@@ -3945,7 +3949,7 @@ test("notifications guide configuration when no channel is configured", async ()
   await app.waitFor("尚未配置任何通知渠道");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("邮件");
-  expect(text).toContain("请在服务端配置文件中填写渠道凭据（如 SMTP、机器人 Webhook），重启后刷新即可测试。");
+  expect(text).toContain("请在服务端配置渠道凭据（如邮件 HTTP bridge、机器人 Webhook），重启后刷新再测试。");
   expect(text).not.toContain("需在服务端配置该渠道凭据后可用。");
 });
 
@@ -4187,7 +4191,7 @@ test("Round V: settings tests a remote server, saves it and restores default", a
   await app.clear("label:服务端地址");
   await app.type("label:服务端地址", `${remote}/`);
   await app.press("label:测试连接");
-  await app.waitFor("服务正常 · 版本 0.2.0 · 运行时长 1 时 1 分 1 秒");
+  await app.waitFor("连接正常 · 版本 0.2.0 · 运行时长 1 时 1 分 1 秒（不代表数据库、模型或通知已就绪）");
 
   await app.press("label:保存服务器地址");
   await app.waitFor("来源：自定义");
@@ -4626,7 +4630,7 @@ test("Round W: desktop app uses embedded URL for first request and settings show
   await app.waitFor("来源：内嵌服务端");
   await app.waitFor(`运行中 ${embedded}`);
   await app.press("label:测试连接");
-  await app.waitFor("服务正常 · 版本 0.1.0 · 运行时长 1 时 0 分 0 秒");
+  await app.waitFor("连接正常 · 版本 0.1.0 · 运行时长 1 时 0 分 0 秒（不代表数据库、模型或通知已就绪）");
 });
 
 test("Round W: embedded startup failure shows reason, retry button and settings error", async () => {

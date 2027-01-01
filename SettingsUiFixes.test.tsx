@@ -28,7 +28,7 @@ test("schema controls serialize typed edits and preserve untouched masked values
   await app.clear("label:配置值 scheduler_interval_minutes");
   await app.type("label:配置值 scheduler_interval_minutes", "75");
   await app.press("label:保存系统配置");
-  await app.waitFor("已保存 2 项配置");
+  await app.waitFor("已保存 2 项配置。服务商及通知等配置可能需要重启服务端后生效。");
   expect(validPayload).toBe(true);
 });
 
@@ -50,7 +50,7 @@ test("secret replacement and string edits serialize without submitting masks", a
   // Boolean assertions only: do not put sensitive input into assertion output.
   expect(app.texts().join(" ").includes("fixture-only-replacement")).toBe(false);
   await app.press("label:保存系统配置");
-  await app.waitFor("已保存 2 项配置");
+  await app.waitFor("已保存 2 项配置。服务商及通知等配置可能需要重启服务端后生效。");
   expect(validPayload).toBe(true);
 });
 

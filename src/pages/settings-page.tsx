@@ -99,6 +99,8 @@ import {
   type PluginStatus,
 } from "../api";
 import { fmtDateTime, pluginFailureMessage, pluginStateLabel } from "../format";
+import { configDraftValue, configFailureMessage, configInputValue, isSensitiveConfig, redactConfigExport, schedulerOutcome, validHealthResponse } from "../settings-config";
+import { navigate } from "../router";
 import {
   checkForUpdate,
   currentAppVersion,
@@ -826,8 +828,9 @@ function schemaDescription(fields: ConfigSchemaField[], key: string): string {
   const parts: string[] = [];
   if (field.type) parts.push(field.type);
   if (field.required) parts.push("必填");
-  if (field.secret) parts.push("敏感");
-  if (!field.secret && field.type !== "secret" && field.default !== null && field.default !== undefined) parts.push(`默认 ${configDisplayValue(field.default)}`);
+  const sensitive = isSensitiveConfig({ key, value: field.default }, field);
+  if (sensitive) parts.push("敏感");
+  if (!sensitive && field.default !== null && field.default !== undefined) parts.push(`默认 ${configDisplayValue(field.default)}`);
   if (field.description) parts.push(configFieldDescription(field.description));
   return parts.join(" · ");
 }
@@ -841,7 +844,7 @@ function configFieldDescription(description: string): string {
     "API key for the default LLM provider": "服务商 API Key",
     "Agent chat backend id": "策略问股后端标识",
     "Enable the in-process scheduler": "启用定时调度",
-    "Scheduled analysis interval in minutes": "定时分析间隔（分钟）",
+    "Scheduled analysis interval in minutes": "调度任务间隔（分钟，正整数）",
     "Enable screening endpoints": "启用选股功能",
     "Allow online FX rate refresh for portfolio snapshots": "允许持仓快照在线刷新汇率",
     "Days of intelligence items kept before retention cleanup": "情报条目保留天数",
@@ -873,6 +876,8 @@ function SystemConfigPanel() {
   const issues = signal<ConfigIssue[]>([]);
   const message = signal("");
   const busy = signal("");
+  const actionError = signal<unknown>(null);
+  const retryAction = signal<"validate" | "export" | null>(null);
   const exportResult = signal<SystemConfigExport | null>(null);
   const importText = signal("");
   const showFieldHelp = signal(false);
@@ -887,21 +892,23 @@ function SystemConfigPanel() {
     ...items(),
     ...fields().filter((field) => !itemByKey(field.key)).map((field) => ({ key: field.key, value: field.default ?? "" })),
   ];
-  const isSecret = (item: ConfigItem) => !!item.is_masked || !!fieldByKey(item.key)?.secret || fieldByKey(item.key)?.type === "secret";
+  const schemaReady = () => !!schema() || !!config()?.schema;
+  const blocked = () => !!busy() || config.loading() || schema.loading() || !schemaReady();
+  const isSecret = (item: ConfigItem) => isSensitiveConfig(item, fieldByKey(item.key));
   const fieldIssues = (key: string) => issues().filter((issue) => issue.key === key);
   const edit = (key: string, value: string) => {
     const next = { ...draft() };
     const original = itemByKey(key);
-    // Empty masked controls mean keep the existing server value, never submit its mask.
-    if (original?.is_masked && (!value || value === configDisplayValue(original.value))) delete next[key];
-    else next[key] = value;
+    const edited = configDraftValue(original ?? { key, value: null }, fieldByKey(key), value);
+    if (edited === undefined) delete next[key];
+    else next[key] = edited;
     draft.set(next);
     issues.set(issues().filter((issue) => issue.key !== key));
   };
 
   const valueText = (item: ConfigItem): string => {
     const edits = draft();
-    return item.key in edits ? edits[item.key] : item.is_masked ? "" : configDisplayValue(item.value);
+    return item.key in edits ? edits[item.key] : configInputValue(item, fieldByKey(item.key));
   };
 
   const coerceValue = (key: string, raw: string): unknown => {
@@ -920,10 +927,9 @@ function SystemConfigPanel() {
 
   const pendingItems = (): ConfigItem[] => {
     const edits = draft();
-    const result: ConfigItem[] = Object.entries(edits).map(([key, raw]) => ({
-      key,
-      value: coerceValue(key, raw),
-    }));
+    const result: ConfigItem[] = Object.entries(edits)
+      .filter(([key, raw]) => !(isSensitiveConfig(itemByKey(key) ?? { key, value: null }, fieldByKey(key)) && raw === "***"))
+      .map(([key, raw]) => ({ key, value: coerceValue(key, raw) }));
     const key = addedKey().trim();
     if (key) result.push({ key, value: coerceValue(key, addedValue()) });
     return result;
@@ -934,22 +940,30 @@ function SystemConfigPanel() {
     for (const item of rows()) {
       const field = fieldByKey(item.key);
       const raw = valueText(item);
-      if (field?.required && !raw.trim() && !(item.is_masked && item.raw_value_exists)) errors.push({ key: item.key, message: "此项为必填项" });
+      const original = itemByKey(item.key);
+      const existingSecret = original && isSecret(original) && (original.raw_value_exists ?? (original.value !== null && original.value !== undefined && original.value !== ""));
+      if (field?.required && !raw.trim() && !existingSecret) errors.push({ key: item.key, message: "此项为必填项" });
       if (field?.type === "number" && (item.key in draft() || raw.trim()) && (!raw.trim() || !Number.isFinite(Number(raw)))) errors.push({ key: item.key, message: "请输入有效数字" });
+      if (item.key === "scheduler_interval_minutes" && raw.trim() && (!Number.isInteger(Number(raw)) || Number(raw) < 1)) errors.push({ key: item.key, message: "调度间隔必须为至少 1 分钟的整数" });
     }
+    const key = addedKey().trim();
+    if (key && rows().some((item) => item.key === key)) errors.push({ key, message: "该配置项已存在，请直接编辑上方字段" });
     issues.set(errors);
     if (errors.length) message.set("请修正字段旁的配置问题");
     return errors.length === 0;
   };
 
   const validate = async () => {
-    if (busy() || !localValid()) return;
+    if (blocked() || !localValid()) return;
     const pending = pendingItems();
     if (pending.length === 0) {
       message.set("没有待校验的修改");
       return;
     }
     busy.set("validate");
+    actionError.set(null);
+    retryAction.set(null);
+    message.set("");
     issues.set([]);
     try {
       const result = await validateSystemConfig(pending);
@@ -957,21 +971,26 @@ function SystemConfigPanel() {
       message.set(result.valid ? "配置校验通过" : `发现 ${result.issues.length} 个配置问题`);
       toast(result.valid ? "配置校验通过" : "配置校验未通过", { kind: result.valid ? "success" : "error" });
     } catch (err) {
-      message.set(errorMessage(err));
-      toast("配置校验失败", { kind: "error", description: errorMessage(err) });
+      actionError.set(err);
+      retryAction.set("validate");
+      message.set(configFailureMessage(err));
+      toast("配置校验失败", { kind: "error" });
     } finally {
       busy.set("");
     }
   };
 
   const save = async () => {
-    if (busy() || !localValid()) return;
+    if (blocked() || !localValid()) return;
     const pending = pendingItems();
     if (pending.length === 0) {
       message.set("没有待保存的修改");
       return;
     }
     busy.set("save");
+    actionError.set(null);
+    retryAction.set(null);
+    message.set("");
     issues.set([]);
     try {
       const result = await updateSystemConfig({
@@ -981,11 +1000,12 @@ function SystemConfigPanel() {
       draft.set({});
       addedKey.set("");
       addedValue.set("");
-      message.set(`已保存 ${result.updated_count} 项配置`);
+      message.set(`已保存 ${result.updated_count} 项配置。服务商及通知等配置可能需要重启服务端后生效。`);
       toast("配置已保存", { kind: "success", description: `更新 ${result.updated_count} 项` });
       config.refetch();
     } catch (err) {
-      const detail = errorStatus(err) === 409 ? "配置已被其他会话修改，请刷新后重试" : errorMessage(err);
+      actionError.set(err);
+      const detail = configFailureMessage(err);
       message.set(detail);
       toast("保存配置失败", { kind: "error", description: detail });
     } finally {
@@ -994,20 +1014,28 @@ function SystemConfigPanel() {
   };
 
   const doExport = async () => {
+    if (busy()) return;
     busy.set("export");
+    actionError.set(null);
+    retryAction.set(null);
+    exportResult.set(null);
     try {
       const result = await exportSystemConfig();
-      exportResult.set(result);
-      toast("配置已导出", { kind: "success" });
+      exportResult.set({ ...result, content: redactConfigExport(result.content, rows().map((item) => item.key)) });
+      toast("已生成脱敏预览", { kind: "success" });
     } catch (err) {
-      toast("导出配置失败", { kind: "error", description: errorMessage(err) });
+      actionError.set(err);
+      retryAction.set("export");
+      toast("导出预览失败", { kind: "error" });
     } finally {
       busy.set("");
     }
   };
 
   const previewImport = () => {
-    if (busy()) return;
+    if (blocked()) return;
+    actionError.set(null);
+    retryAction.set(null);
     const keys = new Set<string>();
     let ignored = 0;
     for (const rawLine of importText().split(/\r\n|\n|\r/)) {
@@ -1016,6 +1044,12 @@ function SystemConfigPanel() {
       const equals = line.indexOf("=");
       const key = equals < 0 ? "" : line.slice(0, equals).trim().toLowerCase();
       if (!key) { ignored++; continue; }
+      let value = line.slice(equals + 1).trim();
+      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+      if (isSensitiveConfig({ key, value }, fieldByKey(key)) && value === "***") {
+        message.set("敏感配置包含掩码，不能作为真实凭据导入");
+        return;
+      }
       keys.add(key);
     }
     if (!keys.size) { message.set("未找到可导入的 .env 配置项（KEY=value）"); return; }
@@ -1024,7 +1058,7 @@ function SystemConfigPanel() {
   };
 
   const doImport = async () => {
-    if (busy() || !importPreview()) return;
+    if (blocked() || !importPreview()) return;
     const preview = importPreview()!;
     const content = preview.content;
     if (!content.trim()) {
@@ -1032,6 +1066,10 @@ function SystemConfigPanel() {
       return;
     }
     busy.set("import");
+    actionError.set(null);
+    retryAction.set(null);
+    importConfirmOpen.set(false);
+    message.set("");
     try {
       const result = await importSystemConfig({
         content,
@@ -1043,7 +1081,8 @@ function SystemConfigPanel() {
       toast("配置已导入", { kind: "success", description: `${result.imported_count} 项` });
       config.refetch();
     } catch (err) {
-      const detail = errorStatus(err) === 409 ? "配置已被其他会话修改，请刷新后重试" : errorMessage(err);
+      actionError.set(err);
+      const detail = configFailureMessage(err);
       message.set(detail);
       toast("导入配置失败", { kind: "error", description: detail });
     } finally {
@@ -1070,8 +1109,33 @@ function SystemConfigPanel() {
       <If when={config.loading() && !config()}>
         <LoadingCard rows={4} label="正在加载系统配置" />
       </If>
+      <If when={schema.error()}>
+        <If when={isServiceUnavailable(schema.error())}>
+          <DisabledAlert title="配置字段定义不可用" detail="无法确认字段类型与敏感标记，恢复字段定义后才能写入配置。" onRetry={() => schema.refetch()} />
+        </If>
+        <If when={!isServiceUnavailable(schema.error())}>
+          <ErrorAlert title="无法加载配置字段定义" error={schema.error()} onRetry={() => schema.refetch()} />
+        </If>
+      </If>
+      <If when={schema.loading() && !schemaReady()}><LoadingCard rows={2} label="正在加载配置字段定义" /></If>
+      <If when={actionError()}>
+        <Alert variant={isServiceUnavailable(actionError()) ? "warning" : "destructive"} icon="triangle-alert" role="alert">
+          <AlertTitle>{isServiceUnavailable(actionError()) ? "配置操作暂不可用（503）" : "配置操作未完成"}</AlertTitle>
+          <AlertDescription>{configFailureMessage(actionError())} 草稿保留在当前页；离开页面前请留意未保存的修改。</AlertDescription>
+          <AlertAction>
+            <Button variant="outline" size="sm" disabled={!!busy()} onPress={() => {
+              if (errorStatus(actionError()) === 401) navigate("login");
+              else if (retryAction() === "validate") void validate();
+              else if (retryAction() === "export") void doExport();
+              else { config.refetch(); schema.refetch(); }
+            }} accessibilityLabel={errorStatus(actionError()) === 401 ? "重新登录以恢复配置操作" : retryAction() ? "重试配置只读操作" : "刷新并核对配置"}>
+              {errorStatus(actionError()) === 401 ? "重新登录" : retryAction() ? "重试" : "刷新并核对"}
+            </Button>
+          </AlertAction>
+        </Alert>
+      </If>
 
-      <If when={config() && !config.error()}>
+      <If when={config() && !config.error() && schemaReady()}>
         <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-sm font-medium text-foreground">配置项</Text>
@@ -1085,8 +1149,8 @@ function SystemConfigPanel() {
               <View class="gap-1 border-t border-border pt-3">
                 <View class="flex-row flex-wrap items-center gap-2">
                   <Text class="font-mono text-xs font-medium text-foreground">{item().key}</Text>
-                  <If when={item().is_masked}>
-                    <Badge variant="warning">已脱敏</Badge>
+                  <If when={isSecret(item())}>
+                    <Badge variant="warning">敏感值已隐藏</Badge>
                   </If>
                   <If when={draft()[item().key] !== undefined}>
                     <Badge variant="info">已修改</Badge>
@@ -1099,7 +1163,7 @@ function SystemConfigPanel() {
                   <NumberInput value={valueText(item()).trim() ? Number(valueText(item())) : null} onChange={({ value }) => edit(item().key, value === null ? "" : String(value))} invalid={fieldIssues(item().key).length > 0} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} />
                 </If>
                 <If when={isSecret(item()) || !["boolean", "number"].includes(fieldByKey(item().key)?.type ?? "string")}>
-                  <Input value={valueText(item())} onChange={({ value }) => edit(item().key, value)} masked={isSecret(item())} autoCorrect={false} invalid={fieldIssues(item().key).length > 0} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} placeholder={item().is_masked ? "留空保留已保存的敏感值" : "输入配置值"} />
+                  <Input value={valueText(item())} onChange={({ value }) => edit(item().key, value)} masked={isSecret(item())} autoCorrect={false} invalid={fieldIssues(item().key).length > 0} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} placeholder={isSecret(item()) ? "留空保留已保存的敏感值" : "输入配置值"} />
                 </If>
                 <Each of={fieldIssues(item().key)} key={(issue) => issue.key}>
                   {(issue) => <Text class="text-xs text-destructive" role="alert">{issue().message}</Text>}
@@ -1125,6 +1189,7 @@ function SystemConfigPanel() {
               onChange={({ value }) => addedKey.set(value)}
               placeholder="配置项名称，如 llm_provider"
               accessibilityLabel="新增配置键"
+              disabled={blocked()}
               class="min-w-[180px] flex-1"
             />
             <Input
@@ -1132,18 +1197,21 @@ function SystemConfigPanel() {
               onChange={({ value }) => addedValue.set(value)}
               placeholder="输入配置值（高级）"
               accessibilityLabel="新增配置值"
+              masked={true}
+              disabled={blocked()}
+              autoCorrect={false}
               class="min-w-[180px] flex-1"
             />
           </View>
           <View class="flex-row flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" loading={busy() === "validate"} onPress={validate} accessibilityLabel="校验系统配置">
+            <Button variant="outline" size="sm" loading={busy() === "validate"} disabled={blocked()} onPress={validate} accessibilityLabel="校验系统配置">
               <Text class="text-sm text-current">校验配置</Text>
             </Button>
-            <Button size="sm" loading={busy() === "save"} onPress={save} accessibilityLabel="保存系统配置">
+            <Button size="sm" loading={busy() === "save"} disabled={blocked()} onPress={save} accessibilityLabel="保存系统配置">
               <Text class="text-sm text-current">保存配置</Text>
             </Button>
             <View class="flex-1" />
-            <Button variant="ghost" size="sm" onPress={() => { config.refetch(); schema.refetch(); }} accessibilityLabel="刷新系统配置">
+            <Button variant="ghost" size="sm" disabled={!!busy()} loading={config.loading() || schema.loading()} onPress={() => { config.refetch(); schema.refetch(); }} accessibilityLabel="刷新系统配置">
               <Text class="text-sm text-current">刷新</Text>
             </Button>
           </View>
@@ -1159,6 +1227,8 @@ function SystemConfigPanel() {
 
         <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
           <Text class="text-sm font-medium text-foreground">导入与导出配置</Text>
+          <Text class="text-xs text-muted-foreground">导入会覆盖同名项，没有自动备份。导出接口可能返回明文凭据，本页仅展示所有值均隐藏的预览，不提供原始敏感文件下载。</Text>
+          {/* TODO: backend redacted export / secure local backup download contract. */}
           <Textarea
             autoCorrect={false}
             autoCapitalize="none"
@@ -1169,18 +1239,18 @@ function SystemConfigPanel() {
             accessibilityLabel="导入配置内容"
           />
           <View class="flex-row flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" loading={busy() === "import"} disabled={!!busy()} onPress={previewImport} accessibilityLabel="导入系统配置">
+            <Button variant="outline" size="sm" loading={busy() === "import"} disabled={blocked()} onPress={previewImport} accessibilityLabel="导入系统配置">
               <Text class="text-sm text-current">导入</Text>
             </Button>
-            <Button variant="outline" size="sm" loading={busy() === "export"} onPress={doExport} accessibilityLabel="导出系统配置">
-              <Text class="text-sm text-current">导出配置</Text>
+            <Button variant="outline" size="sm" loading={busy() === "export"} disabled={!!busy()} onPress={doExport} accessibilityLabel="导出系统配置">
+              <Text class="text-sm text-current">脱敏预览</Text>
             </Button>
           </View>
           <AlertDialog open={importConfirmOpen()} onOpenChange={({ open }) => importConfirmOpen.set(open)}>
             <AlertDialogContent size="sm">
               <AlertDialogHeader>
                 <AlertDialogTitle>确认配置导入？</AlertDialogTitle>
-                <AlertDialogDescription>仅预览键名，不显示配置值。最终确认后才写入并重新加载配置。</AlertDialogDescription>
+                <AlertDialogDescription>仅预览键名，不显示配置值。最终确认后覆盖同名配置；未列出的配置保留。服务商与通知等变更可能需要重启生效。</AlertDialogDescription>
               </AlertDialogHeader>
               <Text class="text-sm text-foreground">覆盖 {importPreview()?.keys.filter((key) => !!itemByKey(key)).length ?? 0} 项 · 新增 {importPreview()?.keys.filter((key) => !itemByKey(key)).length ?? 0} 项</Text>
               <Scroll style={{ maxHeight: 200 }}>
@@ -1190,7 +1260,7 @@ function SystemConfigPanel() {
                   </Each>
                 </View>
               </Scroll>
-              <Text class="text-xs text-warning">高影响：可能改变登录保护、调度、连接或凭据；请先导出备份。不会删除未列出的配置。</Text>
+              <Text class="text-xs text-warning">高影响：可能改变登录保护、调度、连接或凭据；本操作没有自动备份，请先在服务端安全备份。重复键以最后一项为准。</Text>
               <If when={(importPreview()?.ignored ?? 0) > 0}><Text class="text-xs text-muted-foreground">忽略 {importPreview()?.ignored} 行非 KEY=value 内容（与服务端一致）。</Text></If>
               <AlertDialogFooter>
                 <AlertDialogCancel accessibilityLabel="取消配置导入">取消</AlertDialogCancel>
@@ -1201,7 +1271,7 @@ function SystemConfigPanel() {
           <If when={exportResult()}>
             <View class="gap-1 border-t border-border pt-3">
               <Text class="text-xs font-medium text-muted-foreground">
-                导出内容（版本 {exportResult()!.config_version} · {exportResult()!.exported_at}）
+                导出预览（所有值已隐藏，不能用作备份）
               </Text>
               <Each of={exportResult()!.content.split("\n")} key={(line, index) => `${index}-${line}`}>
                 {(line) => <Text class="select-text font-mono text-xs text-foreground">{line() || " "}</Text>}
@@ -1340,11 +1410,13 @@ function SystemOpsPanel() {
     try {
       const result = await runSchedulerNow();
       runResult.set(result);
-      toast("已触发定时分析", { kind: "success", description: result.message || result.task_id || "已接受" });
+      const outcome = schedulerOutcome(result);
+      if (outcome.kind === "error") runError.set(result.error || "调度请求未被接受，请核对状态后重试");
+      toast(outcome.title, { kind: outcome.kind === "error" ? "error" : outcome.kind === "completed" ? "success" : "info" });
       scheduler.refetch();
     } catch (err) {
       const conflict = errorStatus(err) === 409;
-      const detail = conflict ? "已有分析任务正在运行，请稍后重试" : errorMessage(err);
+      const detail = conflict ? "已有调度任务正在运行，请刷新状态后重试" : isServiceUnavailable(err) ? "调度服务暂不可用（503），请检查服务端并刷新状态后重试" : "运行结果未确认，请先刷新状态核对，避免重复触发。";
       runError.set(detail);
       toast(conflict ? "调度器正忙" : "触发调度失败", { kind: conflict ? "warning" : "error", description: detail });
     } finally {
@@ -1356,7 +1428,7 @@ function SystemOpsPanel() {
     <View class="gap-4">
       <SectionHeading
         title="系统运维"
-        description="查看自检诊断、定时调度状态，并手动触发一次分析。"
+        description="查看自检诊断、调度状态，并手动执行一次调度任务（当前服务端通常为提醒评估）。"
         
       />
 
@@ -1463,23 +1535,27 @@ function SystemOpsPanel() {
             <Text class="text-xs text-destructive">上次错误：{scheduler()!.last_error}</Text>
           </If>
           <View class="flex-row flex-wrap items-center gap-2">
-            <Button size="sm" loading={running()} onPress={runNow} accessibilityLabel="立即运行一次">
+            <Button size="sm" loading={running()} disabled={running() || scheduler.loading() || scheduler()!.running} onPress={runNow} accessibilityLabel="立即运行一次">
               <Text class="text-sm text-current">立即运行一次</Text>
             </Button>
-            <Button variant="ghost" size="sm" onPress={() => { doctor.refetch(); scheduler.refetch(); }} accessibilityLabel="刷新运维状态">
+            <Button variant="ghost" size="sm" disabled={running()} loading={doctor.loading() || scheduler.loading()} onPress={() => { doctor.refetch(); scheduler.refetch(); }} accessibilityLabel="刷新运维状态">
               <Text class="text-sm text-current">刷新</Text>
             </Button>
           </View>
-          <Text class="text-xs text-muted-foreground">立即运行一次将马上执行一轮定时分析任务。</Text>
+          <Text class="text-xs text-muted-foreground">立即运行可能评估提醒并发送通知。接受请求不代表所有任务成功；当前接口无法确认真实 worker 是否接入，请结合执行明细和服务日志核对。</Text>
+          {/* TODO: backend capability flag for a real attached Scheduler vs placeholder fallback. */}
           <If when={runError()}>
             <Text class="text-xs text-destructive">{runError()}</Text>
           </If>
           <If when={runResult()}>
             <View class="gap-1 border-t border-border pt-2">
               <Text class="text-xs font-medium text-foreground">
-                {runResult()!.accepted === false ? "调度未接受" : "调度已执行"}：{runResult()!.message || "—"}
+                {schedulerOutcome(runResult()!).title}
               </Text>
               <Text class="font-mono text-xs text-muted-foreground">task_id {runResult()!.task_id || "—"}</Text>
+              <Each of={Object.entries(runResult()?.stats ?? {})} key={(entry) => entry[0]}>
+                {(entry) => <Text class="text-xs text-muted-foreground">{entry()[0]}：{configDisplayValue(entry()[1])}</Text>}
+              </Each>
               <If when={runResult()!.error}>
                 <Text class="text-xs text-destructive">{runResult()!.error}</Text>
               </If>
@@ -1554,6 +1630,7 @@ function NotificationsPanel() {
   const title = signal("通知测试");
   const content = signal("这是一条来自股票智能分析的测试通知。");
   const testing = signal<string | null>(null);
+  const lastTestChannel = signal<NotifyChannelInfo | null>(null);
   const result = signal<{
     channel: string;
     ok: boolean;
@@ -1569,8 +1646,9 @@ function NotificationsPanel() {
   const describeResult = (channel: string, response: NotifyTestResult) => {
     const attempts = response.attempts ?? [];
     const details = attempts.map((attempt) => {
-      if (attempt.success) return "已投递";
-      return "投递失败";
+      const label = CHANNEL_LABEL[attempt.channel] || attempt.channel;
+      if (attempt.success) return `${label}：渠道已接受`;
+      return `${label}：投递失败${attempt.retryable ? "（可重试）" : ""}`;
     });
     const technical = attempts
       .filter((attempt) => !attempt.success)
@@ -1582,7 +1660,7 @@ function NotificationsPanel() {
     const delivered = Boolean(response.delivered);
     const suppressed = response.suppressed ?? null;
     const summary = delivered
-      ? "测试通知已投递"
+      ? "测试通知已被渠道接受（不代表收件人已收到）"
       : suppressed
         ? `测试通知已抑制：${suppressed}`
         : attempts.length > 0
@@ -1592,7 +1670,8 @@ function NotificationsPanel() {
   };
 
   const sendTest = async (channel: NotifyChannelInfo) => {
-    if (testing()) return;
+    if (testing() || !channel.configured) return;
+    lastTestChannel.set(channel);
     testing.set(channel.id);
     result.set(null);
     detailOpen.set(false);
@@ -1620,7 +1699,7 @@ function NotificationsPanel() {
     <View class="gap-4">
       <SectionHeading
         title="通知渠道"
-        description="查看已配置的通知渠道并发送测试通知。"
+        description="测试服务端当前生效的通知配置，会向真实渠道发送消息；不测试尚未保存的草稿。"
         
       />
 
@@ -1653,6 +1732,7 @@ function NotificationsPanel() {
                 onChange={({ value }) => title.set(value)}
                 placeholder="通知测试"
                 accessibilityLabel="测试通知标题"
+                disabled={testing() !== null}
               />
             </Field>
             <Field class="min-w-[260px] flex-[1.5]">
@@ -1664,6 +1744,7 @@ function NotificationsPanel() {
                 onChange={({ value }) => content.set(value)}
                 placeholder="测试通知正文"
                 accessibilityLabel="测试通知内容"
+                disabled={testing() !== null}
               />
             </Field>
           </View>
@@ -1678,8 +1759,11 @@ function NotificationsPanel() {
               {result()!.channel} · {result()!.summary}
             </AlertTitle>
             <AlertDescription>
-              {result()!.details.length > 0 ? result()!.details.join("；") : "测试请求未返回渠道结果。"}
+              {result()!.details.length > 0 ? result()!.details.join("；") : "测试请求未返回渠道结果。"} 重试可能重复发送，请先核对目标渠道；被抑制的请求不代表投递成功。
             </AlertDescription>
+            <If when={!result()!.ok && lastTestChannel()}>
+              <AlertAction><Button size="sm" variant="outline" disabled={testing() !== null} onPress={() => { if (lastTestChannel()) void sendTest(lastTestChannel()!); }} accessibilityLabel="重新发送测试通知">重新发送测试</Button></AlertAction>
+            </If>
           </Alert>
         </If>
         <If when={result() && result()!.technical.length > 0}>
@@ -1727,7 +1811,7 @@ function NotificationsPanel() {
           <Alert variant="warning" icon="info" role="none">
             <AlertTitle>尚未配置任何通知渠道</AlertTitle>
             <AlertDescription>
-              请在服务端配置文件中填写渠道凭据（如 SMTP、机器人 Webhook），重启后刷新即可测试。
+              请在服务端配置渠道凭据（如邮件 HTTP bridge、机器人 Webhook），重启后刷新再测试。
             </AlertDescription>
           </Alert>
         </If>
@@ -2197,7 +2281,7 @@ function LegacyImportPanel() {
   };
 
   const doScan = async () => {
-    if (scanning()) return;
+    if (busy()) return;
     scanning.set(true);
     scanError.set(null);
     validateResult.set(null);
@@ -2214,13 +2298,13 @@ function LegacyImportPanel() {
   };
 
   const doValidate = async () => {
-    if (validating()) return;
+    if (busy() || !scanResult()) return;
     validating.set(true);
     validateError.set(null);
     clearOutcome();
     try {
-      const source = requestPath();
-      validateResult.set(await validateLegacyImport({ path: source }));
+      const source = scanResult()!.source_path;
+      validateResult.set(await validateLegacyImport({ path: source, kinds: ["env", "database", "strategies", "oauth"] }));
       validatedPath.set(source);
     } catch (err) {
       validateResult.set(null);
@@ -2231,15 +2315,20 @@ function LegacyImportPanel() {
   };
 
   const doApply = async () => {
-    if (applying() || !valid()) return;
+    if (busy() || !valid() || !validatedPath()) return;
+    const source = validatedPath();
     applying.set(true);
+    confirmImportOpen.set(false);
     applyError.set(null);
     applyResult.set(null);
     try {
-      applyResult.set(await applyLegacyImport({ path: validatedPath(), confirm: true }));
+      applyResult.set(await applyLegacyImport({ path: source, kinds: ["env", "database", "strategies", "oauth"], confirm: true }));
     } catch (err) {
       applyError.set(err);
     } finally {
+      // Apply is not idempotent across kinds. Re-scan/revalidate before another attempt.
+      validateResult.set(null);
+      validatedPath.set(undefined);
       applying.set(false);
     }
   };
@@ -2250,7 +2339,7 @@ function LegacyImportPanel() {
     <View class="gap-4">
       <SectionHeading
         title="旧数据导入"
-        description="从旧版 Python 工作区导入自选股票与设置；策略与登录凭据仅检测、不会导入。"
+        description="从旧版 Python 工作区目录检测并导入配置、数据库、策略与登录凭据。"
         
       />
 
@@ -2261,14 +2350,14 @@ function LegacyImportPanel() {
           </FieldLabel>
           <Input
             value={path()}
-            onChange={({ value }) => { path.set(value); scanResult.set(null); validateResult.set(null); clearOutcome(); }}
+            onChange={({ value }) => { path.set(value); scanResult.set(null); validateResult.set(null); validatedPath.set(undefined); confirmImportOpen.set(false); scanError.set(null); validateError.set(null); clearOutcome(); }}
             disabled={busy()}
-            placeholder="例如 /home/me/stock-analysis 或 .env 路径"
+            placeholder="例如 /home/me/stock-analysis（目录）"
             accessibilityLabel="旧版工作区路径"
             cleanable={true}
           />
           <FieldDescription>
-            可填写旧版项目的根目录或 .env 文件路径；留空时由服务端探测默认位置。
+            仅接受旧版项目目录，不接受 .env 文件路径；留空探测默认目录，校验与导入锁定扫描返回的实际目录。
           </FieldDescription>
         </Field>
         <View class="flex-row flex-wrap items-center gap-2">
@@ -2308,17 +2397,18 @@ function LegacyImportPanel() {
         <AlertDialogContent size="sm">
           <AlertDialogHeader>
             <AlertDialogTitle>确认导入旧数据？</AlertDialogTitle>
-            <AlertDialogDescription>将按已校验范围导入自选与配置；确认后才写入。导入前服务端会备份当前数据库及系统配置，完成后显示备份路径。</AlertDialogDescription>
+            <AlertDialogDescription>将从已校验目录导入旧数据。确认后才写入，存在覆盖与部分写入风险；请阅读下方范围和风险。</AlertDialogDescription>
           </AlertDialogHeader>
-          <Scroll style={{ maxHeight: 200 }}>
-            <View class="gap-2">
-              <Text class="text-xs font-medium text-foreground">将导入（校验预览）</Text>
-              <Each of={willImportRows()} key={(item) => item.key}>
-                {(item) => <Text class="text-xs text-foreground">{item().key}：{item().value}</Text>}
-              </Each>
-            </View>
+          <Scroll class="min-h-0 flex-auto" contentClass="gap-2">
+            <Text class="font-mono text-xs text-foreground">源目录：{validatedPath() || "—"}</Text>
+            <Text class="text-xs text-foreground">范围：环境配置覆盖同名项、数据库按共同列合并并跳过冲突、策略同名跳过、登录凭据整体替换。导入前会备份数据库与配置，备份可能包含敏感凭据。</Text>
+            <Text class="text-xs font-medium text-foreground">检测预览（数据库数量仅为已知表，不代表全部写入范围）</Text>
+            <Each of={willImportRows()} key={(item) => item.key}>
+              {(item) => <Text class="text-xs text-foreground">{item().key}：{item().value}</Text>}
+            </Each>
+            <Text class="text-xs text-warning">高影响：策略与登录凭据会实际导入。跨类型导入不是统一事务，失败可能已部分写入，没有自动撤销。已有数据库中的相同 ID 可能指向不同账户，请勿在未核对身份映射的业务库直接合并。</Text>
+            <Text class="text-xs text-muted-foreground">跳过：未发现的数据、同名策略和数据库冲突行；备份路径请保密并核对恢复方案。</Text>
           </Scroll>
-          <Text class="text-xs text-muted-foreground">跳过：策略及登录凭据仅检测，不导入；未发现的数据不会导入。</Text>
           <AlertDialogFooter>
             <AlertDialogCancel accessibilityLabel="取消旧数据导入">取消</AlertDialogCancel>
             <AlertDialogAction accessibilityLabel="最终确认旧数据导入" disabled={busy() || !valid()} onPress={doApply}>确认写入旧数据</AlertDialogAction>
@@ -2331,6 +2421,7 @@ function LegacyImportPanel() {
             {isServiceUnavailable(scanError()) ? "扫描失败 · 服务不可用" : "扫描失败"}
           </AlertTitle>
           <AlertDescription>{errorMessage(scanError())}</AlertDescription>
+          <AlertAction><Button size="sm" variant="outline" disabled={busy()} onPress={doScan} accessibilityLabel="重试旧数据扫描">重试扫描</Button></AlertAction>
         </Alert>
       </If>
 
@@ -2376,6 +2467,7 @@ function LegacyImportPanel() {
             {isServiceUnavailable(validateError()) ? "校验失败 · 服务不可用" : "校验失败"}
           </AlertTitle>
           <AlertDescription>{errorMessage(validateError())}</AlertDescription>
+          <AlertAction><Button size="sm" variant="outline" disabled={busy()} onPress={doValidate} accessibilityLabel="重试旧数据校验">重试校验</Button></AlertAction>
         </Alert>
       </If>
 
@@ -2427,7 +2519,8 @@ function LegacyImportPanel() {
           <AlertTitle>
             {isServiceUnavailable(applyError()) ? "导入失败 · 服务不可用" : "导入失败"}
           </AlertTitle>
-          <AlertDescription>{errorMessage(applyError())}</AlertDescription>
+          <AlertDescription>{errorMessage(applyError())}。可能已部分写入，请先核对目标数据与备份，再重新扫描、校验并确认，勿直接重复提交。</AlertDescription>
+          <AlertAction><Button size="sm" variant="outline" disabled={busy()} onPress={doScan} accessibilityLabel="重新扫描并核对导入">重新扫描</Button></AlertAction>
         </Alert>
       </If>
 
@@ -2533,6 +2626,7 @@ function ServerConnectionPanel() {
   };
 
   const runTest = async () => {
+    if (testing()) return;
     const checked = validateServerBase(draft());
     if (!checked.ok) {
       inputError.set(checked.error || "服务端地址格式无效");
@@ -2569,18 +2663,15 @@ function ServerConnectionPanel() {
       } catch {
         health = null;
       }
-      if (health && health.status && health.status !== "ok") {
-        testState.set({
-          kind: "error",
-          text: `服务异常：${health.status}，请检查服务端日志`,
-        });
+      if (!validHealthResponse(health)) {
+        testState.set({ kind: "error", text: "健康检查未返回有效的 status=ok，不能确认服务正常；请检查地址与服务端日志后重试。" });
         return;
       }
       const version = health?.version || "—";
       const uptime = formatUptime(health?.uptimeSeconds ?? health?.uptime_seconds);
       testState.set({
         kind: "ok",
-        text: `服务正常 · 版本 ${version} · 运行时长 ${uptime}`,
+        text: `连接正常 · 版本 ${version} · 运行时长 ${uptime}（不代表数据库、模型或通知已就绪）`,
       });
     } catch (err) {
       if (timedOut) {
@@ -2769,6 +2860,7 @@ function ServerConnectionPanel() {
               }}
               placeholder="http://127.0.0.1:8000 或 http://192.168.1.10:8000"
               accessibilityLabel="服务端地址"
+              disabled={testing()}
               autoComplete="url"
             />
             <FieldDescription>
@@ -2782,6 +2874,7 @@ function ServerConnectionPanel() {
             <Button
               variant="ghost"
               onPress={restore}
+              disabled={testing()}
               accessibilityLabel="恢复默认服务器地址"
             >
               <Text class="text-sm text-current">恢复默认</Text>
@@ -2790,13 +2883,14 @@ function ServerConnectionPanel() {
             <Button
               variant="outline"
               onPress={runTest}
+              loading={testing()}
               disabled={testing()}
               accessibilityLabel="测试连接"
             >
               <Icon icon={RefreshCw} size={14} class="text-current" />
               <Text class="text-sm text-current">{testing() ? "测试中…" : "测试连接"}</Text>
             </Button>
-            <Button onPress={save} accessibilityLabel="保存服务器地址">
+            <Button onPress={save} disabled={testing()} accessibilityLabel="保存服务器地址">
               <Text class="text-sm text-current">保存</Text>
             </Button>
           </View>

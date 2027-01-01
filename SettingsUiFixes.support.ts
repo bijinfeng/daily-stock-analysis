@@ -17,10 +17,10 @@ export const items = [
   { key: "llm_api_key", value: "***", is_masked: true, raw_value_exists: true },
   { key: "fixture_enum", value: "existing" },
 ];
-export async function start(section = "系统配置", overrides: Record<string, StubResponse | ((request: { body: string }) => StubResponse)> = {}, colorScheme: "light" | "dark" = "light") {
+export async function start(section = "系统配置", overrides: Record<string, StubResponse | ((request: { body: string }) => StubResponse)> = {}, colorScheme: "light" | "dark" = "light", viewport = { width: 1280, height: 1000 }) {
   const auth = { authEnabled: false, loggedIn: false, passwordSet: false, passwordChangeable: false, setupState: "disabled" };
   const app = await open("./App.tsx", {
-    platform: "macos", width: 1280, height: 1000, colorScheme,
+    platform: "macos", ...viewport, colorScheme,
     storage: { [SERVER_BASE_KEY]: API, "dsa.appearance.v1": colorScheme },
     network: {
       [`GET ${API}/api/v1/auth/status`]: { body: auth },
