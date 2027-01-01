@@ -262,6 +262,13 @@ fn register_providers(
         market_yfinance::YfinanceProvider::new(transport.clone()),
     );
 
+    #[cfg(feature = "market-ecb")]
+    add_provider(
+        host,
+        registry,
+        market_ecb::EcbProvider::new(transport.clone()),
+    );
+
     #[cfg(feature = "market-tickflow")]
     {
         let mut provider = market_tickflow::TickflowProvider::new(
@@ -902,6 +909,9 @@ where
     Ok(())
 }
 
+#[cfg(all(test, feature = "market-ecb"))]
+mod ecb_fx_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,9 +930,9 @@ mod tests {
         }
     }
 
-    fn fixture_runtime_with(
+    pub(super) fn fixture_runtime_with(
         host: &PluginHost,
-        transport: Arc<FixtureTransport>,
+        transport: Arc<dyn HttpClient>,
     ) -> BuiltinRuntime {
         let db = Arc::new(Database::in_memory().unwrap());
         db.migrate().unwrap();
@@ -940,6 +950,10 @@ mod tests {
         let host = PluginHost::new();
         let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
         let ids = runtime.market_registry.ids();
+        assert_eq!(
+            ids.contains(&"market.ecb".into()),
+            cfg!(feature = "market-ecb")
+        );
         assert!(ids.contains(&"market.tencent".into()));
         #[cfg(feature = "standard")]
         assert!(ids.contains(&"market.efinance".into()));
