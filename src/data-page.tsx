@@ -33,6 +33,7 @@ import {
   type IntelligenceSearchResult,
   type IntelligenceSource,
   type MarketSnapshot,
+  type MarketFreshness,
   type SentimentSnapshot,
   type StockHistory,
   type StockQuote,
@@ -158,6 +159,41 @@ function DataErrorBlock(props: { title: string; error: unknown; onRetry: () => v
   );
 }
 
+// Acquisition evidence is independent of the provider's quote/trade as-of time.
+// age is the server's response-time snapshot, not a client-side running clock.
+export function MarketFreshnessLine(props: { freshness?: MarketFreshness; label: string }) {
+  const evidence = () => {
+    const f = props.freshness;
+    const time = f?.fetched_at;
+    const age = f?.age_seconds;
+    const max = f?.max_age_seconds;
+    const validTime = typeof time === "number" && Number.isFinite(time) && time > 0 && time <= Date.now() / 1000 && Number.isFinite(new Date(time * 1000).getTime());
+    const validAge = typeof age === "number" && Number.isFinite(age) && age >= 0;
+    const validMax = typeof max === "number" && Number.isFinite(max) && max >= 0;
+    const known = validTime && validAge && validMax;
+    return {
+      status: !known ? "采集时间未知" : f!.stale || age! > max! ? "数据陈旧" : "采集未超时",
+      stale: !known || f!.stale || age! > max!,
+      time: validTime ? new Date(time! * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC" : "未知",
+      age: validAge ? `${age} 秒` : "未知",
+      max: validMax ? `${max} 秒` : "未知",
+    };
+  };
+  const cacheLabel = () => {
+    const labels: Record<string, string> = { none: "直取", memory: "内存缓存", sqlite: "本地缓存回退" };
+    return labels[props.freshness?.cache ?? ""] ?? "缓存未知";
+  };
+  return (
+    <View class="min-w-0 gap-0.5">
+      <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+        <Badge variant={evidence().stale ? "warning" : "secondary"}>{`${props.label} · ${evidence().status}`}</Badge>
+        <Text class="text-xs text-muted-foreground">{`来源 ${props.freshness?.source?.trim() || "未知"} · ${cacheLabel()}`}</Text>
+      </View>
+      <Text class="text-xs text-muted-foreground">{`采集于 ${evidence().time} · 响应时 age ${evidence().age} / 上限 ${evidence().max}`}</Text>
+    </View>
+  );
+}
+
 function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: number }) {
   const quote = () => props.quote;
   const name = () => quoteName(props.quote, quote().stock_code);
@@ -182,9 +218,10 @@ function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: n
             <SignedNumber value={quote().change_percent} percent={true} size="lg" />
           </View>
           <Text class="text-xs text-muted-foreground">
-            更新于 {quote().update_time || "—"}
+            行情时间 {quote().update_time || "—"}
             {direction() === "up" ? " · 上涨" : direction() === "down" ? " · 下跌" : " · 平盘"}
           </Text>
+          <MarketFreshnessLine label="报价" freshness={quote().freshness} />
         </View>
 
         <View class="min-w-[248px] flex-row flex-wrap gap-x-5 gap-y-2">
@@ -221,7 +258,7 @@ function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: n
           {direction() === "up" ? "红涨" : direction() === "down" ? "绿跌" : "平盘"}
         </Badge>
         <Text class="text-xs text-muted-foreground">
-          红涨绿跌，涨跌幅以昨收为基准；历史日线来自本地缓存或已配置的数据源。
+          红涨绿跌，涨跌幅以昨收为基准；采集状态不代表实时交易行情。
         </Text>
       </View>
     </View>
@@ -231,14 +268,19 @@ function QuoteSummary(props: { quote: StockQuote; history: StockHistory; days: n
 function BarsTable(props: { history: StockHistory }) {
   const rows = () => props.history.data;
   const hasAmount = () => rows().some((bar) => bar.amount !== null && bar.amount !== undefined);
+  const actualRange = () => {
+    const dates = rows().map((bar) => bar.date).filter(Boolean).sort();
+    return dates.length ? `实际区间 ${dates[0]} ~ ${dates[dates.length - 1]}` : "实际区间未知";
+  };
   return (
     <View class="gap-2">
       <View class="flex-row flex-wrap items-baseline justify-between gap-2">
-        <View class="flex-row items-baseline gap-2">
+        <View class="flex-row flex-wrap items-baseline gap-2">
           <Text class="text-sm font-semibold text-foreground" role="header" accessibilityLevel={2}>
             历史日线
           </Text>
           <Text class="text-xs text-muted-foreground">{rows().length} 条记录</Text>
+          <Text class="text-xs text-muted-foreground">{actualRange()}</Text>
         </View>
         <Text class="text-xs text-muted-foreground">价格口径：{adjustmentLabel(props.history.price_adjustment)}</Text>
       </View>
@@ -316,14 +358,17 @@ function HistoryEmpty(props: { onRetry: () => void }) {
   );
 }
 
-function SnapshotBody(props: { snapshot: MarketSnapshot; days: number }) {
-  if (props.snapshot.history.data.length === 0) {
-    return null;
-  }
+function SnapshotBody(props: { snapshot: MarketSnapshot; days: number; onRetry: () => void }) {
   return (
     <View class="gap-4">
       <QuoteSummary quote={props.snapshot.quote} history={props.snapshot.history} days={props.days} />
-      <BarsTable history={props.snapshot.history} />
+      <MarketFreshnessLine label="日线" freshness={props.snapshot.history.freshness} />
+      <If when={props.snapshot.history.data.length > 0}>
+        <BarsTable history={props.snapshot.history} />
+      </If>
+      <If when={props.snapshot.history.data.length === 0}>
+        <HistoryEmpty onRetry={props.onRetry} />
+      </If>
     </View>
   );
 }
@@ -1055,13 +1100,10 @@ export function DataPage(props: { refreshTick?: number }) {
       <If when={!snapshot.error() && snapshot.loading()}>
         <LoadingCard rows={4} label="正在加载行情" />
       </If>
-      <If when={!snapshot.error() && !snapshot.loading() && snapshot() && snapshot()!.history.data.length === 0}>
-        <HistoryEmpty onRetry={retry} />
-      </If>
-      <If when={!snapshot.error() && !snapshot.loading() && snapshot() && snapshot()!.history.data.length > 0}>
+      <If when={!snapshot.error() && !snapshot.loading() && snapshot()}>
         <View class="gap-1">
           <Text class="text-xs text-muted-foreground">当前查询：{code()} · 近 {days()} 个交易日</Text>
-          <SnapshotBody snapshot={snapshot()!} days={Number(days())} />
+          <SnapshotBody snapshot={snapshot()!} days={Number(days())} onRetry={retry} />
         </View>
       </If>
         </TabsContent>
