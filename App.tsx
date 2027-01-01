@@ -7,7 +7,7 @@ import { DataPage } from "./src/data-page";
 import { LoginPage } from "./src/pages/login-page";
 import { SettingsPage, openSettingsSection } from "./src/pages/settings-page";
 import { AlertsPage } from "./src/pages/alerts-page";
-import { AgentPage } from "./src/pages/agent-page";
+import { AgentPage, createAgentWorkspace, type AgentHandoff } from "./src/pages/agent-page";
 import { BacktestPage } from "./src/pages/backtest-page";
 import { GalleryPage } from "./src/pages/gallery-page";
 import { HoldingsPage } from "./src/pages/holdings-page";
@@ -16,7 +16,7 @@ import { SignalsPage } from "./src/pages/signals-page";
 import { UsagePage } from "./src/pages/usage-page";
 import { initRouter, navigate, route, unknownRoute } from "./src/router";
 import { restorePreferences } from "./src/store";
-import { getServerOverride, restoreServerConfig } from "./src/server-config";
+import { getServerOverride, resolveServerBase, restoreServerConfig, serverConfigRevision } from "./src/server-config";
 import {
   embeddedServerReadyTick,
   embeddedServerStatus,
@@ -30,23 +30,49 @@ import { checkForUpdate as checkAppUpdate, setDiscoveredUpdate } from "./src/upd
 function App() {
   let startupUpdateChecked = false;
   const query = signal("");
-  const refreshing = signal(false);
+  const agentWorkspace = createAgentWorkspace();
+  const openAgent = (context?: AgentHandoff) => {
+    // Set the handoff before navigation. Generic navigation never replays Home's query.
+    if (context?.text.trim()) agentWorkspace.context.set(context);
+    navigate("agent");
+  };
   const dataRefreshTick = signal(0);
   const authTick = signal(0);
   const authOverride = signal<boolean | null>(null);
+  const authInitialized = signal(false);
   const returnRoute = signal<RouteId>("home");
+  const resetAgentIdentity = () => {
+    agentWorkspace.reset();
+    query.set("");
+  };
+  let backendIdentity = resolveServerBase().base;
+  effect(() => {
+    serverConfigRevision();
+    const identity = resolveServerBase().base;
+    if (identity === backendIdentity) return;
+    backendIdentity = identity;
+    resetAgentIdentity();
+    authOverride.set(null);
+    authTick.set(authTick() + 1);
+  });
 
   const auth = resource(authTick, async (_tick, { signal: abort }) => {
+    const epoch = agentWorkspace.epoch();
     try {
       const status = await fetchAuthStatus(abort);
-      if (status.authEnabled && !status.loggedIn && route() !== "login") {
-        const current = route();
-        if (current !== "login") returnRoute.set(current);
-        navigate("login");
+      if (epoch !== agentWorkspace.epoch()) return null;
+      if (status.authEnabled && !status.loggedIn) {
+        resetAgentIdentity();
+        if (route() !== "login") {
+          returnRoute.set(route());
+          navigate("login");
+        }
       }
       return status;
     } catch {
       return null;
+    } finally {
+      if (epoch === agentWorkspace.epoch()) authInitialized.set(true);
     }
   });
 
@@ -82,12 +108,14 @@ function App() {
     dataRefreshTick.set(dataRefreshTick() + 1);
   });
 
-  const authPending = () => auth.loading() && auth() === undefined;
+  // A backend recheck must not destroy the current settings subpage while it loads.
+  const authPending = () => !authInitialized() && auth.loading() && auth() === undefined;
   const needsLogin = () =>
     authOverride() === false ||
     (authOverride() === null && auth()?.authEnabled === true && auth()?.loggedIn === false);
 
   const enterFromLogin = () => {
+    resetAgentIdentity();
     authOverride.set(true);
     const target = returnRoute();
     returnRoute.set("home");
@@ -96,29 +124,32 @@ function App() {
   };
 
   const afterLogout = () => {
+    resetAgentIdentity();
     authOverride.set(false);
     navigate("login");
     authTick.set(authTick() + 1);
   };
 
   const logoutFromShell = async () => {
+    const epoch = agentWorkspace.epoch();
     try {
       await logout();
     } catch (err) {
+      if (epoch !== agentWorkspace.epoch()) return;
       toast("退出登录失败", { kind: "error", description: errorMessage(err) });
       return;
     }
-    afterLogout();
+    if (epoch === agentWorkspace.epoch()) afterLogout();
   };
 
   const refresh = () => {
-    if (refreshing()) return;
-    refreshing.set(true);
+    if (unknownRoute() || (route() !== "home" && route() !== "data")) {
+      toast("当前页面不支持全局刷新", { kind: "info", description: "请使用页面内的刷新或重试操作。" });
+      return;
+    }
     dataRefreshTick.set(dataRefreshTick() + 1);
-    setTimeout(() => {
-      refreshing.set(false);
-      toast(route() === "data" ? "行情已刷新" : "已刷新", { kind: "success" });
-    }, 300);
+    // Resources refetch independently; their tick is not a completion signal.
+    toast("已请求刷新", { kind: "info", description: "仅请求当前页面数据；加载结果和错误请查看页面。" });
   };
 
   const page = () => {
@@ -140,11 +171,8 @@ function App() {
             query={query()}
             refreshTick={dataRefreshTick()}
             onQuery={(value) => query.set(value)}
-            onPick={(value) => {
-              navigate("agent");
-              query.set(value);
-            }}
-            onOpenAgent={() => navigate("agent")}
+            onPick={(value) => openAgent({ kind: "stock", text: value })}
+            onOpenAgent={(question) => openAgent(question?.trim() ? { kind: "question", text: question } : undefined)}
             onRunScan={() => navigate("screener")}
             onOpenAlerts={() => navigate("alerts")}
             onOpenData={() => navigate("data")}
@@ -155,7 +183,7 @@ function App() {
       case "alerts":
         return <AlertsPage />;
       case "agent":
-        return <AgentPage />;
+        return <AgentPage workspace={agentWorkspace} />;
       case "signals":
         return <SignalsPage />;
       case "holdings":
@@ -189,7 +217,7 @@ function App() {
       </View>
     </If>
     <If when={!authScreen()}>
-      <Shell onRefresh={refresh} refreshing={refreshing()} authEnabled={auth()?.authEnabled === true && auth()?.loggedIn === true} onLogout={logoutFromShell}>
+      <Shell onRefresh={refresh} refreshing={false} authEnabled={auth()?.authEnabled === true && auth()?.loggedIn === true} onLogout={logoutFromShell}>
         {page()}
         <Toaster class="max-w-sm self-end" offset={{ top: 56, right: 16, bottom: null }} />
       </Shell>
