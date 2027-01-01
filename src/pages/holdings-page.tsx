@@ -28,6 +28,8 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuItem,
   Field,
   FieldDescription,
   FieldError,
@@ -58,6 +60,14 @@ import {
   commitPortfolioImport,
   createPortfolioAccount,
   createPortfolioTrade,
+  createCashEntry,
+  createCorporateAction,
+  deleteCashEntry,
+  deleteCorporateAction,
+  fetchCashLedger,
+  fetchCorporateActions,
+  type CashEntry,
+  type CorporateAction,
   deletePortfolioAccount,
   deletePortfolioTrade,
   errorMessage,
@@ -1072,6 +1082,286 @@ function TradesTab(props: {
 }
 
 // ---------------------------------------------------------------------------
+// Cash and corporate-action ledger. Writes are never retried by read recovery.
+// ---------------------------------------------------------------------------
+
+type LedgerKind = "cash" | "action";
+// Object identity belongs to one submitted operation, not a dialog or a prior read.
+type UncertainLedgerWrite = { kind: LedgerKind; accountId: number };
+type CashInput = Parameters<typeof createCashEntry>[0];
+type ActionInput = Parameters<typeof createCorporateAction>[0];
+type LedgerIntent = { operation: "create"; input: CashInput | ActionInput } |
+  { operation: "delete"; entry: CashEntry | CorporateAction };
+const LEDGER_MARKETS: SelectItem[] = [
+  ...MARKET_ITEMS, { value: "jp", title: "日股" }, { value: "kr", title: "韩股" },
+  { value: "tw", title: "台股" }, { value: "au", title: "澳股" },
+];
+function ledgerError(err: unknown): string {
+  return err instanceof ApiError ? `${err.message}（${err.code}，HTTP ${err.status}）` : errorMessage(err);
+}
+function validLedgerDate(text: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text) || text.startsWith("0000")) return false;
+  const date = new Date(`${text}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === text;
+}
+function LedgerDialog(props: {
+  kind: LedgerKind;
+  accounts: PortfolioAccount[];
+  accountId: number | null;
+  locked: boolean;
+  readsPending: boolean;
+  protect: UncertainLedgerWrite | null;
+  setLocked: (value: boolean) => void;
+  setProtect: (value: UncertainLedgerWrite | null) => void;
+  isCurrent: () => boolean;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+  registerRead: (read: () => Promise<void>) => void;
+}) {
+  const cashMode = props.kind === "cash";
+  const title = cashMode ? "现金流水" : "公司行动";
+  const page = signal(1);
+  const reconciled = signal<UncertainLedgerWrite | null>(null);
+  const lastWrite = signal("");
+  const editing = signal(false);
+  const account = signal<number | null>(props.accountId);
+  const date = signal(todayText());
+  const currency = signal("");
+  const value = signal("");
+  const direction = signal("in");
+  const actionType = signal("cash_dividend");
+  const symbol = signal("");
+  const market = signal("cn");
+  const note = signal("");
+  const error = signal("");
+  const outcome = signal("");
+  const readBusy = signal(false);
+  const pending = signal<LedgerIntent | null>(null);
+  const records = resource(
+    () => `${props.accountId ?? "all"}|${page()}`,
+    async (_key, { signal: abort }) => {
+      const requestedPage = page();
+      const params = { account_id: props.accountId ?? undefined, page: requestedPage, page_size: PAGE_SIZE };
+      const result = await (cashMode ? fetchCashLedger(params, abort) : fetchCorporateActions(params, abort));
+      const validPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+      if (props.isCurrent() && page() === requestedPage && requestedPage > validPage) page.set(validPage);
+      return result;
+    },
+  );
+  const items = (): (CashEntry | CorporateAction)[] => records()?.items ?? [];
+  const pages = () => Math.max(1, Math.ceil((records()?.total ?? 0) / PAGE_SIZE));
+  // A pre-write page read must finish before any write, even across dialog/account changes.
+  const blocked = () => props.locked || props.readsPending || props.protect !== null || readBusy();
+  const changed = () => { pending.set(null); error.set(""); outcome.set(""); };
+  const canReconcile = (write: UncertainLedgerWrite | null) => write !== null &&
+    write.kind === props.kind && (props.accountId === null || props.accountId === write.accountId);
+  // Refresh the currently mounted list, even if the write's originating dialog was closed.
+  props.registerRead(async () => {
+    const requestedPage = page();
+    const params = { account_id: props.accountId ?? undefined, page: requestedPage, page_size: PAGE_SIZE };
+    let result = await (cashMode ? fetchCashLedger(params) : fetchCorporateActions(params));
+    if (!props.isCurrent() || page() !== requestedPage) return;
+    const validPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+    if (requestedPage > validPage) {
+      page.set(validPage); reconciled.set(null);
+      result = await (cashMode ? fetchCashLedger({ ...params, page: validPage }) : fetchCorporateActions({ ...params, page: validPage }));
+      if (!props.isCurrent() || page() !== validPage) return;
+    }
+    records.mutate(result);
+  });
+  const begin = () => {
+    if (blocked()) return;
+    changed(); lastWrite.set(""); editing.set(true); value.set(""); symbol.set(""); note.set("");
+    date.set(todayText());
+    const selected = props.accounts.find(item => item.id === account() && item.is_active !== false);
+    currency.set(selected?.base_currency ?? ""); market.set(selected?.market ?? "cn");
+  };
+  const prepare = () => {
+    if (blocked()) return;
+    changed();
+    if (!props.accounts.some(item => item.id === account() && item.is_active !== false)) {
+      error.set("请选择有效的启用账户"); return;
+    }
+    if (!cashMode && !symbol().trim()) { error.set("请输入股票代码"); return; }
+    if (!validLedgerDate(date().trim())) { error.set("请输入有效日期（YYYY-MM-DD）"); return; }
+    const ccy = currency().trim().toUpperCase();
+    if (!/^[A-Z]{3,8}$/.test(ccy)) { error.set("币种须为 3–8 位英文字母"); return; }
+    const number = Number(value());
+    if (cashMode && (!value().trim() || !Number.isFinite(number) || number <= 0)) {
+      error.set("金额必须为大于 0 的有限数值"); return;
+    }
+    if (!cashMode && (!LEDGER_MARKETS.some(item => item.value === market()) ||
+        !["cash_dividend", "split_adjustment"].includes(actionType()))) {
+      error.set("不支持的市场或公司行动类型"); return;
+    }
+    if (cashMode && !["in", "out"].includes(direction())) { error.set("不支持的现金方向"); return; }
+    if (!cashMode && actionType() === "split_adjustment" &&
+        (!value().trim() || !Number.isFinite(number) || number <= 0)) {
+      error.set("拆股比例必须为大于 0 的有限数值"); return;
+    }
+    if (!cashMode && actionType() === "cash_dividend" && value().trim() && (!Number.isFinite(number) || number < 0)) {
+      error.set("每股分红必须为大于等于 0 的有限数值"); return;
+    }
+    const common = { account_id: account()!, currency: ccy, ...(note().trim() ? { note: note().trim() } : {}) };
+    const input: CashInput | ActionInput = cashMode
+      ? { ...common, event_date: date().trim(), direction: direction(), amount: number }
+      : { ...common, effective_date: date().trim(), symbol: symbol().trim().toUpperCase(), market: market(),
+          action_type: actionType(), ...(actionType() === "split_adjustment" ? { split_ratio: number } :
+            value().trim() ? { cash_dividend_per_share: number } : {}) };
+    pending.set({ operation: "create", input });
+  };
+  const refreshReads = async (message = lastWrite()) => {
+    if (readBusy()) return;
+    readBusy.set(true); reconciled.set(null);
+    const write = props.protect;
+    const currentPage = page();
+    try {
+      // An all-account filter is not the submitted account. Read its ledger explicitly.
+      const results = await Promise.allSettled([
+        props.onRefresh(),
+        canReconcile(write) && props.accountId === null
+          ? (cashMode ? fetchCashLedger({ account_id: write!.accountId, page: currentPage, page_size: PAGE_SIZE })
+            : fetchCorporateActions({ account_id: write!.accountId, page: currentPage, page_size: PAGE_SIZE }))
+          : Promise.resolve(),
+      ]);
+      const failure = results.find(result => result.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
+      if (props.isCurrent()) {
+        error.set("");
+        if (write === props.protect && canReconcile(write) && page() === currentPage) reconciled.set(write);
+        if (message) outcome.set(`${message}；相关数据已刷新`);
+      }
+    } catch (err) {
+      if (props.isCurrent()) {
+        if (message) outcome.set(`${message}，但刷新失败；请仅重试读取，勿重复提交`);
+        error.set(ledgerError(err));
+      }
+    } finally { readBusy.set(false); }
+  };
+  const commit = async () => {
+    const intent = pending();
+    if (!intent || blocked() || !props.isCurrent()) return;
+    pending.set(null);
+    const operation: UncertainLedgerWrite = { kind: props.kind,
+      accountId: intent.operation === "create" ? intent.input.account_id : intent.entry.account_id };
+    reconciled.set(null);
+    props.setLocked(true); error.set(""); outcome.set("");
+    try {
+      if (intent.operation === "delete") {
+        const response = cashMode ? await deleteCashEntry(intent.entry.id) : await deleteCorporateAction(intent.entry.id);
+        if (response.deleted !== 1) throw new Error("删除响应无效：未确认删除一条记录");
+      } else {
+        const response = cashMode ? await createCashEntry(intent.input as CashInput) : await createCorporateAction(intent.input as ActionInput);
+        if (!Number.isInteger(response.id) || response.id <= 0) throw new Error("写入响应无效");
+      }
+      // Keep submitted input visible but non-submittable even when a dependent read fails.
+      const message = intent.operation === "delete" ? "已删除" : "已写入";
+      if (props.isCurrent()) { editing.set(false); lastWrite.set(message); }
+      await refreshReads(message);
+    } catch (err) {
+      // Only explicit client rejection permits resubmission. 5xx, parse and transport failures may have committed.
+      const definite = err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408;
+      if (!definite) props.setProtect(operation);
+      if (props.isCurrent()) {
+        error.set(ledgerError(err));
+        if (!definite) outcome.set("写入结果不确定；请先核对流水，勿重复提交");
+      }
+    } finally { props.setLocked(false); }
+  };
+  const summary = () => {
+    const intent = pending();
+    if (!intent) return "";
+    if (intent.operation === "delete") {
+      const entry = intent.entry;
+      return `${accountLabel(props.accounts, entry.account_id)} · #${entry.id} · ${"event_date" in entry ? `${entry.event_date} · ${entry.direction} · ${entry.amount} ${entry.currency}` : `${entry.effective_date} · ${entry.symbol} · ${entry.market} · ${entry.currency} · ${entry.action_type} · ${entry.action_type === "split_adjustment" ? entry.split_ratio ?? "未提供" : entry.cash_dividend_per_share ?? "未提供"}`}`;
+    }
+    const input = intent.input;
+    return `${accountLabel(props.accounts, input.account_id)} · ${"event_date" in input ? `${input.event_date} · ${input.direction === "in" ? "收入 / 存入" : "支出 / 取出"} · ${input.amount}` : `${input.effective_date} · ${input.symbol} · ${input.market} · ${input.action_type === "split_adjustment" ? `拆股 新/旧 ${input.split_ratio}` : `每股分红 ${input.cash_dividend_per_share ?? "未提供"}`}`} ${input.currency}`;
+  };
+  return (
+    <Dialog open={true} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
+      <DialogContent class="sm:max-w-[680px]">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>按当前账户查看历史事件；仅支持新增与删除，不提供修改。</DialogDescription>
+        </DialogHeader>
+        <Scroll class="max-h-[440px]" contentClass="gap-3 py-2">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-xs text-muted-foreground">{props.accountId === null ? "全部账户" : accountLabel(props.accounts, props.accountId)} · 第 {page()} / {pages()} 页</Text>
+            <Button variant="outline" size="xs" disabled={blocked()} onPress={begin} accessibilityLabel={`新增${title}`}><Text class="text-xs text-current">新增{title}</Text></Button>
+          </View>
+          <If when={records.loading() && !records()}><LoadingCard rows={2} label="正在读取账本" /></If>
+          <If when={records.error()}><FieldError>{ledgerError(records.error())}</FieldError></If>
+          <View class="gap-2" accessibilityLabel={`${title}记录`}>
+            <If when={!records.loading() && !records.error() && items().length === 0}><Text class="text-sm text-muted-foreground">暂无账本记录</Text></If>
+            <Each of={items()} key={item => item.id}>
+              {(item) => (
+                <View class="flex-row items-start justify-between gap-2 rounded-(--radius-md) border border-border px-3 py-2">
+                  <View class="min-w-0 flex-1 gap-1">
+                    <Text class="text-sm text-foreground">{accountLabel(props.accounts, item().account_id)} · {"event_date" in item() ? (item() as CashEntry).event_date : (item() as CorporateAction).effective_date}</Text>
+                    <Text class="text-xs text-muted-foreground">{cashMode
+                      ? `${({ in: "收入 / 存入", out: "支出 / 取出" } as Record<string, string>)[(item() as CashEntry).direction] ?? `不支持的方向 ${(item() as CashEntry).direction}`} · ${(item() as CashEntry).amount} ${item().currency}`
+                      : `${(item() as CorporateAction).symbol} · ${(item() as CorporateAction).market} · ${item().currency} · ${(item() as CorporateAction).action_type === "cash_dividend" ? `每股分红 ${(item() as CorporateAction).cash_dividend_per_share ?? "未提供"}` : (item() as CorporateAction).action_type === "split_adjustment" ? `拆股 新/旧 ${(item() as CorporateAction).split_ratio ?? "未提供"}` : `不支持的行动 ${(item() as CorporateAction).action_type}`}`}</Text>
+                    <If when={item().note}><Text class="text-xs text-muted-foreground">{item().note}</Text></If>
+                  </View>
+                  <Button variant="ghost" iconOnly size="xs" disabled={blocked()} onPress={() => { changed(); pending.set({ operation: "delete", entry: item() }); }} accessibilityLabel={`删除账本记录 ${item().id}`}><Icon icon={Trash2} size={14} class="text-current" /></Button>
+                </View>
+              )}
+            </Each>
+          </View>
+          <If when={pages() > 1}>
+            <View class="flex-row justify-center gap-2">
+              <Button variant="ghost" size="xs" disabled={page() <= 1 || props.locked || readBusy() || records.loading()} onPress={() => { changed(); reconciled.set(null); page.set(page() - 1); }} accessibilityLabel="账本上一页"><Text class="text-xs text-current">上一页</Text></Button>
+              <Button variant="ghost" size="xs" disabled={page() >= pages() || props.locked || readBusy() || records.loading()} onPress={() => { changed(); reconciled.set(null); page.set(page() + 1); }} accessibilityLabel="账本下一页"><Text class="text-xs text-current">下一页</Text></Button>
+            </View>
+          </If>
+          <If when={editing()}>
+            <View class="gap-3 rounded-(--radius-md) border border-border p-3">
+              <View class="flex-row flex-wrap gap-3">
+                <Field class="min-w-[160px] flex-1"><FieldLabel><Text>账户</Text></FieldLabel><Select accessibilityLabel="账本账户" disabled={blocked()} items={props.accounts.filter(item => item.is_active !== false).map(item => ({ value: String(item.id), title: item.name }))} value={account() === null ? null : String(account())} placeholder="选择启用账户" onChange={({ value: next }) => { if (blocked()) return; changed(); account.set(next ? Number(next) : null); const selected = props.accounts.find(item => item.id === account()); currency.set(selected?.base_currency ?? ""); market.set(selected?.market ?? "cn"); }} /></Field>
+                <Field class="min-w-[160px] flex-1"><FieldLabel><Text>{cashMode ? "方向" : "行动类型"}</Text></FieldLabel><Select disabled={blocked()} accessibilityLabel={cashMode ? "现金方向" : "行动类型"} items={cashMode ? [{ value: "in", title: "收入 / 存入" }, { value: "out", title: "支出 / 取出" }] : [{ value: "cash_dividend", title: "现金分红" }, { value: "split_adjustment", title: "拆股 / 合股" }]} value={cashMode ? direction() : actionType()} onChange={({ value: next }) => { if (!next || blocked()) return; changed(); if (cashMode) direction.set(next); else actionType.set(next); }} /></Field>
+              </View>
+              <If when={!cashMode}>
+                <View class="flex-row flex-wrap gap-3">
+                  <Field class="min-w-[160px] flex-1"><FieldLabel><Text>股票代码</Text></FieldLabel><Input accessibilityLabel="行动股票代码" disabled={blocked()} value={symbol()} onChange={({ value: next }) => { if (!blocked()) { changed(); symbol.set(next); } }} /></Field>
+                  <Field class="min-w-[160px] flex-1"><FieldLabel><Text>市场</Text></FieldLabel><Select accessibilityLabel="行动市场" disabled={blocked()} items={LEDGER_MARKETS} value={market()} onChange={({ value: next }) => { if (next && !blocked()) { changed(); market.set(next); } }} /></Field>
+                </View>
+              </If>
+              <View class="flex-row flex-wrap gap-3">
+                <Field class="min-w-[160px] flex-1"><FieldLabel><Text>日期</Text></FieldLabel><Input accessibilityLabel="账本日期" disabled={blocked()} value={date()} placeholder="YYYY-MM-DD" onChange={({ value: next }) => { if (!blocked()) { changed(); date.set(next); } }} /></Field>
+                <Field class="min-w-[120px] flex-1"><FieldLabel><Text>币种</Text></FieldLabel><Input accessibilityLabel="账本币种" disabled={blocked()} value={currency()} placeholder="例如 USD" onChange={({ value: next }) => { if (!blocked()) { changed(); currency.set(next); } }} /></Field>
+                <Field class="min-w-[140px] flex-1"><FieldLabel><Text>{cashMode ? "金额" : actionType() === "split_adjustment" ? "新股数 / 旧股数" : "每股分红（可留空）"}</Text></FieldLabel><Input accessibilityLabel="账本数值" disabled={blocked()} value={value()} onChange={({ value: next }) => { if (!blocked()) { changed(); value.set(next); } }} /></Field>
+              </View>
+              <Field><FieldLabel><Text>备注（可选）</Text></FieldLabel><Input accessibilityLabel="账本备注" disabled={blocked()} value={note()} onChange={({ value: next }) => { if (!blocked()) { changed(); note.set(next); } }} /></Field>
+              <Text class="text-xs text-muted-foreground">{cashMode ? "收支影响账户现金；后端不进行余额检查。" : "按代码、市场、币种匹配持仓；拆股比例为新股数 / 旧股数。分红留空表示未提供，不等于确认零分红。"}</Text>
+            </View>
+          </If>
+          <If when={outcome()}><Text class="text-xs text-warning">{outcome()}</Text></If>
+          <If when={props.protect && !outcome()}><Text class="text-xs text-warning">先前写入结果不确定；请先核对流水，勿重复提交。写入保护仍有效。</Text></If>
+          <If when={props.protect}><Text class="text-xs text-muted-foreground">待核对：{accountLabel(props.accounts, props.protect!.accountId)} · {props.protect!.kind === "cash" ? "现金流水" : "公司行动"}。请在该账户或全部账户的对应账本刷新核对。</Text></If>
+          <If when={props.protect && reconciled() === props.protect && canReconcile(props.protect)}>
+            <Text class="text-xs text-muted-foreground">请核对以上流水及账户结果；解除保护只允许开始空白新记录，不会重放先前请求。</Text>
+            <Button variant="outline" size="xs" disabled={props.locked || readBusy()} accessibilityLabel="已核对开始新记录" onPress={() => { props.setProtect(null); reconciled.set(null); editing.set(false); value.set(""); symbol.set(""); note.set(""); lastWrite.set(""); changed(); }}><Text class="text-xs text-current">已核对，开始新记录</Text></Button>
+          </If>
+          <If when={error()}><FieldError>{error()}</FieldError></If>
+        </Scroll>
+        <DialogFooter>
+          <Button variant="ghost" size="sm" disabled={props.locked || readBusy()} onPress={() => refreshReads()} accessibilityLabel="重试账本读取"><Text class="text-sm text-current">刷新 / 核对流水</Text></Button>
+          <Button variant="outline" size="sm" onPress={props.onClose} accessibilityLabel="关闭账本"><Text class="text-sm text-current">关闭</Text></Button>
+          <If when={editing() || outcome()}><Button size="sm" disabled={blocked() || !editing()} onPress={prepare} accessibilityLabel="保存账本记录"><Text class="text-sm text-current">保存记录</Text></Button></If>
+        </DialogFooter>
+        <AlertDialog open={pending() !== null} onOpenChange={({ open, reason }) => { if (!open && reason !== "select") pending.set(null); }}>
+          <AlertDialogContent size="sm">
+            <AlertDialogHeader><AlertDialogTitle>{pending()?.operation === "delete" ? "确认删除账本记录？" : "确认新增账本记录？"}</AlertDialogTitle><AlertDialogDescription>{summary()}。历史持仓与现金会重新计算；同日先现金流水、再公司行动、再交易。公司行动按代码、市场、币种匹配；拆股比例为新 / 旧。现金收支不检查余额。删除不可撤销。</AlertDialogDescription></AlertDialogHeader>
+            <AlertDialogFooter><AlertDialogCancel accessibilityLabel="取消账本确认"><Text class="text-sm text-current">取消</Text></AlertDialogCancel><AlertDialogAction disabled={blocked()} onPress={commit} accessibilityLabel="确认账本写入"><Text class="text-sm text-current">确认</Text></AlertDialogAction></AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // CSV import tab
 // ---------------------------------------------------------------------------
 
@@ -1523,7 +1813,11 @@ export function HoldingsPage() {
   const refreshTick = signal(0);
   const accountDialog = signal(false);
   const tradeDialog = signal(false);
-  const lastUpdated = signal("");
+  const updatedByScope = signal<Record<string, string>>({});
+  const ledgerReadErrors = signal<Record<string, { scope: number | null; method: string; message: string }>>({});
+  const ledgerReadBusy = signal<Record<string, boolean>>({});
+  const scopeKey = (scope: number | null, method: string) => `${scope ?? "all"}|${method}`;
+  const lastUpdated = () => ledgerReadErrors()[scopeKey(accountId(), costMethod())] ? "" : updatedByScope()[scopeKey(accountId(), costMethod())] ?? "";
   const fxBusy = signal(false);
   const fxResult = signal<FxRefreshResult | null>(null);
   const fxError = signal("");
@@ -1533,6 +1827,14 @@ export function HoldingsPage() {
   const editingAccount = signal<PortfolioAccount | null>(null);
   const deletingAccount = signal<PortfolioAccount | null>(null);
   const deletingBusy = signal(false);
+  const ledgerKind = signal<LedgerKind | null>(null);
+  const ledgerLocked = signal(false);
+  const ledgerProtected = signal<UncertainLedgerWrite | null>(null);
+  const ledgerRefreshTick = signal(0);
+  let ledgerRevision = 0;
+  let mountedLedgerRead: (() => Promise<void>) | null = null;
+  const closeLedger = () => { ledgerRevision += 1; mountedLedgerRead = null; ledgerKind.set(null); };
+  const openLedger = (kind: LedgerKind) => { ledgerRevision += 1; mountedLedgerRead = null; ledgerKind.set(kind); };
 
   const accounts = resource(
     () => `accounts|${refreshTick()}`,
@@ -1558,7 +1860,40 @@ export function HoldingsPage() {
   const accountList = (): PortfolioAccount[] => accounts()?.accounts ?? [];
   const refresh = () => {
     refreshTick.set(refreshTick() + 1);
-    lastUpdated.set(new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }));
+  };
+
+  const refreshLedgerResults = async (scope = accountId(), method = costMethod()) => {
+    const key = scopeKey(scope, method);
+    // A page-level retry and a dialog refresh must not race for the same scope.
+    if (ledgerReadBusy()[key]) throw new Error("正在读取该账户结果，请稍后核对");
+    ledgerReadBusy.set({ ...ledgerReadBusy(), [key]: true });
+    const current = () => scope === accountId() && method === costMethod();
+    const params = { account_id: scope ?? undefined };
+    try {
+      const results = await Promise.allSettled([
+        fetchPortfolioAccounts().then(result => { accounts.mutate(result); }),
+        fetchPortfolioSnapshot({ ...params, cost_method: method as "fifo" | "avg" }).then(result => { if (current()) snapshot.mutate(result); }),
+        fetchPortfolioRisk({ ...params, cost_method: method as "fifo" | "avg" }).then(result => { if (current()) risk.mutate(result); }),
+        fetchPortfolioTrades({ ...params, page: 1, page_size: PAGE_SIZE }),
+        fetchCashLedger({ ...params, page: 1, page_size: PAGE_SIZE }),
+        fetchCorporateActions({ ...params, page: 1, page_size: PAGE_SIZE }),
+        mountedLedgerRead?.() ?? Promise.resolve(),
+      ]);
+      ledgerRefreshTick.set(ledgerRefreshTick() + 1);
+      const names = ["账户", "持仓快照", "风险报告", "交易流水", "现金流水", "公司行动", "当前账本"];
+      const messages = results.flatMap((result, index) => result.status === "rejected" ? [`${names[index]}：${ledgerError(result.reason)}`] : []);
+      if (messages.length) {
+        const message = messages.join("；");
+        ledgerReadErrors.set({ ...ledgerReadErrors(), [key]: { scope, method, message } });
+        throw new Error(message);
+      }
+      const remaining = { ...ledgerReadErrors() };
+      delete remaining[key];
+      ledgerReadErrors.set(remaining);
+      updatedByScope.set({ ...updatedByScope(), [key]: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) });
+    } finally {
+      ledgerReadBusy.set({ ...ledgerReadBusy(), [key]: false });
+    }
   };
 
   const doRefreshFx = async () => {
@@ -1637,6 +1972,10 @@ export function HoldingsPage() {
         description="账户、交易流水、FIFO 成本、风险与券商 CSV 导入。"
         action={
           <View class="flex-row flex-wrap items-center gap-2">
+            <DropdownMenu trigger={<Button variant="outline" size="sm" accessibilityLabel="账本操作"><Icon icon={Wallet} size={14} class="text-current" /><Text class="text-sm text-current">账本</Text></Button>}>
+              <DropdownMenuItem onSelect={() => openLedger("cash")} accessibilityLabel="查看现金流水">现金流水</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => openLedger("action")} accessibilityLabel="查看公司行动">公司行动</DropdownMenuItem>
+            </DropdownMenu>
             <Button variant="outline" onPress={() => accountDialog.set(true)} accessibilityLabel="新建账户">
               <Icon icon={Plus} size={16} class="text-current" />
               <Text class="text-sm text-current">新建账户</Text>
@@ -1698,7 +2037,7 @@ export function HoldingsPage() {
           <Select
             items={[{ value: "", title: "全部账户" }, ...accountList().map((item) => ({ value: String(item.id), title: item.name }))]}
             value={accountId() === null ? "" : String(accountId())}
-            onChange={({ value }) => accountId.set(value ? Number(value) : null)}
+            onChange={({ value }) => { closeLedger(); accountId.set(value ? Number(value) : null); }}
             accessibilityLabel="持仓账户"
           />
         </Field>
@@ -1715,6 +2054,14 @@ export function HoldingsPage() {
           <Text class="text-xs text-muted-foreground">更新于 {lastUpdated()}</Text>
         </If>
       </View>
+
+      <Each of={Object.entries(ledgerReadErrors())} key={entry => entry[0]}>
+        {(entry) => <View class="gap-2 rounded-(--radius-md) border border-border p-3">
+          <Text class="text-xs text-warning">账本写入后的数据读取失败；当前数值可能过期。{entry()[1].scope === null ? "全部账户" : accountLabel(accountList(), entry()[1].scope!)} · {entry()[1].method}</Text>
+          <FieldError>{entry()[1].message}</FieldError>
+          <Button variant="outline" size="xs" disabled={ledgerLocked() || ledgerReadBusy()[entry()[0]]} accessibilityLabel={`重试持仓账本读取 ${entry()[0]}`} onPress={() => { void refreshLedgerResults(entry()[1].scope, entry()[1].method).catch(() => {}); }}><Text class="text-xs text-current">仅重试读取</Text></Button>
+        </View>}
+      </Each>
 
       <Tabs value={tab()} onChange={({ value }) => { tab.set(value); scrollRef()?.scrollTo({ y: 0, animated: false }); }} class="min-h-0">
         <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
@@ -1786,7 +2133,7 @@ export function HoldingsPage() {
             accountId={accountId()}
             onAccount={accountId.set}
             onCreate={() => tradeDialog.set(true)}
-            refreshTick={refreshTick()}
+            refreshTick={refreshTick() + ledgerRefreshTick()}
             onChanged={refresh}
             onRefresh={refresh}
           />
@@ -1797,6 +2144,17 @@ export function HoldingsPage() {
         </TabsContent>
       </Tabs>
 
+      <If when={ledgerKind()}>
+        {() => {
+          const revision = ledgerRevision;
+          const scope = accountId();
+          return <LedgerDialog kind={ledgerKind()!} accounts={accountList()} accountId={scope}
+            locked={ledgerLocked()} readsPending={Object.values(ledgerReadBusy()).some(Boolean)}
+            protect={ledgerProtected()} setLocked={ledgerLocked.set} setProtect={ledgerProtected.set}
+            isCurrent={() => ledgerRevision === revision && accountId() === scope && ledgerKind() !== null}
+            onClose={closeLedger} onRefresh={() => refreshLedgerResults()} registerRead={read => { mountedLedgerRead = read; }} />;
+        }}
+      </If>
       <AccountDialog
         open={accountDialog()}
         onClose={() => accountDialog.set(false)}

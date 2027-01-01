@@ -422,23 +422,63 @@ function researchSourceText(source: unknown): string {
   }
 }
 
-export function AgentPage() {
+export interface AgentHandoff {
+  kind: "stock" | "question";
+  text: string;
+}
+
+// App owns the conversation, not the mounted page. Page resources still unmount normally.
+export function createAgentWorkspace() {
+  const state = {
+    epoch: signal(0),
+    sessionsTick: signal(0),
+    deletingSession: signal<string | null>(null),
+    context: signal<AgentHandoff | null>(null),
+    draft: signal(""),
+    activeSession: signal<string | null>(null),
+    turns: signal<ChatTurn[]>([]),
+    selectedStrategyId: signal(""),
+    orchestrateMode: signal(false),
+    pending: signal(false),
+    background: signal(false),
+    loadingSession: signal(false),
+    chatError: signal<string | null>(null),
+    chatUnavailable: signal(false),
+    streamController: signal<AbortController | null>(null),
+  };
+  return {
+    ...state,
+    reset: () => {
+      // Invalidate first: an abort/rejection may complete an old operation immediately.
+      state.epoch.set(state.epoch() + 1);
+      state.streamController()?.abort();
+      state.streamController.set(null);
+      state.context.set(null);
+      state.draft.set("");
+      state.activeSession.set(null);
+      state.turns.set([]);
+      state.selectedStrategyId.set("");
+      state.orchestrateMode.set(false);
+      state.pending.set(false);
+      state.background.set(false);
+      state.loadingSession.set(false);
+      state.deletingSession.set(null);
+      state.chatError.set(null);
+      state.chatUnavailable.set(false);
+      state.sessionsTick.set(state.sessionsTick() + 1);
+    },
+  };
+}
+
+export function AgentPage(props: { workspace?: ReturnType<typeof createAgentWorkspace> } = {}) {
+  const workspace = props.workspace ?? createAgentWorkspace();
+  const { draft, activeSession, turns, selectedStrategyId, orchestrateMode, pending, background,
+    loadingSession, chatError, chatUnavailable, streamController, sessionsTick, deletingSession } = workspace;
   let sidebarTrigger: ViewRef | undefined;
   const sidebarOpen = signal(false);
   const narrow = () => windowSize().width < 768;
   const refreshTick = signal(0);
-  const sessionsTick = signal(0);
-  const selectedStrategyId = signal("");
-  const activeSession = signal<string | null>(null);
-  const turns = signal<ChatTurn[]>([]);
-  const draft = signal("");
-  const pending = signal(false);
-  const loadingSession = signal(false);
-  const chatError = signal<string | null>(null);
-  const chatUnavailable = signal(false);
   const formError = signal("");
-  const background = signal(false);
-  const orchestrateMode = signal(false);
   const showStrategyForm = signal(false);
   const newStrategyCategory = signal("");
   const newStrategyDescription = signal("");
@@ -450,7 +490,6 @@ export function AgentPage() {
   const deletingStrategy = signal<string | null>(null);
   const pendingDeleteSession = signal<{ id: string; title: string } | null>(null);
   const pendingDeleteStrategy = signal<AgentStrategy | null>(null);
-  const streamController = signal<AbortController | null>(null);
   const exportResult = signal<string | null>(null);
   const exportFormat = signal<"markdown" | "json">("markdown");
   const exporting = signal<"markdown" | "json" | "">("");
@@ -462,13 +501,13 @@ export function AgentPage() {
   const researchError = signal("");
   const researchResult = signal<AgentResearchResult | null>(null);
 
-  const strategies = resource(refreshTick, async (_tick, { signal: abort }) =>
+  const strategies = resource(() => `${workspace.epoch()}:${refreshTick()}`, async (_tick, { signal: abort }) =>
     fetchAgentStrategies(abort),
   );
-  const skills = resource(refreshTick, async (_tick, { signal: abort }) =>
+  const skills = resource(() => `${workspace.epoch()}:${refreshTick()}`, async (_tick, { signal: abort }) =>
     fetchAgentSkills(abort),
   );
-  const status = resource(refreshTick, async (_tick, { signal: abort }) =>
+  const status = resource(() => `${workspace.epoch()}:${refreshTick()}`, async (_tick, { signal: abort }) =>
     fetchAgentStatus(abort),
   );
   const sessions = resource(sessionsTick, async (_tick, { signal: abort }) =>
@@ -496,6 +535,7 @@ export function AgentPage() {
     sessionsTick.set(sessionsTick() + 1);
   };
   const refreshSessions = () => sessionsTick.set(sessionsTick() + 1);
+  const conversationBusy = () => pending() || background() || loadingSession() || deletingSession() !== null;
 
   const submitResearch = async () => {
     if (researchBusy()) return;
@@ -531,7 +571,7 @@ export function AgentPage() {
     turns.set(turns().map((item) => (item.id === id ? patch(item) : item)));
   };
 
-  const newSession = () => {
+  const clearConversation = () => {
     activeSession.set(null);
     turns.set([]);
     chatError.set(null);
@@ -541,8 +581,13 @@ export function AgentPage() {
     exportError.set(null);
   };
 
+  const newSession = () => {
+    if (!conversationBusy()) clearConversation();
+  };
+
   const openSession = async (sessionId: string) => {
-    if (loadingSession()) return;
+    if (conversationBusy()) return;
+    const epoch = workspace.epoch();
     sidebarOpen.set(false);
     activeSession.set(sessionId);
     turns.set([]);
@@ -553,31 +598,41 @@ export function AgentPage() {
     loadingSession.set(true);
     try {
       const detail = await fetchAgentSessionMessages(sessionId);
+      if (epoch !== workspace.epoch()) return;
       turns.set((detail.messages ?? []).map(turnOf));
       const selected = detail.session_state?.selected_skill_ids;
       if (selected && selected.length > 0) selectedStrategyId.set(selected[0]);
     } catch (err) {
+      if (epoch !== workspace.epoch()) return;
       chatError.set(errorMessage(err));
     } finally {
-      loadingSession.set(false);
+      if (epoch === workspace.epoch()) loadingSession.set(false);
     }
   };
 
   const removeSession = (sessionId: string, title: string) => {
+    if (conversationBusy()) return;
     pendingDeleteSession.set({ id: sessionId, title });
   };
 
   const doRemoveSession = async () => {
     const target = pendingDeleteSession();
-    if (!target) return;
+    if (!target || conversationBusy()) return;
+    const epoch = workspace.epoch();
+    deletingSession.set(target.id);
     try {
       await deleteAgentSession(target.id);
-      if (activeSession() === target.id) newSession();
+      if (epoch !== workspace.epoch()) return;
+      // Deletion owns the conversation lock, even if its dialog/page was dismissed.
+      if (activeSession() === target.id) clearConversation();
       pendingDeleteSession.set(null);
       refreshSessions();
       toast("会话已删除", { kind: "success", description: target.title });
     } catch (err) {
+      if (epoch !== workspace.epoch()) return;
       toast("删除会话失败", { kind: "error", description: errorMessage(err) });
+    } finally {
+      if (epoch === workspace.epoch()) deletingSession.set(null);
     }
   };
 
@@ -624,18 +679,21 @@ export function AgentPage() {
   const doRemoveStrategy = async () => {
     const strategy = pendingDeleteStrategy();
     if (!strategy || deletingStrategy()) return;
+    const epoch = workspace.epoch();
     const identifier = strategy.id || strategy.name;
     deletingStrategy.set(identifier);
     try {
       await deleteAgentStrategy(identifier);
+      if (epoch !== workspace.epoch()) return;
       if (selectedStrategyId() === strategy.id) selectedStrategyId.set("");
       pendingDeleteStrategy.set(null);
       strategies.refetch();
       toast("策略已删除", { kind: "success", description: strategy.name });
     } catch (err) {
+      if (epoch !== workspace.epoch()) return;
       toast("删除策略失败", { kind: "error", description: errorMessage(err) });
     } finally {
-      deletingStrategy.set(null);
+      if (epoch === workspace.epoch()) deletingStrategy.set(null);
     }
   };
 
@@ -784,7 +842,8 @@ export function AgentPage() {
       formError.set("请输入股票代码或问题");
       return;
     }
-    if (pending() || background()) return;
+    if (conversationBusy()) return;
+    const epoch = workspace.epoch();
     formError.set("");
     chatError.set(null);
     chatUnavailable.set(false);
@@ -805,6 +864,7 @@ export function AgentPage() {
           session_id: activeSession(),
           skills: strategy ? [strategy] : null,
         });
+        if (epoch !== workspace.epoch()) return;
         if (response.session_id) activeSession.set(response.session_id);
         patchTurn(assistantTurn.id, (item) => ({
           ...item,
@@ -823,12 +883,14 @@ export function AgentPage() {
         },
         {
           onEvent: (event) => {
+            if (epoch !== workspace.epoch()) return;
             if (event.type === "RUN_FINISHED") finished = true;
             handleStreamEvent(assistantTurn.id, event);
           },
         },
         controller.signal,
       );
+      if (epoch !== workspace.epoch()) return;
       patchTurn(assistantTurn.id, (item) => {
         if (!item.content && item.tools.length === 0 && !item.a2ui) {
           return { ...item, content: "（空响应）", streaming: false };
@@ -837,6 +899,7 @@ export function AgentPage() {
       });
       if (finished) refreshSessions();
     } catch (err) {
+      if (epoch !== workspace.epoch()) return;
       if ((err as { name?: string })?.name === "AbortError" || controller.signal.aborted) {
         stopped = true;
         patchTurn(assistantTurn.id, (item) => ({
@@ -856,9 +919,11 @@ export function AgentPage() {
         patchTurn(assistantTurn.id, (item) => ({ ...item, streaming: false }));
       }
     } finally {
-      streamController.set(null);
-      pending.set(false);
-      if (stopped) refreshSessions();
+      if (epoch === workspace.epoch()) {
+        streamController.set(null);
+        pending.set(false);
+        if (stopped) refreshSessions();
+      }
     }
   };
 
@@ -872,7 +937,8 @@ export function AgentPage() {
       formError.set("请输入股票代码或问题");
       return;
     }
-    if (pending() || background()) return;
+    if (conversationBusy()) return;
+    const epoch = workspace.epoch();
     formError.set("");
     chatError.set(null);
     chatUnavailable.set(false);
@@ -888,6 +954,7 @@ export function AgentPage() {
         session_id: activeSession(),
         skills: strategy ? [strategy] : null,
       });
+      if (epoch !== workspace.epoch()) return;
       if (created.session_id) activeSession.set(created.session_id);
       let current = created;
       let attempts = 0;
@@ -895,7 +962,9 @@ export function AgentPage() {
         if (attempts >= 240) throw new Error("后台任务等待超时");
         attempts += 1;
         await new Promise((resolve) => setTimeout(resolve, 150));
+        if (epoch !== workspace.epoch()) return;
         current = await fetchAgentRun(created.run_id);
+        if (epoch !== workspace.epoch()) return;
       }
       if (current.session_id) activeSession.set(current.session_id);
       if (current.status === "failed") {
@@ -915,6 +984,7 @@ export function AgentPage() {
         refreshSessions();
       }
     } catch (err) {
+      if (epoch !== workspace.epoch()) return;
       if (isServiceUnavailable(err)) {
         chatUnavailable.set(true);
         chatError.set(errorMessage(err));
@@ -925,7 +995,7 @@ export function AgentPage() {
       }
       patchTurn(assistantTurn.id, (item) => ({ ...item, streaming: false }));
     } finally {
-      background.set(false);
+      if (epoch === workspace.epoch()) background.set(false);
     }
   };
 
@@ -975,6 +1045,7 @@ export function AgentPage() {
                         <Button
                           variant="ghost"
                           class={AGENT_CONTENT_ROW}
+                          disabled={conversationBusy()}
                           onPress={() => openSession(item().session_id)}
                           accessibilityLabel={`打开会话 ${item().title}`}
                         >
@@ -995,6 +1066,7 @@ export function AgentPage() {
                           iconOnly
                           class="shrink-0"
                           accessibilityLabel={`删除会话 ${item().title}`}
+                          disabled={conversationBusy()}
                           onPress={() => removeSession(item().session_id, item().title)}
                         >
                           <Icon icon={Trash2} size={14} class="text-destructive" />
@@ -1219,6 +1291,33 @@ export function AgentPage() {
           description="选择内置策略，围绕个股与市场向 AI 助手提问并保留会话记录。"
           badge={headerBadge()}
         />
+        <If when={workspace.context()}>
+          <View class="gap-2 rounded-(--radius-sm) border border-border bg-card px-3 py-2">
+            <Text class="text-xs font-medium text-foreground">
+              首页带入{workspace.context()?.kind === "stock" ? "股票" : "问题"} · 尚未发送
+            </Text>
+            <Scroll class="max-h-20">
+              <Text class="text-xs text-foreground" accessibilityLabel="首页带入内容">{workspace.context()?.text}</Text>
+            </Scroll>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Button variant="outline" size="xs" disabled={conversationBusy()}
+                accessibilityLabel="用首页内容替换当前草稿"
+                onPress={() => {
+                  const context = workspace.context();
+                  if (!context) return;
+                  draft.set(context.text);
+                  workspace.context.set(null);
+                  formError.set("");
+                  panelMode.set("chat");
+                }}>
+                <Text class="text-xs text-current">替换当前草稿（不发送）</Text>
+              </Button>
+              <Button variant="ghost" size="xs" accessibilityLabel="取消首页带入" onPress={() => workspace.context.set(null)}>
+                <Text class="text-xs text-current">取消带入（保留草稿）</Text>
+              </Button>
+            </View>
+          </View>
+        </If>
         <If when={status() && !status()?.available}>
           <Alert variant="warning" icon="info" role="none">
             <AlertTitle>Agent 后端当前不可用</AlertTitle>
@@ -1324,7 +1423,7 @@ export function AgentPage() {
                     </DropdownMenuItem>
                   </DropdownMenu>
                 </If>
-                <Button variant="outline" size="xs" onPress={newSession} accessibilityLabel="开始新会话">
+                <Button variant="outline" size="xs" onPress={newSession} disabled={conversationBusy()} accessibilityLabel="开始新会话">
                   <Icon icon={Plus} size={14} class="text-current" />
                   <Text class="text-xs text-current">新会话</Text>
                 </Button>
@@ -1417,7 +1516,7 @@ export function AgentPage() {
                       placeholder="输入股票代码或问题，例如：分析 600519 的均线趋势"
                       accessibilityLabel="策略问股输入"
                       cleanable={true}
-                      disabled={pending() || background()}
+                      disabled={conversationBusy()}
                     />
                   </View>
                   <If when={pending() && !orchestrateMode()}>
@@ -1428,7 +1527,7 @@ export function AgentPage() {
                   <Button
                     onPress={() => send()}
                     loading={pending()}
-                    disabled={pending() || background()}
+                    disabled={conversationBusy()}
                     accessibilityLabel="发送问题"
                   >
                     <Icon icon={Sparkles} size={16} class="text-current" />
@@ -1449,7 +1548,7 @@ export function AgentPage() {
                     size="sm"
                     onPress={() => runBackground()}
                     loading={background()}
-                    disabled={pending() || background()}
+                    disabled={conversationBusy()}
                     accessibilityLabel="后台执行"
                   >
                     <Text class="text-xs text-current">后台执行</Text>
