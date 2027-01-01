@@ -946,6 +946,10 @@ fn run_row_json(
 const INTERRUPTED_RUN_ERROR: &str = "agent run interrupted by process restart";
 const MISSING_TERMINAL_EVENT_ERROR: &str = "agent stream ended without a terminal event";
 
+struct AgentRunRecoveryState {
+    recovered: usize,
+}
+
 /// Mark active persisted runs as interrupted without replaying them.
 pub fn recover_agent_runs(db: &Database) -> Result<usize, String> {
     let mut conn = db.connection().map_err(|error| error.to_string())?;
@@ -959,6 +963,14 @@ pub fn recover_agent_runs(db: &Database) -> Result<usize, String> {
         .map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;
     Ok(changed)
+}
+
+/// Run recovery once for this process-local database owner.
+pub fn recover_agent_runs_once(db: &Database) -> Result<usize, String> {
+    db.owner_local::<AgentRunRecoveryState, String>(|| {
+        recover_agent_runs(db).map(|recovered| AgentRunRecoveryState { recovered })
+    })
+    .map(|state| state.recovered)
 }
 
 /// Persist one terminal outcome, preserving rows already finalized by recovery.
@@ -1750,6 +1762,40 @@ mod tests {
         assert!(rows[1].2.is_some());
         assert_eq!(rows[2].0, "failed");
         assert_eq!(rows[2].1.as_deref(), Some("already failed"));
+    }
+
+    #[test]
+    fn recover_agent_runs_only_once_per_database_owner() {
+        let (_, db) = base_state();
+        let now = Utc::now().to_rfc3339();
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES (?1, ?2, 'running', ?2, ?3)",
+            params!["first-run", "sess-once", now],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_agent_runs_once(&db).unwrap(), 1);
+
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES (?1, ?2, 'running', ?2, ?3)",
+            params!["live-run", "sess-once", now],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_agent_runs_once(&db).unwrap(), 1);
+        let conn = db.connection().unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM agent_runs WHERE run_id = 'live-run'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
     }
 
     #[test]

@@ -551,7 +551,7 @@ fn api_state(
         .or_else(|| screening.as_ref().map(|service| service.database.clone()));
     if let Some(database) = database {
         state.extensions.insert_arc(database.clone());
-        match dsa_service_agent_api::recover_agent_runs(&database) {
+        match dsa_service_agent_api::recover_agent_runs_once(&database) {
             Ok(recovered) if recovered > 0 => {
                 tracing::info!(recovered, "recovered interrupted agent runs")
             }
