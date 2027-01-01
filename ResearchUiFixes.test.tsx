@@ -1,25 +1,10 @@
-import { expect, open, test, type App, type ColorScheme } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 import { SERVER_BASE_KEY } from "./src/server-config";
 import { API, researchRoutes } from "./VisualResearchPages.support";
-import { dataBranches } from "./VisualResearchPages.data";
-import { screeningRoutes } from "./VisualResearchPages.fixtures";
 import { captureVisual } from "./VisualTestCapture";
+import { launch, longLine } from "./ResearchUiFixes.support";
 
-const longLine = "MarkdownLongLine_".repeat(32);
 const root = "screenshots/full-ui-2027-01-01/research-fixes";
-async function launch(scheme: ColorScheme): Promise<App> {
-  return open("./App.tsx", {
-    platform: "macos", width: 1280, height: 820, colorScheme: scheme, locale: "zh-CN",
-    storage: { [SERVER_BASE_KEY]: API, "dsa.appearance.v1": scheme, "dsa.language.v1": "zh-CN" },
-    network: {
-      ...researchRoutes(), ...dataBranches, ...screeningRoutes(),
-      [`GET ${API}/api/v1/screening/status`]: { body: { enabled: true, available: true, engine: "screening-core", contract_version: "v1", version: "0.2.0", strategy_count: 1, supported_markets: ["cn"], runs_persisted: 1 } },
-      [`GET ${API}/api/v1/screening/hotspots?top=10`]: { body: { enabled: true, hotspots: [], hotspot_count: 0 } },
-      [`GET ${API}/api/v1/history/1`]: { body: { id: 1, stock_code: "600519", stock_name: "贵州茅台", sentiment_score: 75, analysis_summary: "趋势向好" } },
-      [`GET ${API}/api/v1/history/1/markdown`]: { body: { content: `# 贵州茅台分析\n\n趋势向好，建议关注量能。\n\n${longLine}\n\n报告阅读终点` } },
-    },
-  });
-}
 function noWrites(app: App) {
   expect(app.requests().filter((request) => request.method !== "GET")).toEqual([]);
 }
