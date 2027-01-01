@@ -568,6 +568,7 @@ fn api_state(
         let worker = alert_worker::build_alert_worker(
             alerts.clone(),
             market.clone(),
+            portfolio.clone(),
             notify.clone(),
         );
         let scheduler = alert_worker::scheduler_for_worker(worker);

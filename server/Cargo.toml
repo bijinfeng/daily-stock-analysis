@@ -183,6 +183,7 @@ dsa-service-usage-api = { path = "../crates/dsa-service-usage-api" }
 dsa-service-screening-api = { path = "../crates/dsa-service-screening-api" }
 dsa-service-decision-signals-api = { path = "../crates/dsa-service-decision-signals-api" }
 dsa-service-alert-api = { path = "../crates/dsa-service-alert-api" }
+dsa-service-config = { path = "../crates/dsa-service-config" }
 dsa-service-backtest-api = { path = "../crates/dsa-service-backtest-api" }
 dsa-service-http = { path = "../crates/dsa-service-http" }
 dsa-service-jobs = { path = "../crates/dsa-service-jobs" }
