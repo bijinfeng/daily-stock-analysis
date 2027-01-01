@@ -22,5 +22,5 @@ serde_json.workspace = true
 async-trait.workspace = true
 dsa-ui-api = { path = "../dsa-ui-api" }
 http-body-util.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

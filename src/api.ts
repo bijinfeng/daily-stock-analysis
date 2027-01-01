@@ -17,6 +17,17 @@ export class ApiError extends Error {
   }
 }
 
+/** Acquisition freshness, not the trade date or the provider's quote as-of time.
+ * Unknown legacy/imported fetch times are null and always stale. */
+export interface MarketFreshness {
+  source: string;
+  fetched_at: number | null; // Unix seconds
+  age_seconds: number | null;
+  stale: boolean;
+  max_age_seconds: number;
+  cache: "none" | "memory" | "sqlite";
+}
+
 export interface StockQuote {
   stock_code: string;
   stock_name: string;
@@ -30,6 +41,7 @@ export interface StockQuote {
   volume: number;
   amount: number | null;
   update_time: string;
+  freshness?: MarketFreshness;
 }
 
 export interface KLineBar {
@@ -50,6 +62,7 @@ export interface StockHistory {
   data: KLineBar[];
   price_adjustment: string;
   ohlc_synthesized: boolean;
+  freshness?: MarketFreshness;
 }
 
 export interface MarketSnapshot {
@@ -2197,7 +2210,8 @@ export function runSchedulerNow(): Promise<SchedulerRunResult> {
 
 export interface DataOverview {
   generated_at?: string;
-  providers?: { id: string; enabled: boolean; healthy: boolean; latency_ms?: number | null; last_error?: string | null }[];
+  capability_symbol?: string;
+  providers?: { id: string; enabled: boolean; healthy: boolean; latency_ms?: number | null; last_error?: string | null; realtime_quote?: boolean; daily_history?: boolean }[];
   provider_order?: string[];
   cache?: { hits: number; misses: number };
   datasets?: { name: string; rows: number; from_date?: string | null; to_date?: string | null }[];

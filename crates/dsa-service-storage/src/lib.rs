@@ -624,6 +624,12 @@ pub const MIGRATIONS: &[Migration] = &[
               SET called_at = strftime('%Y-%m-%dT%H:%M:%SZ', called_at, '-8 hours')\n\
               WHERE length(called_at) = 19 AND substr(called_at, 11, 1) = ' ';",
     },
+    Migration {
+        version: 14,
+        name: "market_history_fetched_at",
+        // NULL is intentional: legacy rows have no known acquisition time.
+        sql: "ALTER TABLE stock_daily ADD COLUMN fetched_at INTEGER;",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
