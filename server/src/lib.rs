@@ -551,6 +551,13 @@ fn api_state(
         .or_else(|| screening.as_ref().map(|service| service.database.clone()));
     if let Some(database) = database {
         state.extensions.insert_arc(database.clone());
+        match dsa_service_agent_api::recover_agent_runs_once(&database) {
+            Ok(recovered) if recovered > 0 => {
+                tracing::info!(recovered, "recovered interrupted agent runs")
+            }
+            Ok(_) => {}
+            Err(error) => panic!("failed to recover interrupted agent runs: {error}"),
+        }
         #[cfg(feature = "agent-core")]
         {
             let mut agent = agent_core::AgentService::new(database);
@@ -938,6 +945,49 @@ mod tests {
         let db = Arc::new(Database::in_memory().unwrap());
         db.migrate().unwrap();
         register_builtin_plugins_with(host, "test", transport, db)
+    }
+
+    #[test]
+    fn agent_runs_recover_before_serving() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let database = runtime.database.clone();
+        let conn = database.connection().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(run_id, session_id, status, thread_id, started_at) VALUES ('startup-run', 'startup-session', 'running', 'startup-session', '2027-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let _app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            None,
+            None,
+            None,
+        );
+
+        let conn = database.connection().unwrap();
+        let row: (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, error, finished_at FROM agent_runs WHERE run_id = 'startup-run'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "failed");
+        assert!(row.1.as_deref().unwrap().contains("interrupted"));
+        assert!(row.2.is_some());
     }
 
     #[test]
