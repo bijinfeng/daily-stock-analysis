@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
-use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::header;
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
@@ -15,7 +15,7 @@ use dsa_service_config::{
     load_watchlist, save_watchlist, validate_watchlist_code, watchlist_match_key,
 };
 use dsa_service_storage::Database;
-use market_core::{DailyBar, MarketRegistry, Quote};
+use market_core::{DailyBar, MarketData, MarketRegistry, ProviderOperation, Quote};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -42,7 +42,9 @@ async fn quote(
     let registry = registry(&state)?;
     let code = validate_code(&stock_code)?;
     let quote = lookup_quote(&registry, &code).await?;
-    Ok(Json(quote.to_legacy_json()))
+    let mut body = quote.data.to_legacy_json();
+    body["freshness"] = json!(quote.freshness);
+    Ok(Json(body))
 }
 
 async fn history(
@@ -65,10 +67,28 @@ async fn history(
         )));
     }
     let bars = lookup_history(&registry, &code, query.days as usize).await?;
-    Ok(Json(history_response(&code, &query.period, &bars)))
+    let mut body = history_response(&code, &query.period, &bars.data);
+    body["freshness"] = json!(bars.freshness);
+    Ok(Json(body))
 }
 
-async fn data_overview(State(state): State<Arc<ApiState>>) -> Json<Value> {
+#[derive(Deserialize)]
+struct CapabilityQuery {
+    #[serde(default = "default_capability_symbol")]
+    symbol: String,
+}
+
+fn default_capability_symbol() -> String {
+    "600519".into()
+}
+
+async fn data_overview(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<CapabilityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    // Support is market-specific; the default preserves the A-share overview.
+    // Capability means implementation support, not a promise of provider health.
+    let symbol = validate_code(&query.symbol)?;
     let registry = state.extension::<MarketRegistry>();
     let providers: Vec<Value> = registry
         .as_ref()
@@ -83,6 +103,12 @@ async fn data_overview(State(state): State<Arc<ApiState>>) -> Json<Value> {
                         "healthy": health.healthy,
                         "latency_ms": health.latency_ms,
                         "last_error": health.last_error,
+                        "realtime_quote": registry.provider(&health.id).is_some_and(|provider| {
+                            provider.supports(&symbol, ProviderOperation::Quote)
+                        }),
+                        "daily_history": registry.provider(&health.id).is_some_and(|provider| {
+                            provider.supports(&symbol, ProviderOperation::History)
+                        }),
                     })
                 })
                 .collect()
@@ -103,15 +129,23 @@ async fn data_overview(State(state): State<Arc<ApiState>>) -> Json<Value> {
         .extension::<Database>()
         .map(|db| dataset_stats(&db))
         .unwrap_or_default();
-    Json(json!({
+    Ok(Json(json!({
         "generated_at": Utc::now().to_rfc3339(),
+        "capability_symbol": symbol,
         "providers": providers,
         "provider_order": provider_order,
         "cache": cache,
         "datasets": datasets,
         "capabilities": {
-            "realtime_quote": true,
-            "daily_history": true,
+            "realtime_quote": registry.as_ref().is_some_and(|registry| {
+                registry.supports_operation(&symbol, ProviderOperation::Quote)
+            }),
+            "daily_history": registry.as_ref().is_some_and(|registry| {
+                registry.supports_operation(&symbol, ProviderOperation::History)
+            }),
+            "sqlite_history_fallback": registry.as_ref().is_some_and(|registry| {
+                registry.has_history_store()
+            }),
             "intraday": false,
             "fundamentals": false,
             "news": false,
@@ -119,7 +153,7 @@ async fn data_overview(State(state): State<Arc<ApiState>>) -> Json<Value> {
             "screening": true,
             "backtest": true,
         }
-    }))
+    })))
 }
 
 fn dataset_stats(db: &Database) -> Vec<Value> {
@@ -557,17 +591,17 @@ fn validate_code(raw: &str) -> Result<String, ApiError> {
     Ok(code.to_owned())
 }
 
-async fn lookup_quote(registry: &MarketRegistry, code: &str) -> Result<Quote, ApiError> {
-    registry.lookup_quote(code).await.map_err(map_provider_error)
+async fn lookup_quote(registry: &MarketRegistry, code: &str) -> Result<MarketData<Quote>, ApiError> {
+    registry.lookup_quote_with_metadata(code).await.map_err(map_provider_error)
 }
 
 async fn lookup_history(
     registry: &MarketRegistry,
     code: &str,
     days: usize,
-) -> Result<Vec<DailyBar>, ApiError> {
+) -> Result<MarketData<Vec<DailyBar>>, ApiError> {
     registry
-        .lookup_history(code, days)
+        .lookup_history_with_metadata(code, days)
         .await
         .map_err(map_provider_error)
 }
@@ -671,8 +705,17 @@ mod tests {
         fn id(&self) -> &str {
             self.id
         }
+        fn supports(&self, symbol: &str, operation: market_core::ProviderOperation) -> bool {
+            if self.id == "market.quote_only" {
+                return symbol == "AAPL" && operation == market_core::ProviderOperation::Quote;
+            }
+            true
+        }
         async fn quote(&self, symbol: &str) -> PluginResult<Quote> {
             self.quote_calls.fetch_add(1, Ordering::SeqCst);
+            if self.id.starts_with("market.stalled") {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
             if self.fail {
                 return Err(PluginError::Lifecycle {
                     plugin: self.id.into(),
@@ -700,6 +743,9 @@ mod tests {
         }
         async fn history(&self, symbol: &str, _days: usize) -> PluginResult<Vec<DailyBar>> {
             self.history_calls.fetch_add(1, Ordering::SeqCst);
+            if self.id.starts_with("market.stalled") {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
             if self.fail {
                 return Err(PluginError::Lifecycle {
                     plugin: self.id.into(),
@@ -783,6 +829,11 @@ mod tests {
         assert_eq!(body["stock_name"], "贵州茅台");
         assert_eq!(body["change_percent"], 1.71);
         assert_eq!(body["update_time"], "2026-12-28 15:00:00");
+        assert_eq!(body["freshness"]["source"], "market.z_backup");
+        assert_eq!(body["freshness"]["cache"], "none");
+        assert_eq!(body["freshness"]["stale"], false);
+        assert!(body["freshness"]["fetched_at"].as_i64().is_some());
+        assert_eq!(body["freshness"]["age_seconds"], 0);
         assert_eq!(primary.load(Ordering::SeqCst), 1);
         assert_eq!(backup.load(Ordering::SeqCst), 1);
     }
@@ -814,6 +865,11 @@ mod tests {
         assert_eq!(body["data"][0]["close"], 1728.0);
         assert_eq!(body["data"][0]["change_percent"], 1.7068864037669218);
         assert_eq!(body["price_adjustment"], "none");
+        assert_eq!(body["freshness"]["source"], "market.primary");
+        assert_eq!(body["freshness"]["stale"], false);
+        assert_eq!(body["freshness"]["cache"], "none");
+        assert!(body["freshness"]["fetched_at"].as_i64().is_some());
+        assert!(body["freshness"]["max_age_seconds"].as_u64().unwrap() > 0);
     }
 
     #[tokio::test]
@@ -909,6 +965,259 @@ mod tests {
             assert_eq!(body["cache"]["hits"], 0);
             assert_eq!(body["cache"]["misses"], 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_quote_and_history_chains_return_http_error_within_total_budget() {
+        let registry = Arc::new(MarketRegistry::default());
+        for id in ["market.stalled_a", "market.stalled_b", "market.stalled_c"] {
+            registry.register(Arc::new(Stub {
+                id,
+                fail: false,
+                quote_calls: Arc::new(AtomicUsize::new(0)),
+                history_calls: Arc::new(AtomicUsize::new(0)),
+            }));
+        }
+        let app = router_with(test_state(registry), routes());
+        for operation in ["quote", "history"] {
+            let started = tokio::time::Instant::now();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/stocks/600519/{operation}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{operation}");
+            assert!(
+                started.elapsed() <= std::time::Duration::from_secs(16),
+                "{operation}"
+            );
+            let body = body_json(response).await;
+            assert_eq!(body["error"], "bad_gateway");
+            assert_eq!(body["freshness"], Value::Null);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_sqlite_fallback_remains_visibly_stale_on_repeated_reads() {
+        let registry = Arc::new(MarketRegistry::default());
+        let state = test_state(registry.clone());
+        let db = state.extension::<Database>().unwrap();
+        db.connection().unwrap().execute(
+            "INSERT INTO stock_daily(code, date, close, data_source) VALUES ('600519', '2000-01-03', 10.5, 'market.tencent')",
+            [],
+        ).unwrap();
+        registry.attach_history_store(Arc::new(market_core::SqliteHistoryStore::new(db)));
+        let app = router_with(state, routes());
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/stocks/600519/history?days=30")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response).await;
+            assert_eq!(body["data"][0]["close"], 10.5);
+            assert_eq!(body["price_adjustment"], "qfq");
+            assert_eq!(body["freshness"]["source"], "market.tencent");
+            assert_eq!(body["freshness"]["cache"], "sqlite");
+            assert_eq!(body["freshness"]["stale"], true);
+            assert_eq!(body["freshness"]["fetched_at"], Value::Null);
+            assert_eq!(body["freshness"]["age_seconds"], Value::Null);
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_history_exposes_known_age_and_max_age_without_renewing_it() {
+        for (age, stale) in [(0_i64, false), (172800, true)] {
+            let registry = Arc::new(MarketRegistry::default());
+            let state = test_state(registry.clone());
+            let db = state.extension::<Database>().unwrap();
+            let fetched_at = Utc::now().timestamp() - age;
+            db.connection().unwrap().execute(
+                "INSERT INTO stock_daily(code, date, close, data_source, fetched_at) VALUES ('600519', '2000-01-03', 10.5, 'market.tencent', ?1)",
+                [fetched_at],
+            ).unwrap();
+            registry.attach_history_store(Arc::new(market_core::SqliteHistoryStore::new(db)));
+            let app = router_with(state, routes());
+            for read_index in 0..2 {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/stocks/600519/history?days=30")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = body_json(response).await;
+                let freshness = &body["freshness"];
+                let expected_cache = if read_index == 1 && !stale {
+                    "memory"
+                } else {
+                    "sqlite"
+                };
+                assert_eq!(freshness["cache"], expected_cache);
+                assert_eq!(freshness["source"], "market.tencent");
+                assert_eq!(freshness["stale"], stale);
+                assert_eq!(freshness["fetched_at"], fetched_at);
+                let actual_age = freshness["age_seconds"].as_u64().unwrap();
+                assert!(actual_age >= age as u64);
+                assert_eq!(
+                    actual_age >= freshness["max_age_seconds"].as_u64().unwrap(),
+                    stale
+                );
+            }
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/data/capabilities")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = body_json(response).await;
+            assert_eq!(body["capabilities"]["daily_history"], false);
+            assert_eq!(body["capabilities"]["sqlite_history_fallback"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn all_provider_errors_are_reported_without_fabricating_prices_or_history() {
+        let registry = Arc::new(MarketRegistry::default());
+        registry.register(Arc::new(Stub {
+            id: "market.offline",
+            fail: true,
+            quote_calls: Arc::new(AtomicUsize::new(0)),
+            history_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let app = router_with(test_state(registry), routes());
+        for operation in ["quote", "history"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/stocks/600519/{operation}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let body = body_json(response).await;
+            assert!(body["message"].as_str().unwrap().contains("failure"));
+            assert_eq!(body["data"], Value::Null);
+            assert_eq!(body["current_price"], Value::Null);
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_quote_memory_hit_preserves_original_fetch_metadata() {
+        let registry = Arc::new(MarketRegistry::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        registry.register(Arc::new(Stub {
+            id: "market.primary",
+            fail: false,
+            quote_calls: calls.clone(),
+            history_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let app = router_with(test_state(registry), routes());
+        let mut fetched_at = Value::Null;
+        for (code, expected_cache) in [("600519", "none"), ("600519.SH", "memory")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/stocks/{code}/quote"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response).await;
+            assert_eq!(body["freshness"]["cache"], expected_cache);
+            assert_eq!(body["freshness"]["stale"], false);
+            if expected_cache == "none" {
+                fetched_at = body["freshness"]["fetched_at"].clone();
+                assert!(fetched_at.as_i64().is_some());
+            } else {
+                assert_eq!(body["freshness"]["fetched_at"], fetched_at);
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn capability_declarations_respect_symbol_operation_and_enabled_state() {
+        let registry = Arc::new(MarketRegistry::default());
+        registry.register(Arc::new(Stub {
+            id: "market.quote_only",
+            fail: false,
+            quote_calls: Arc::new(AtomicUsize::new(0)),
+            history_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let app = router_with(test_state(registry.clone()), routes());
+        for (symbol, quote_supported) in [("AAPL", true), ("600519", false)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/data/capabilities?symbol={symbol}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = body_json(response).await;
+            assert_eq!(body["capability_symbol"], symbol);
+            assert_eq!(body["capabilities"]["realtime_quote"], quote_supported);
+            assert_eq!(body["capabilities"]["daily_history"], false);
+            assert_eq!(body["providers"][0]["daily_history"], false);
+        }
+        registry.set_enabled("market.quote_only", false);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/data/capabilities?symbol=AAPL")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(body["capabilities"]["realtime_quote"], false);
+        assert_eq!(body["capabilities"]["daily_history"], false);
+    }
+
+    #[tokio::test]
+    async fn empty_registry_does_not_advertise_live_history_or_quotes() {
+        let app = router_with(test_state(Arc::new(MarketRegistry::default())), routes());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/data/capabilities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(body["capabilities"]["realtime_quote"], false);
+        assert_eq!(body["capabilities"]["daily_history"], false);
+        assert_eq!(body["capabilities"]["sqlite_history_fallback"], false);
     }
 
     #[tokio::test]

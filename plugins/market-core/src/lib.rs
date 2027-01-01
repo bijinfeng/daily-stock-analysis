@@ -14,6 +14,106 @@ use std::time::Duration;
 /// Sent to providers by [`MarketRegistry::lookup_quote`] so one provider's
 /// failed or slow response never blocks the whole fallback chain.
 pub const DEFAULT_PROVIDER_TIMEOUT: Duration = Duration::from_secs(8);
+/// End-to-end budget, shared by every provider and persistent cache operation.
+pub const DEFAULT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(16);
+pub const DEFAULT_HISTORY_MAX_AGE_SECONDS: u64 = 86_400;
+const SQLITE_RESERVE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Freshness {
+    pub source: String,
+    pub fetched_at: Option<i64>,
+    pub age_seconds: Option<u64>,
+    pub stale: bool,
+    pub max_age_seconds: u64,
+    pub cache: String,
+}
+
+impl Freshness {
+    fn at(source: String, fetched_at: Option<i64>, max_age_seconds: u64, cache: &str) -> Self {
+        Self::at_time(
+            source,
+            fetched_at,
+            max_age_seconds,
+            cache,
+            chrono::Utc::now().timestamp(),
+        )
+    }
+
+    fn at_time(
+        source: String,
+        fetched_at: Option<i64>,
+        max_age_seconds: u64,
+        cache: &str,
+        now: i64,
+    ) -> Self {
+        let age_seconds = fetched_at
+            .filter(|at| *at >= 0 && *at <= now)
+            .map(|at| (now - at) as u64);
+        Self {
+            source,
+            fetched_at,
+            age_seconds,
+            stale: age_seconds.is_none_or(|age| age > max_age_seconds),
+            max_age_seconds,
+            cache: cache.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MarketData<T> {
+    pub data: T,
+    pub freshness: Freshness,
+}
+
+/// Acquisition timestamp of the oldest returned row; unknown if any row is unknown.
+#[derive(Debug, Clone)]
+pub struct HistorySnapshot {
+    pub bars: Vec<DailyBar>,
+    pub fetched_at: Option<i64>,
+}
+
+#[derive(Clone)]
+struct CacheEntry<T> {
+    at: tokio::time::Instant,
+    value: MarketData<T>,
+}
+
+impl<T: Clone> CacheEntry<T> {
+    fn get(&self, ttl: Duration, max_age: u64) -> Option<MarketData<T>> {
+        if self.at.elapsed() >= ttl {
+            return None;
+        }
+        let mut value = self.value.clone();
+        let mut freshness = Freshness::at(
+            value.freshness.source.clone(),
+            value.freshness.fetched_at,
+            max_age,
+            "memory",
+        );
+        // Monotonic elapsed time also prevents a backwards wall-clock adjustment
+        // from rejuvenating a value already held in memory.
+        if let (Some(age), Some(initial)) = (freshness.age_seconds, value.freshness.age_seconds) {
+            freshness.age_seconds =
+                Some(age.max(initial.saturating_add(self.at.elapsed().as_secs())));
+            freshness.stale = freshness.age_seconds.is_none_or(|age| age > max_age);
+        }
+        if freshness.stale {
+            return None;
+        }
+        value.freshness = freshness;
+        Some(value)
+    }
+}
+
+fn lookup_error(message: impl Into<String>) -> dsa_plugin_api::PluginError {
+    dsa_plugin_api::PluginError::Lifecycle {
+        plugin: "market-core".into(),
+        phase: dsa_plugin_api::LifecyclePhase::Start,
+        message: message.into(),
+    }
+}
 
 /// Default provider priority, matching upstream `data_provider`.
 /// Lower numbers are tried first; `DSA_MARKET_PROVIDER_ORDER` still wins.
@@ -176,6 +276,17 @@ pub trait MarketDataProvider: Send + Sync {
 pub trait HistoryStore: Send + Sync {
     fn load(&self, symbol: &str, days: usize) -> Result<Vec<DailyBar>>;
     fn save(&self, bars: &[DailyBar]) -> Result<()>;
+    /// Preserve acquisition time even when persistence starts after a queue wait.
+    /// Legacy stores remain compatible and report unknown age via `load_snapshot`.
+    fn save_with_fetched_at(&self, bars: &[DailyBar], _fetched_at: Option<i64>) -> Result<()> {
+        self.save(bars)
+    }
+    fn load_snapshot(&self, symbol: &str, days: usize) -> Result<HistorySnapshot> {
+        Ok(HistorySnapshot {
+            bars: self.load(symbol, days)?,
+            fetched_at: None,
+        })
+    }
 }
 
 /// SQLite-backed `stock_daily` cache. Mirrors the upstream column names so an
@@ -192,57 +303,81 @@ impl SqliteHistoryStore {
 
 impl HistoryStore for SqliteHistoryStore {
     fn load(&self, symbol: &str, days: usize) -> Result<Vec<DailyBar>> {
+        Ok(self.load_snapshot(symbol, days)?.bars)
+    }
+
+    fn load_snapshot(&self, symbol: &str, days: usize) -> Result<HistorySnapshot> {
         let code = symbol::normalize(symbol);
         let conn = self.db.connection().map_err(storage_error)?;
         let sqlite_error = |error: rusqlite::Error| storage_error(error.into());
         let mut stmt = conn
             .prepare(
-                "SELECT date, open, high, low, close, volume, amount, pct_chg, data_source \
+                "SELECT date, open, high, low, close, volume, amount, pct_chg, data_source, fetched_at \
                  FROM stock_daily WHERE code = ?1 AND close IS NOT NULL \
                  ORDER BY date DESC LIMIT ?2",
             )
             .map_err(sqlite_error)?;
         let row_code = code.clone();
-        let mut bars: Vec<DailyBar> = stmt
+        let rows = stmt
             .query_map(rusqlite::params![code, days as i64], |row| {
-                Ok(DailyBar {
-                    symbol: row_code.clone(),
-                    trade_date: row.get::<_, String>(0)?,
-                    open: row.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
-                    high: row.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
-                    low: row.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
-                    close: row.get::<_, f64>(4)?,
-                    volume: row.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
-                    amount: row.get(6)?,
-                    source: row
-                        .get::<_, Option<String>>(8)?
-                        .unwrap_or_else(|| "stock_daily".into()),
-                    prev_close: None,
-                })
+                Ok((
+                    DailyBar {
+                        symbol: row_code.clone(),
+                        trade_date: row.get::<_, String>(0)?,
+                        open: row.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
+                        high: row.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                        low: row.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+                        close: row.get::<_, f64>(4)?,
+                        volume: row.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                        amount: row.get(6)?,
+                        source: row
+                            .get::<_, Option<String>>(8)?
+                            .unwrap_or_else(|| "stock_daily".into()),
+                        prev_close: None,
+                    },
+                    row.get::<_, Option<i64>>(9)?,
+                ))
             })
             .map_err(sqlite_error)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(sqlite_error)?;
+        let now = chrono::Utc::now().timestamp();
+        let fetched_at = if rows.iter().any(|(_, at)| at.is_none()) {
+            None
+        } else if let Some(invalid) = rows
+            .iter()
+            .filter_map(|(_, at)| *at)
+            .find(|at| *at < 0 || *at > now)
+        {
+            Some(invalid)
+        } else {
+            rows.iter().filter_map(|(_, at)| *at).min()
+        };
+        let mut bars: Vec<_> = rows.into_iter().map(|(bar, _)| bar).collect();
         bars.reverse();
         for index in 1..bars.len() {
             bars[index].prev_close = Some(bars[index - 1].close);
         }
-        Ok(bars)
+        Ok(HistorySnapshot { bars, fetched_at })
     }
 
     fn save(&self, bars: &[DailyBar]) -> Result<()> {
+        self.save_with_fetched_at(bars, Some(chrono::Utc::now().timestamp()))
+    }
+
+    fn save_with_fetched_at(&self, bars: &[DailyBar], fetched_at: Option<i64>) -> Result<()> {
         let mut conn = self.db.connection().map_err(storage_error)?;
         let sqlite_error = |error: rusqlite::Error| storage_error(error.into());
         let tx = conn.transaction().map_err(sqlite_error)?;
         for bar in bars {
             tx.execute(
                 "INSERT INTO stock_daily \
-                 (code, date, open, high, low, close, volume, amount, pct_chg, data_source, canonical_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?1) \
+                 (code, date, open, high, low, close, volume, amount, pct_chg, data_source, canonical_id, fetched_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?1, ?11) \
                  ON CONFLICT(code, date) DO UPDATE SET \
                  open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, \
                  volume=excluded.volume, amount=excluded.amount, pct_chg=excluded.pct_chg, \
-                 data_source=excluded.data_source",
+                 data_source=excluded.data_source, fetched_at=excluded.fetched_at",
                 (
                     symbol::normalize(&bar.symbol),
                     &bar.trade_date,
@@ -254,6 +389,7 @@ impl HistoryStore for SqliteHistoryStore {
                     bar.amount,
                     bar.change_percent(),
                     &bar.source,
+                    fetched_at,
                 ),
             )
             .map_err(sqlite_error)?;
@@ -277,8 +413,8 @@ pub struct MarketRegistry {
     disabled: RwLock<std::collections::BTreeSet<String>>,
     history_store: RwLock<Option<Arc<dyn HistoryStore>>>,
     health: RwLock<BTreeMap<String, ProviderHealth>>,
-    quote_cache: RwLock<BTreeMap<String, (std::time::Instant, Quote)>>,
-    history_cache: RwLock<BTreeMap<String, (std::time::Instant, Vec<DailyBar>)>>,
+    quote_cache: RwLock<BTreeMap<String, CacheEntry<Quote>>>,
+    history_cache: RwLock<BTreeMap<String, CacheEntry<Vec<DailyBar>>>>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
 }
@@ -419,180 +555,261 @@ impl MarketRegistry {
         self.history_cache.write().expect("market cache poisoned").clear();
     }
 
-    /// Returns a cached quote if it is younger than [`Self::quote_ttl`] seconds.
+    pub fn has_history_store(&self) -> bool {
+        self.history_store
+            .read()
+            .expect("market history store poisoned")
+            .is_some()
+    }
+
+    pub fn supports_operation(&self, symbol: &str, operation: ProviderOperation) -> bool {
+        self.ids()
+            .iter()
+            .filter_map(|id| self.provider(id))
+            .any(|provider| provider.supports(symbol, operation))
+    }
+
     pub fn cached_quote(&self, symbol: &str) -> Option<Quote> {
-        let ttl = quote_ttl();
-        let key = symbol_key(symbol);
-        let guard = self.quote_cache.read().expect("market cache poisoned");
-        guard
-            .get(&key)
-            .filter(|(at, _)| at.elapsed() < ttl)
-            .map(|(_, quote)| quote.clone())
+        self.cached_quote_data(symbol).map(|value| value.data)
     }
 
-    fn store_quote(&self, quote: &Quote) {
-        let key = symbol_key(&quote.symbol);
+    fn cached_quote_data(&self, symbol: &str) -> Option<MarketData<Quote>> {
         self.quote_cache
-            .write()
+            .read()
             .expect("market cache poisoned")
-            .insert(key, (std::time::Instant::now(), quote.clone()));
+            .get(&symbol_key(symbol))?
+            .get(quote_ttl(), quote_ttl().as_secs())
     }
 
-    /// Quote lookup with cache, timeout per provider, fallback order and health tracking.
     pub async fn lookup_quote(&self, symbol: &str) -> Result<Quote> {
-        if let Some(quote) = self.cached_quote(symbol) {
+        Ok(self.lookup_quote_with_metadata(symbol).await?.data)
+    }
+
+    pub async fn lookup_quote_with_metadata(&self, symbol: &str) -> Result<MarketData<Quote>> {
+        if let Some(value) = self.cached_quote_data(symbol) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(quote);
+            return Ok(value);
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
-        let order = self.default_order();
-        self.lookup_quote_in_order(&order, symbol).await
+        self.quote_in_order(&self.default_order(), symbol).await
     }
 
     pub async fn lookup_quote_in_order(&self, order: &[String], symbol: &str) -> Result<Quote> {
+        Ok(self.quote_in_order(order, symbol).await?.data)
+    }
+
+    async fn quote_in_order(&self, order: &[String], symbol: &str) -> Result<MarketData<Quote>> {
         if order.is_empty() {
             return Err(dsa_plugin_api::PluginError::MissingProvision {
                 plugin: "market-core".into(),
                 provision: "market.provider".into(),
             });
         }
-        let mut last_error = None;
+        let deadline = tokio::time::Instant::now() + DEFAULT_LOOKUP_TIMEOUT;
+        let mut last_error = "no provider available or operation unsupported".to_owned();
         for id in order {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
             let Some(provider) = self.provider(id) else {
                 continue;
             };
             if !provider.supports(symbol, ProviderOperation::Quote) {
                 continue;
             }
-            let started = std::time::Instant::now();
-            let result =
-                tokio::time::timeout(DEFAULT_PROVIDER_TIMEOUT, provider.quote(symbol)).await;
-            let elapsed = started.elapsed().as_millis() as u64;
-            match result {
+            let started = tokio::time::Instant::now();
+            let attempt_deadline = deadline.min(started + DEFAULT_PROVIDER_TIMEOUT);
+            match tokio::time::timeout_at(attempt_deadline, provider.quote(symbol)).await {
                 Ok(Ok(quote)) => {
-                    self.record(id, true, elapsed, None);
-                    self.store_quote(&quote);
-                    return Ok(quote);
+                    self.record(id, true, started.elapsed().as_millis() as u64, None);
+                    let value = MarketData {
+                        data: quote,
+                        freshness: Freshness::at(
+                            id.clone(),
+                            Some(chrono::Utc::now().timestamp()),
+                            quote_ttl().as_secs(),
+                            "none",
+                        ),
+                    };
+                    self.quote_cache
+                        .write()
+                        .expect("market cache poisoned")
+                        .insert(
+                            symbol_key(symbol),
+                            CacheEntry {
+                                at: tokio::time::Instant::now(),
+                                value: value.clone(),
+                            },
+                        );
+                    return Ok(value);
                 }
-                Ok(Err(error)) => {
-                    let message = error.to_string();
-                    self.record(id, false, elapsed, Some(message.clone()));
-                    last_error = Some(message);
-                }
-                Err(_) => {
-                    let message = format!("provider {id} timed out after {:?}", DEFAULT_PROVIDER_TIMEOUT);
-                    self.record(id, false, elapsed, Some(message.clone()));
-                    last_error = Some(message);
-                }
+                Ok(Err(error)) => last_error = error.to_string(),
+                Err(_) => last_error = format!("provider {id} timed out (shared lookup budget)"),
             }
+            self.record(
+                id,
+                false,
+                started.elapsed().as_millis() as u64,
+                Some(last_error.clone()),
+            );
         }
-        Err(dsa_plugin_api::PluginError::Lifecycle {
-            plugin: "market-core".into(),
-            phase: dsa_plugin_api::LifecyclePhase::Start,
-            message: last_error.unwrap_or_else(|| "no provider available".into()),
-        })
+        Err(lookup_error(last_error))
     }
 
-    /// History lookup with cache, timeout per provider and fallback order.
+    /// Legacy consumers cannot silently use stale persistent history.
     pub async fn lookup_history(&self, symbol: &str, days: usize) -> Result<Vec<DailyBar>> {
+        let value = self.lookup_history_with_metadata(symbol, days).await?;
+        if value.freshness.stale {
+            return Err(lookup_error(
+                "stale history fallback: acquisition age unknown or exceeds maximum",
+            ));
+        }
+        Ok(value.data)
+    }
+
+    pub async fn lookup_history_with_metadata(
+        &self,
+        symbol: &str,
+        days: usize,
+    ) -> Result<MarketData<Vec<DailyBar>>> {
         let key = format!("{}:{days}", symbol_key(symbol));
-        let ttl = history_ttl();
-        if let Some(bars) = self.cached_history(&key, ttl) {
+        let cached = self
+            .history_cache
+            .read()
+            .expect("market cache poisoned")
+            .get(&key)
+            .and_then(|entry| entry.get(history_ttl(), DEFAULT_HISTORY_MAX_AGE_SECONDS));
+        if let Some(value) = cached {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(bars);
+            return Ok(value);
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
-        let order = self.default_order();
-        let mut last_error = None;
-        for id in &order {
-            let Some(provider) = self.provider(id) else {
+        let store = self
+            .history_store
+            .read()
+            .expect("market history store poisoned")
+            .clone();
+        let deadline = tokio::time::Instant::now() + DEFAULT_LOOKUP_TIMEOUT;
+        let provider_deadline = if store.is_some() {
+            deadline - SQLITE_RESERVE
+        } else {
+            deadline
+        };
+        let mut last_error = "no provider available or operation unsupported".to_owned();
+        for id in self.default_order() {
+            if tokio::time::Instant::now() >= provider_deadline {
+                break;
+            }
+            let Some(provider) = self.provider(&id) else {
                 continue;
             };
             if !provider.supports(symbol, ProviderOperation::History) {
                 continue;
             }
-            let started = std::time::Instant::now();
-            let result =
-                tokio::time::timeout(DEFAULT_PROVIDER_TIMEOUT, provider.history(symbol, days)).await;
-            let elapsed = started.elapsed().as_millis() as u64;
-            match result {
+            let started = tokio::time::Instant::now();
+            let attempt_deadline = provider_deadline.min(started + DEFAULT_PROVIDER_TIMEOUT);
+            match tokio::time::timeout_at(attempt_deadline, provider.history(symbol, days)).await {
                 Ok(Ok(bars)) if !bars.is_empty() => {
-                    self.record(id, true, elapsed, None);
-                    self.save_history(&bars, id);
-                    self.history_cache
-                        .write()
-                        .expect("market cache poisoned")
-                        .insert(key.clone(), (std::time::Instant::now(), bars.clone()));
-                    return Ok(bars);
+                    self.record(&id, true, started.elapsed().as_millis() as u64, None);
+                    let value = MarketData {
+                        data: bars,
+                        freshness: Freshness::at(
+                            id.clone(),
+                            Some(chrono::Utc::now().timestamp()),
+                            DEFAULT_HISTORY_MAX_AGE_SECONDS,
+                            "none",
+                        ),
+                    };
+                    if let Some(store) = store {
+                        let bars = value.data.clone();
+                        let fetched_at = value.freshness.fetched_at;
+                        // A write failure/timeout must not turn a live success into an error.
+                        match tokio::time::timeout_at(
+                            deadline,
+                            tokio::task::spawn_blocking(move || {
+                                store.save_with_fetched_at(&bars, fetched_at)
+                            }),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Ok(()))) => {}
+                            result => {
+                                tracing::warn!(?result, provider = %id, "failed to persist history bars")
+                            }
+                        }
+                    }
+                    self.store_history(&key, &value);
+                    return Ok(value);
                 }
-                Ok(Ok(_)) => {
-                    let message = format!("provider {id} returned no history bars");
-                    self.record(id, true, elapsed, Some(message.clone()));
-                    last_error = Some(message);
-                }
-                Ok(Err(error)) => {
-                    let message = error.to_string();
-                    self.record(id, false, elapsed, Some(message.clone()));
-                    last_error = Some(message);
-                }
-                Err(_) => {
-                    let message = format!("provider {id} timed out after {:?}", DEFAULT_PROVIDER_TIMEOUT);
-                    self.record(id, false, elapsed, Some(message.clone()));
-                    last_error = Some(message);
+                Ok(Ok(_)) => last_error = format!("provider {id} returned no history bars"),
+                Ok(Err(error)) => last_error = error.to_string(),
+                Err(_) => last_error = format!("provider {id} timed out (shared lookup budget)"),
+            }
+            self.record(
+                &id,
+                false,
+                started.elapsed().as_millis() as u64,
+                Some(last_error.clone()),
+            );
+        }
+        if let Some(store) = store {
+            let symbol = symbol.to_owned();
+            if tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout_at(
+                    deadline,
+                    tokio::task::spawn_blocking(move || store.load_snapshot(&symbol, days)),
+                )
+                .await
+                {
+                    Ok(Ok(Ok(snapshot))) if !snapshot.bars.is_empty() => {
+                        let source = snapshot
+                            .bars
+                            .first()
+                            .map(|bar| bar.source.clone())
+                            .unwrap_or_default();
+                        let source = if snapshot.bars.iter().all(|bar| bar.source == source) {
+                            source
+                        } else {
+                            "stock_daily".into()
+                        };
+                        let value = MarketData {
+                            data: snapshot.bars,
+                            freshness: Freshness::at(
+                                source,
+                                snapshot.fetched_at,
+                                DEFAULT_HISTORY_MAX_AGE_SECONDS,
+                                "sqlite",
+                            ),
+                        };
+                        if !value.freshness.stale {
+                            self.store_history(&key, &value);
+                        }
+                        return Ok(value);
+                    }
+                    Ok(Ok(Ok(_))) => {}
+                    result => {
+                        tracing::warn!(?result, "history cache fallback failed");
+                        last_error = "history cache fallback failed or timed out".into();
+                    }
                 }
             }
         }
-        if let Some(store) = self
-            .history_store
-            .read()
-            .expect("market history store poisoned")
-            .clone()
-        {
-            match store.load(symbol, days) {
-                Ok(bars) if !bars.is_empty() => {
-                    self.store_history(&key, &bars);
-                    return Ok(bars);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, symbol = %symbol, "history cache fallback failed");
-                }
-            }
-        }
-        Err(dsa_plugin_api::PluginError::Lifecycle {
-            plugin: "market-core".into(),
-            phase: dsa_plugin_api::LifecyclePhase::Start,
-            message: last_error.unwrap_or_else(|| "no provider available".into()),
-        })
+        Err(lookup_error(last_error))
     }
 
-    fn save_history(&self, bars: &[DailyBar], id: &str) {
-        if let Some(store) = self
-            .history_store
-            .read()
-            .expect("market history store poisoned")
-            .clone()
-        {
-            if let Err(error) = store.save(bars) {
-                tracing::warn!(%error, provider = %id, "failed to persist history bars");
-            }
-        }
-    }
-
-    fn cached_history(&self, key: &str, ttl: Duration) -> Option<Vec<DailyBar>> {
-        let guard = self.history_cache.read().expect("market cache poisoned");
-        guard
-            .get(key)
-            .filter(|(at, _)| at.elapsed() < ttl)
-            .map(|(_, bars)| bars.clone())
-    }
-
-    fn store_history(&self, key: &str, bars: &[DailyBar]) {
+    fn store_history(&self, key: &str, value: &MarketData<Vec<DailyBar>>) {
         self.history_cache
             .write()
             .expect("market cache poisoned")
-            .insert(key.to_owned(), (std::time::Instant::now(), bars.to_vec()));
+            .insert(
+                key.into(),
+                CacheEntry {
+                    at: tokio::time::Instant::now(),
+                    value: value.clone(),
+                },
+            );
     }
+
 }
 
 fn quote_ttl() -> Duration {
@@ -675,33 +892,101 @@ pub async fn fallback_quote(
     order: &[String],
     symbol: &str,
 ) -> dsa_plugin_api::Result<Quote> {
-    if order.is_empty() {
-        return Err(dsa_plugin_api::PluginError::MissingProvision {
-            plugin: "market-core".into(),
-            provision: "market.provider".into(),
-        });
-    }
-    let mut last_error = None;
-    for id in order {
-        let Some(provider) = registry.provider(id) else {
-            continue;
-        };
-        match provider.quote(symbol).await {
-            Ok(quote) => return Ok(quote),
-            Err(error) => last_error = Some(error.to_string()),
-        }
-    }
-    Err(dsa_plugin_api::PluginError::Lifecycle {
-        plugin: "market-core".into(),
-        phase: dsa_plugin_api::LifecyclePhase::Start,
-        message: last_error.unwrap_or_else(|| "no provider available".into()),
-    })
+    registry.lookup_quote_in_order(order, symbol).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowProvider {
+        id: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MarketDataProvider for SlowProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+        async fn quote(&self, _: &str) -> Result<Quote> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(lookup_error("offline"))
+        }
+        async fn history(&self, _: &str, _: usize) -> Result<Vec<DailyBar>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(lookup_error("offline"))
+        }
+        fn health(&self) -> ProviderHealth {
+            ProviderHealth {
+                id: self.id.into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    fn lookup_error(message: &str) -> dsa_plugin_api::PluginError {
+        dsa_plugin_api::PluginError::Lifecycle {
+            plugin: "fixture".into(),
+            phase: dsa_plugin_api::LifecyclePhase::Start,
+            message: message.into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_quote_chain_has_one_total_budget() {
+        let registry = MarketRegistry::default();
+        let calls: Vec<_> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        for (id, calls) in ["a", "b", "c"].into_iter().zip(&calls) {
+            registry.register(Arc::new(SlowProvider {
+                id,
+                calls: calls.clone(),
+            }));
+        }
+        let started = tokio::time::Instant::now();
+        assert!(registry.lookup_quote("600519").await.is_err());
+        assert!(
+            started.elapsed() <= Duration::from_secs(16),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(calls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(calls[1].load(Ordering::SeqCst), 1);
+        assert_eq!(calls[2].load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_history_rejects_unknown_age_fallback() {
+        let registry = MarketRegistry::default();
+        registry.attach_history_store(Arc::new(FixtureHistoryStore {
+            bars: vec![test_bar("2026-12-22")],
+        }));
+        let result = registry.lookup_history("600519", 30).await;
+        assert!(
+            result.is_err(),
+            "unknown acquisition age must not be treated as fresh"
+        );
+    }
+
+    fn test_bar(date: &str) -> DailyBar {
+        DailyBar {
+            symbol: "600519".into(),
+            trade_date: date.into(),
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 10.0,
+            amount: None,
+            source: "fixture".into(),
+            prev_close: None,
+        }
+    }
 
     struct StubProvider {
         id: &'static str,
@@ -1002,9 +1287,15 @@ mod tests {
             fail: true,
             calls: Arc::new(AtomicUsize::new(0)),
         }));
-        let bars = registry.lookup_history("sh600519", 30).await.unwrap();
-        assert_eq!(bars.len(), 1);
-        assert_eq!(bars[0].source, "cache");
+        let result = registry
+            .lookup_history_with_metadata("sh600519", 30)
+            .await
+            .unwrap();
+        assert_eq!(result.data.len(), 1);
+        assert_eq!(result.data[0].source, "cache");
+        assert!(result.freshness.stale);
+        assert_eq!(result.freshness.age_seconds, None);
+        assert_eq!(result.freshness.cache, "sqlite");
         assert!(registry.health_snapshot().iter().any(|health| !health.healthy));
     }
 
@@ -1026,6 +1317,423 @@ mod tests {
         registry.clear_cache();
         let _ = registry.lookup_quote("SH600519").await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_history_and_legacy_quote_share_total_budgets() {
+        for history in [false, true] {
+            let registry = MarketRegistry::default();
+            let calls: Vec<_> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+            for (id, calls) in ["a", "b", "c"].into_iter().zip(&calls) {
+                registry.register(Arc::new(SlowProvider {
+                    id,
+                    calls: calls.clone(),
+                }));
+            }
+            let started = tokio::time::Instant::now();
+            if history {
+                assert!(
+                    registry
+                        .lookup_history_with_metadata("600519", 30)
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert!(
+                    fallback_quote(&registry, &["a".into(), "b".into(), "c".into()], "600519")
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(started.elapsed(), DEFAULT_LOOKUP_TIMEOUT);
+            assert_eq!(calls[0].load(Ordering::SeqCst), 1);
+            assert_eq!(calls[1].load(Ordering::SeqCst), 1);
+            assert_eq!(calls[2].load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quote_ttl_actually_expires_and_hits_keep_acquisition_time() {
+        let registry = MarketRegistry::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        registry.register(Arc::new(StubProvider {
+            id: "primary",
+            fail: false,
+            calls: calls.clone(),
+            supported: true,
+        }));
+        let first = registry
+            .lookup_quote_with_metadata("sh600519")
+            .await
+            .unwrap();
+        assert_eq!(first.freshness.cache, "none");
+        assert_eq!(first.freshness.source, "primary");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let hit = registry.lookup_quote_with_metadata("600519").await.unwrap();
+        assert_eq!(hit.freshness.fetched_at, first.freshness.fetched_at);
+        assert_eq!(hit.freshness.age_seconds, Some(1));
+        assert_eq!(hit.freshness.cache, "memory");
+        tokio::time::advance(quote_ttl()).await;
+        registry
+            .lookup_quote_with_metadata("SH600519")
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_cache_normalizes_symbol_but_keeps_days_and_ttl() {
+        let registry = MarketRegistry::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        registry.register(Arc::new(RecordingHistoryProvider {
+            fail: false,
+            calls: calls.clone(),
+        }));
+        let first = registry
+            .lookup_history_with_metadata("sh600519", 30)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let hit = registry
+            .lookup_history_with_metadata("600519", 30)
+            .await
+            .unwrap();
+        assert_eq!(hit.freshness.fetched_at, first.freshness.fetched_at);
+        assert_eq!(hit.freshness.age_seconds, Some(2));
+        assert_eq!(hit.freshness.cache, "memory");
+        registry.lookup_history("600519", 10).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        tokio::time::advance(history_ttl()).await;
+        registry.lookup_history("600519", 30).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_history_chain_reserves_time_for_real_sqlite_fallback() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let store = SqliteHistoryStore::new(db);
+        store.save(&[test_bar("2026-12-22")]).unwrap();
+        let registry = MarketRegistry::default();
+        registry.attach_history_store(Arc::new(store));
+        let calls: Vec<_> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        for (id, calls) in ["a", "b", "c"].into_iter().zip(&calls) {
+            registry.register(Arc::new(SlowProvider { id, calls: calls.clone() }));
+        }
+        let started = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(
+            biased;
+            registry.lookup_history_with_metadata("600519", 30),
+            async {
+                tokio::time::advance(DEFAULT_PROVIDER_TIMEOUT).await;
+                tokio::task::yield_now().await;
+                tokio::time::advance(DEFAULT_LOOKUP_TIMEOUT - SQLITE_RESERVE - DEFAULT_PROVIDER_TIMEOUT).await;
+            }
+        );
+        let value = result.unwrap();
+        assert_eq!(started.elapsed(), DEFAULT_LOOKUP_TIMEOUT - SQLITE_RESERVE);
+        assert_eq!(value.freshness.cache, "sqlite");
+        assert!(!value.freshness.stale);
+        assert_eq!(calls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(calls[1].load(Ordering::SeqCst), 1);
+        assert_eq!(calls[2].load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sqlite_mutex_wait_is_bounded_and_save_timeout_keeps_live_success() {
+        for live in [false, true] {
+            let db = Arc::new(Database::in_memory().unwrap());
+            db.migrate().unwrap();
+            let store = SqliteHistoryStore::new(db.clone());
+            store.save(&[test_bar("2026-12-22")]).unwrap();
+            let registry = MarketRegistry::default();
+            registry.attach_history_store(Arc::new(store));
+            if live {
+                registry.register(Arc::new(RecordingHistoryProvider {
+                    fail: false,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }));
+            }
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _guard = db.connection().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            locked_rx.await.unwrap();
+            let started = tokio::time::Instant::now();
+            // Blocking pool work inhibits Tokio's automatic paused-clock advance;
+            // drive the deadline explicitly while the real SQLite mutex is held.
+            let (result, ()) =
+                tokio::join!(registry.lookup_history_with_metadata("600519", 30), async {
+                    tokio::time::advance(DEFAULT_LOOKUP_TIMEOUT).await;
+                });
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            assert_eq!(started.elapsed(), DEFAULT_LOOKUP_TIMEOUT);
+            assert_eq!(result.is_ok(), live);
+            if let Ok(value) = result {
+                assert!(!value.freshness.stale);
+                assert_eq!(value.freshness.cache, "none");
+            }
+        }
+    }
+
+    #[test]
+    fn queued_sqlite_save_preserves_provider_acquisition_time() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let db = Arc::new(Database::in_memory().unwrap());
+            db.migrate().unwrap();
+            let store = Arc::new(SqliteHistoryStore::new(db));
+            let registry = MarketRegistry::default();
+            registry.attach_history_store(store.clone());
+            registry.register(Arc::new(RecordingHistoryProvider {
+                fail: false,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }));
+            let (occupied_tx, occupied_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let holder = tokio::task::spawn_blocking(move || {
+                let _ = occupied_tx.send(());
+                // Dropping the sender on a panic also releases this worker.
+                let _ = release_rx.recv();
+            });
+            occupied_rx.await.unwrap();
+            let started = tokio::time::Instant::now();
+            let (result, ()) = tokio::join!(
+                biased;
+                registry.lookup_history_with_metadata("600519", 30),
+                async { tokio::time::advance(DEFAULT_LOOKUP_TIMEOUT).await }
+            );
+            // Utc uses real time, not Tokio's paused clock. Keep the write queued
+            // past the acquisition second so stamping at worker start is observable.
+            std::thread::sleep(Duration::from_millis(1100));
+            let _ = release_tx.send(());
+            holder.await.unwrap();
+            // This read queues behind the detached write on the sole worker.
+            let snapshot = tokio::task::spawn_blocking(move || store.load_snapshot("600519", 30))
+                .await
+                .unwrap()
+                .unwrap();
+            let live = result.unwrap();
+            assert_eq!(started.elapsed(), DEFAULT_LOOKUP_TIMEOUT);
+            assert_eq!(live.freshness.cache, "none");
+            assert!(!live.freshness.stale);
+            assert_eq!(snapshot.bars, live.data);
+            assert!(live.freshness.fetched_at.is_some());
+            assert_eq!(snapshot.fetched_at, live.freshness.fetched_at);
+        });
+    }
+
+    #[tokio::test]
+    async fn preferred_quote_success_does_not_call_backup_and_all_failures_error() {
+        let registry = MarketRegistry::default();
+        let primary = Arc::new(AtomicUsize::new(0));
+        let backup = Arc::new(AtomicUsize::new(0));
+        registry.register(Arc::new(StubProvider {
+            id: "primary",
+            fail: false,
+            calls: primary.clone(),
+            supported: true,
+        }));
+        registry.register(Arc::new(StubProvider {
+            id: "backup",
+            fail: true,
+            calls: backup.clone(),
+            supported: true,
+        }));
+        assert_eq!(
+            registry
+                .lookup_quote_in_order(&["primary".into(), "backup".into()], "600519")
+                .await
+                .unwrap()
+                .source,
+            "primary"
+        );
+        assert_eq!(primary.load(Ordering::SeqCst), 1);
+        assert_eq!(backup.load(Ordering::SeqCst), 0);
+        assert!(
+            registry
+                .lookup_quote_in_order(&["backup".into()], "600519")
+                .await
+                .is_err()
+        );
+        assert_eq!(backup.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_history_provider_uses_next_successful_provider() {
+        let registry = MarketRegistry::default();
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        registry.register(Arc::new(StubProvider {
+            id: "a.empty",
+            fail: true,
+            calls: first,
+            supported: true,
+        }));
+        registry.register(Arc::new(RecordingHistoryProvider {
+            fail: false,
+            calls: second.clone(),
+        }));
+        let result = registry
+            .lookup_history_with_metadata("600519", 30)
+            .await
+            .unwrap();
+        assert_eq!(result.freshness.source, "market.history");
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+        assert!(registry.health_snapshot().iter().any(|health| {
+            health.id == "a.empty"
+                && health
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("no history bars"))
+        }));
+    }
+
+    #[test]
+    fn freshness_boundaries_and_invalid_timestamps_are_conservative() {
+        let now = 1_800_000_000;
+        assert!(!Freshness::at_time("fixture".into(), Some(now - 10), 10, "sqlite", now).stale);
+        assert!(Freshness::at_time("fixture".into(), Some(now - 11), 10, "sqlite", now).stale);
+        for at in [None, Some(-1), Some(now + 3600)] {
+            let value = Freshness::at_time("fixture".into(), at, 10, "sqlite", now);
+            assert!(value.stale);
+            assert_eq!(value.age_seconds, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_fallback_reports_persisted_fresh_old_and_unknown_rows() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        SqliteHistoryStore::new(db.clone())
+            .save(&[test_bar("2026-12-22")])
+            .unwrap();
+        let fetched_at = SqliteHistoryStore::new(db.clone())
+            .load_snapshot("600519", 30)
+            .unwrap()
+            .fetched_at;
+        assert!(fetched_at.is_some());
+        for (timestamp, stale) in [
+            (fetched_at, false),
+            (Some(chrono::Utc::now().timestamp() - 86_401), true),
+            (None, true),
+            (Some(-1), true),
+            (Some(chrono::Utc::now().timestamp() + 3600), true),
+        ] {
+            db.connection()
+                .unwrap()
+                .execute("UPDATE stock_daily SET fetched_at=?1", [timestamp])
+                .unwrap();
+            let registry = MarketRegistry::default();
+            registry.attach_history_store(Arc::new(SqliteHistoryStore::new(db.clone())));
+            let value = registry
+                .lookup_history_with_metadata("SH600519", 30)
+                .await
+                .unwrap();
+            assert_eq!(value.freshness.stale, stale);
+            assert_eq!(value.freshness.fetched_at, timestamp);
+            assert_eq!(value.freshness.cache, "sqlite");
+            assert_eq!(value.freshness.source, "fixture");
+            assert_eq!(registry.lookup_history("600519", 30).await.is_err(), stale);
+            if stale {
+                assert!(registry.history_cache.read().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_partial_upserts_preserve_untouched_row_age_across_reconstruction() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let store = SqliteHistoryStore::new(db.clone());
+        store
+            .save(&[test_bar("2026-12-22"), test_bar("2026-12-23")])
+            .unwrap();
+        db.connection()
+            .unwrap()
+            .execute(
+                "UPDATE stock_daily SET fetched_at=1 WHERE date='2026-12-22'",
+                [],
+            )
+            .unwrap();
+        store.save(&[test_bar("2026-12-23")]).unwrap();
+        drop(store);
+        let store = SqliteHistoryStore::new(db.clone());
+        assert_eq!(
+            store.load_snapshot("600519", 30).unwrap().fetched_at,
+            Some(1)
+        );
+        assert!(
+            store
+                .load_snapshot("600519", 1)
+                .unwrap()
+                .fetched_at
+                .unwrap()
+                > 1
+        );
+        db.connection()
+            .unwrap()
+            .execute(
+                "UPDATE stock_daily SET fetched_at=NULL WHERE date='2026-12-22'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.load_snapshot("600519", 30).unwrap().fetched_at, None);
+    }
+
+    struct QuoteOnlyProvider(Arc<AtomicUsize>);
+    #[async_trait]
+    impl MarketDataProvider for QuoteOnlyProvider {
+        fn id(&self) -> &str {
+            "a.quote_only"
+        }
+        fn supports(&self, _: &str, operation: ProviderOperation) -> bool {
+            operation == ProviderOperation::Quote
+        }
+        async fn quote(&self, _: &str) -> Result<Quote> {
+            Err(lookup_error("offline"))
+        }
+        async fn history(&self, _: &str, _: usize) -> Result<Vec<DailyBar>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("quote-only provider must not receive history")
+        }
+        fn health(&self) -> ProviderHealth {
+            ProviderHealth {
+                id: self.id().into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn history_capabilities_only_include_enabled_supporting_providers() {
+        let registry = MarketRegistry::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        registry.register(Arc::new(QuoteOnlyProvider(calls.clone())));
+        assert!(registry.supports_operation("600519", ProviderOperation::Quote));
+        assert!(!registry.supports_operation("600519", ProviderOperation::History));
+        assert!(!registry.has_history_store());
+        assert!(registry.lookup_history("600519", 30).await.is_err());
+        registry.register(Arc::new(RecordingHistoryProvider {
+            fail: false,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        assert!(registry.supports_operation("600519", ProviderOperation::History));
+        registry.lookup_history("600519", 30).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        registry.set_enabled("market.history", false);
+        assert!(!registry.supports_operation("600519", ProviderOperation::History));
     }
 
     #[test]
