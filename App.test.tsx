@@ -1390,6 +1390,7 @@ test("parses and commits a CSV import", async () => {
   await app.waitFor("解析完成：1 条记录");
   expect(app.texts()).toContain("600519");
   await app.press("label:导入 CSV 到账户");
+  await app.press("label:确认导入交易");
   await app.waitFor("导入完成");
   const parse = parsedBody as Record<string, unknown> | null;
   expect(typeof parse?.content_base64).toBe("string");
@@ -1461,6 +1462,7 @@ test("parses and commits a Flex portfolio import", async () => {
   await app.waitFor("解析完成：1 条记录");
   expect(app.texts()).toContain("AAPL");
   await app.press("label:导入 Flex 到账户");
+  await app.press("label:确认导入交易");
   await app.waitFor("导入完成");
   const parse = parsedBody as Record<string, unknown> | null;
   expect(typeof parse?.content_base64).toBe("string");
