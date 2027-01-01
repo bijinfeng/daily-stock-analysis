@@ -3949,7 +3949,7 @@ test("notifications guide configuration when no channel is configured", async ()
   await app.waitFor("尚未配置任何通知渠道");
   const text = app.texts().join(" ").replace(/\s+/g, " ");
   expect(text).toContain("邮件");
-  expect(text).toContain("请在服务端配置文件中填写渠道凭据（如 SMTP、机器人 Webhook），重启后刷新即可测试。");
+  expect(text).toContain("请在服务端配置渠道凭据（如邮件 HTTP bridge、机器人 Webhook），重启后刷新再测试。");
   expect(text).not.toContain("需在服务端配置该渠道凭据后可用。");
 });
 
