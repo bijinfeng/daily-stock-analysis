@@ -170,6 +170,8 @@ struct HealthResponse {
 struct ApiErrorBody {
     error: String,
     message: String,
+    #[serde(flatten)]
+    details: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug)]
@@ -177,32 +179,86 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    details: serde_json::Map<String, Value>,
 }
 
 impl ApiError {
     pub fn bad_request(message: impl Into<String>) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, code: "bad_request", message: message.into() }
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "bad_request",
+            message: message.into(),
+            details: Default::default(),
+        }
     }
     pub fn bad_request_code(code: &'static str, message: impl Into<String>) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, code, message: message.into() }
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code,
+            message: message.into(),
+            details: Default::default(),
+        }
     }
     pub fn unauthorized(message: impl Into<String>) -> Self {
-        Self { status: StatusCode::UNAUTHORIZED, code: "unauthorized", message: message.into() }
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            code: "unauthorized",
+            message: message.into(),
+            details: Default::default(),
+        }
     }
     pub fn conflict(message: impl Into<String>) -> Self {
-        Self { status: StatusCode::CONFLICT, code: "conflict", message: message.into() }
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "conflict",
+            message: message.into(),
+            details: Default::default(),
+        }
+    }
+    /// A 409 response with a stable error code and additional structured
+    /// top-level fields (for example `conflicts`) alongside `error`/`message`.
+    pub fn conflict_code_with_details(
+        code: &'static str,
+        message: impl Into<String>,
+        details: Value,
+    ) -> Self {
+        let details = match details {
+            Value::Object(map) => map,
+            other => {
+                let mut map = serde_json::Map::new();
+                map.insert("details".into(), other);
+                map
+            }
+        };
+        Self {
+            status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+            details,
+        }
     }
     pub fn not_found(message: impl Into<String>) -> Self {
-        Self { status: StatusCode::NOT_FOUND, code: "not_found", message: message.into() }
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: "not_found",
+            message: message.into(),
+            details: Default::default(),
+        }
     }
     pub fn not_found_code(code: &'static str, message: impl Into<String>) -> Self {
-        Self { status: StatusCode::NOT_FOUND, code, message: message.into() }
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code,
+            message: message.into(),
+            details: Default::default(),
+        }
     }
     pub fn unprocessable(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             code: "unprocessable",
             message: message.into(),
+            details: Default::default(),
         }
     }
     pub fn bad_gateway(message: impl Into<String>) -> Self {
@@ -210,6 +266,7 @@ impl ApiError {
             status: StatusCode::BAD_GATEWAY,
             code: "bad_gateway",
             message: message.into(),
+            details: Default::default(),
         }
     }
     pub fn service_unavailable(message: impl Into<String>) -> Self {
@@ -217,6 +274,7 @@ impl ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: "service_unavailable",
             message: message.into(),
+            details: Default::default(),
         }
     }
     pub fn internal_error(message: impl Into<String>) -> Self {
@@ -224,6 +282,7 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "internal_error",
             message: message.into(),
+            details: Default::default(),
         }
     }
 }
@@ -235,6 +294,7 @@ impl IntoResponse for ApiError {
             Json(ApiErrorBody {
                 error: self.code.into(),
                 message: self.message,
+                details: self.details,
             }),
         )
             .into_response()

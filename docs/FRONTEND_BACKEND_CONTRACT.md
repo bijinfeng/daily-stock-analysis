@@ -225,9 +225,10 @@ data_timestamp,triggered_at,status,diagnostics`。
 
 - 旧目录默认值：`DSA_LEGACY_IMPORT_DIR`，否则 `$HOME/.daily_stock_analysis`；传入 `path` 时以传入值为准，源目录全程只读。
 - 扫描项：`.env`（或 `config/.env`）、`*.db/*.sqlite`（识别 `analysis_history`、`stock_daily` 等已知表）、`strategies/` 下 `*.yaml/*.yml`、`token*/oauth*` JSON 文件。
-- `apply` 先备份当前数据库与系统配置到 `<当前 DB 所在目录>/backups/legacy-import-<时间戳>/`（`database.sqlite` + `system_config.json`；内存库落系统临时目录），再导入：env 键（`DSA_` 前缀去除并小写，按 schema 转换布尔/数字）写入系统配置；SQLite 对公共表按公共列 `INSERT OR IGNORE` 合并；OAuth token 存 `legacy_oauth_tokens`（配置接口脱敏）；策略 YAML 校验通过后写入 `agent_custom_strategies`（同名不覆盖并计入 `skipped`，无效文件跳过并给出中文原因）；源文件不动。
+- `apply` 先做数据库身份预检（仅当选择 `database` 且找到旧库）：在备份和任何 kind 写入前，按目标主键、唯一键、已声明外键以及投资组合隐式 `account_id`/`source_trade_id` 引用核对源/目标身份；不同身份不会被 `INSERT OR IGNORE` 静默吞掉，也不做隐式 ID 重映射。通过后备份当前数据库与系统配置到 `<当前 DB 所在目录>/backups/legacy-import-<时间戳>/`（`database.sqlite` + `system_config.json`；内存库落系统临时目录），再导入：env 键（`DSA_` 前缀去除并小写，按 schema 转换布尔/数字）写入系统配置；SQLite 对公共表按公共列合并（同主键且身份相同、或唯一键相同且身份相同的行跳过/去重；相异则拒绝）；OAuth token 存 `legacy_oauth_tokens`（配置接口脱敏）；策略 YAML 校验通过后写入 `agent_custom_strategies`（同名不覆盖并计入 `skipped`，无效文件跳过并给出中文原因）；源文件不动。
+- 身份字段：按目标列亲和性与默认值补齐源行后，同主键记录比较全部目标非主键列；`portfolio_accounts` 的 `is_active`/`updated_at` 与 `portfolio_trades` 的 `note`/`created_at` 属于生命周期/附注元数据，不参与身份比较。唯一键（含 `WHERE col IS NOT NULL` 的受支持部分唯一索引）按同一补齐后的值判重；同一自然唯一键对应不同主键或同一导入批次内的重复源行，只允许身份完全相同的去重，且子表若引用被跳过的源主键会因无法证明映射而拒绝。数据库合并在写入事务内再次预检并整体回滚，冲突不产生部分写入。
 - 校验/扫描/应用返回的 issues 与 skipped 均为中文可读信息；策略文件校验规则与自定义策略接口一致（`name` 非空且无空白，需有 `description` 或 `analysis_prompt`）。
-- 错误形状：`{error,message}`；缺失路径 404 `legacy_import_path_not_found`，路径非目录 400 `invalid_legacy_import_path`，未知 kind 400 `invalid_import_kind`，`confirm` 缺失或校验失败 422 `unprocessable`。
+- 错误形状：`{error,message}`；缺失路径 404 `legacy_import_path_not_found`，路径非目录 400 `invalid_legacy_import_path`，未知 kind 400 `invalid_import_kind`，`confirm` 缺失或校验失败 422 `unprocessable`；数据库身份冲突 409 `legacy_import_identity_conflict`，响应另含 `conflicts:[{table,key,kind,fields?,referenced_table?,referenced_key?}]`，`kind` 为 `same_primary_key_different_identity\|same_unique_key_different_identity\|reference_identity_mismatch\|unresolved_reference\|unexpected_constraint_conflict`。
 
 ## Agent 策略问股（`agent-core` + `dsa-service-agent-api`）
 
