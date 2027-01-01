@@ -698,11 +698,13 @@ export function commitCsvImport(input: {
 
 export interface PortfolioImportFormat {
   format: string;
+  available?: boolean;
   brokers?: string[] | null;
   description?: string | null;
 }
 
 export type PortfolioImportInput = {
+  broker?: string;
   content_base64?: string;
   content?: string;
   account_id?: number;

@@ -32,6 +32,10 @@ import {
   FieldDescription,
   FieldError,
   FieldLabel,
+  FileUpload,
+  FileUploadDropzone,
+  FileUploadTitle,
+  type FileUploadFiles,
   Tabs,
   TabsContent,
   TabsList,
@@ -48,6 +52,7 @@ import {
 } from "nsh-ui";
 import { Button, Input, Select, Switch, TabsTrigger, Textarea } from "../components/ui";
 import {
+  ApiError,
   analyzePortfolioPosition,
   commitCsvImport,
   commitPortfolioImport,
@@ -120,9 +125,8 @@ function costMethodLabel(value: string | null | undefined): string {
   return value;
 }
 
-/** Base64 of the UTF-8 bytes of `text`, for the CSV JSON import endpoints. */
-function toBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
+/** Encode original file bytes, including binary XLSX, without text conversion. */
+function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary);
@@ -138,6 +142,18 @@ const IMPORT_FORMAT_LABEL: Record<string, string> = {
 function importFormatLabel(format: string): string {
   return IMPORT_FORMAT_LABEL[format] ?? format.toUpperCase();
 }
+
+const IMPORT_MAX_BYTES = 1_048_576;
+const IMPORT_EXTENSIONS: Record<string, string[]> = {
+  csv: ["csv"], flex: ["xml", "csv"], xlsx: ["xlsx"], text: ["txt", "tsv", "csv"],
+};
+const IMPORT_MIMES: Record<string, string[]> = {
+  csv: ["text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"],
+  flex: ["text/xml", "application/xml", "text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"],
+  xlsx: ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/zip", "application/x-zip-compressed"],
+  text: ["text/plain", "text/csv", "text/tab-separated-values", "application/csv", "application/vnd.ms-excel"],
+};
+type ImportPreviewInput = { format: string; broker?: string; content_base64: string; revision: number };
 
 function todayText(): string {
   const now = new Date();
@@ -1113,96 +1129,168 @@ function ImportTab(props: {
   const broker = signal("");
   const accountId = signal<number | null>(props.accountId);
   const content = signal("");
+  const selectedFile = signal<{ name: string; size: number; base64: string } | null>(null);
   const parsed = signal<CsvParseResult | null>(null);
+  const previewInput = signal<ImportPreviewInput | null>(null);
   const committed = signal<CsvCommitResult | null>(null);
+  const confirming = signal(false);
   const error = signal("");
   const busy = signal(false);
+  let revision = 0;
 
+  const supported = (name: string) => Array.isArray(IMPORT_EXTENSIONS[name]) &&
+    !(formats()?.formats ?? []).some((item) => item.format === name && item.available === false);
   const formatItems = (): SelectItem[] => {
-    const items: SelectItem[] = [{ value: "csv", title: importFormatLabel("csv") }];
-    const seen = new Set(["csv"]);
-    for (const item of formats()?.formats ?? []) {
-      if (!item.format || seen.has(item.format)) continue;
-      seen.add(item.format);
-      items.push({ value: item.format, title: importFormatLabel(item.format) });
-    }
-    return items;
+    const names = ["csv", ...(formats()?.formats ?? []).map((item) => item.format)];
+    return [...new Set(names)].filter(supported).map((name) => ({ value: name, title: importFormatLabel(name) }));
   };
   const currentLabel = () => importFormatLabel(format());
   const csvMode = () => format() === "csv";
   const formatInfo = (): PortfolioImportFormat | null =>
     (formats()?.formats ?? []).find((item) => item.format === format()) ?? null;
-  const brokerItems = (): SelectItem[] =>
-    (brokers()?.brokers ?? []).map((item) => ({
-      value: item.broker,
-      title: item.display_name || item.broker,
-    }));
+  const brokerItems = (): SelectItem[] => {
+    const csvBrokers = (brokers()?.brokers ?? []).filter((item) => ["citic", "cmb", "huatai"].includes(item.broker));
+    if (csvMode()) return csvBrokers.map((item) => ({ value: item.broker, title: item.display_name || item.broker }));
+    const optional = [...new Set([...(formatInfo()?.brokers ?? []), ...csvBrokers.map((item) => item.broker)])]
+      .filter((name) => name && name !== "generic");
+    return [{ value: "", title: "自动识别" }, ...optional.map((name) => ({ value: name, title: brokerLabels()[name] ?? name }))];
+  };
   const brokerLabels = () => {
     const map: Record<string, string> = {};
     for (const item of brokers()?.brokers ?? []) map[item.broker] = item.display_name || item.broker;
     return map;
   };
-  const changeFormat = (next: string) => {
-    if (next === format()) return;
-    format.set(next);
+  const activeAccounts = () => props.accounts.filter((item) => item.is_active !== false);
+  const validAccount = () => activeAccounts().some((item) => item.id === accountId());
+  const invalidate = () => {
+    revision += 1;
     parsed.set(null);
+    previewInput.set(null);
     committed.set(null);
+    confirming.set(false);
     error.set("");
+  };
+  const clearInput = () => {
+    invalidate();
+    content.set("");
+    selectedFile.set(null);
+  };
+  const changeFormat = (next: string) => {
+    if (busy() || next === format() || !supported(next)) return;
+    clearInput();
+    broker.set("");
+    format.set(next);
+  };
+  const receiveFiles = (event: FileUploadFiles) => {
+    if (busy() || !supported(format())) return;
+    if (!event.files.length && !event.tooLarge.length && !event.uris.length) return;
+    clearInput();
+    if (event.uris.length) {
+      error.set("此拖入仅提供文件路径，请点击选择交易文件");
+      return;
+    }
+    if (event.tooLarge.length) {
+      error.set("文件超过 1 MiB，请缩小文件后重试");
+      return;
+    }
+    if (event.files.length !== 1) {
+      error.set("每次只能选择一个交易文件");
+      return;
+    }
+    const file = event.files[0]!;
+    if (!(file.data instanceof Uint8Array) || !Number.isFinite(file.size) || file.size !== file.data.length) {
+      error.set("文件读取失败，请重新选择文件或粘贴文本");
+      return;
+    }
+    if (file.size > IMPORT_MAX_BYTES) {
+      error.set("文件超过 1 MiB，请缩小文件后重试");
+      return;
+    }
+    const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const mime = (file.type ?? "").split(";")[0]!.trim().toLowerCase();
+    if (!IMPORT_EXTENSIONS[format()]!.includes(extension) ||
+        (mime && mime !== "application/octet-stream" && !IMPORT_MIMES[format()]!.includes(mime))) {
+      error.set(`文件类型不匹配，请选择 ${IMPORT_EXTENSIONS[format()]!.join(" / ")} 文件`);
+      return;
+    }
+    if (!file.size) {
+      error.set("文件为空，请选择包含交易记录的文件");
+      return;
+    }
+    selectedFile.set({ name: file.name, size: file.size, base64: bytesToBase64(file.data) });
   };
 
   const doParse = async () => {
-    if (busy()) return;
-    if (csvMode() && !broker()) {
+    if (busy() || !supported(format())) return;
+    invalidate();
+    if (csvMode() && !brokerItems().some((item) => item.value === broker())) {
       error.set("请选择券商标识");
       return;
     }
-    if (!content().trim()) {
-      error.set(csvMode() ? "请粘贴 CSV 内容" : `请粘贴 ${currentLabel()} 内容`);
-      return;
+    let base64 = selectedFile()?.base64;
+    if (!base64) {
+      if (format() === "xlsx" || !content().trim()) {
+        error.set(format() === "xlsx" ? "请选择 XLSX 文件" : `请粘贴 ${currentLabel()} 内容或选择文件`);
+        return;
+      }
+      const bytes = new TextEncoder().encode(content());
+      if (bytes.length > IMPORT_MAX_BYTES) {
+        error.set("内容超过 1 MiB，请缩小内容后重试");
+        return;
+      }
+      base64 = bytesToBase64(bytes);
     }
-    error.set("");
-    committed.set(null);
+    const input: ImportPreviewInput = {
+      format: format(), content_base64: base64,
+      broker: format() === "flex" ? undefined : broker() || undefined, revision,
+    };
     busy.set(true);
     try {
-      const response = csvMode()
-        ? await parseCsvImport({ broker: broker(), content_base64: toBase64(content()) })
-        : await parsePortfolioImport(format(), { content_base64: toBase64(content()) });
+      const payload = { content_base64: input.content_base64, broker: input.broker };
+      const response = input.format === "csv"
+        ? await parseCsvImport({ ...payload, broker: input.broker! })
+        : await parsePortfolioImport(input.format, payload);
+      if (revision !== input.revision) return;
       parsed.set(response);
-      toast(`解析完成：${response.record_count} 条记录`, { kind: "success" });
+      previewInput.set(input);
+      toast(`解析完成：${response.record_count} 条记录`, { kind: response.error_count > 0 ? "error" : "success" });
     } catch (err) {
-      parsed.set(null);
-      error.set(errorMessage(err));
+      if (revision === input.revision) error.set(err instanceof ApiError ? err.message : errorMessage(err));
     } finally {
       busy.set(false);
     }
   };
 
-  const doCommit = async () => {
-    if (busy()) return;
-    if (accountId() === null) {
-      error.set("请选择要导入的账户");
+  const requestCommit = () => {
+    if (busy() || !parsed() || parsed()!.record_count <= 0 || !previewInput() || committed()) return;
+    if (!validAccount()) {
+      error.set("请选择要导入的有效账户");
       return;
     }
     error.set("");
+    confirming.set(true);
+  };
+  const doCommit = async () => {
+    const input = previewInput();
+    if (busy() || !confirming() || !input || input.revision !== revision || !supported(input.format) ||
+        !validAccount() || !parsed() || parsed()!.record_count <= 0 || committed()) return;
+    const target = accountId()!;
+    confirming.set(false);
+    error.set("");
     busy.set(true);
     try {
-      const response = csvMode()
-        ? await commitCsvImport({
-            broker: broker(),
-            content_base64: toBase64(content()),
-            account_id: accountId()!,
-            dry_run: false,
-          })
-        : await commitPortfolioImport(format(), {
-            content_base64: toBase64(content()),
-            account_id: accountId()!,
-            dry_run: false,
-          });
+      const payload = { broker: input.broker, content_base64: input.content_base64, account_id: target, dry_run: false };
+      const response = input.format === "csv"
+        ? await commitCsvImport({ ...payload, broker: input.broker! })
+        : await commitPortfolioImport(input.format, payload);
+      if (revision !== input.revision) return;
       committed.set(response);
-      toast(`已导入 ${response.inserted_count} 条交易`, { kind: "success" });
+      toast(response.failed_count > 0 || response.errors.length > 0 ? "导入存在失败，请查看详情" : `已导入 ${response.inserted_count} 条交易`, {
+        kind: response.failed_count > 0 || response.errors.length > 0 ? "error" : "success",
+      });
       props.onImportDone();
     } catch (err) {
-      error.set(errorMessage(err));
+      if (revision === input.revision) error.set(err instanceof ApiError ? err.message : errorMessage(err));
     } finally {
       busy.set(false);
     }
@@ -1224,31 +1312,44 @@ function ImportTab(props: {
             <FieldLabel><Text>导入格式</Text></FieldLabel>
             <Select
               items={formatItems()}
+              disabled={busy()}
               value={format()}
               onChange={({ value }) => { if (value) changeFormat(value); }}
               accessibilityLabel="导入格式"
               class="w-[180px]"
             />
           </Field>
-          <If when={csvMode()}>
+          <If when={format() !== "flex"}>
             <Field class="min-w-[180px] flex-1">
-              <FieldLabel><Text>券商</Text></FieldLabel>
+              <FieldLabel><Text>券商{csvMode() ? "" : "（可选）"}</Text></FieldLabel>
               <Select
                 items={brokerItems()}
-                value={broker() || null}
-                onChange={({ value }) => { if (value) broker.set(value); }}
-                placeholder="选择券商"
-                accessibilityLabel="CSV 券商"
+                value={csvMode() ? broker() || null : broker()}
+                disabled={busy()}
+                onChange={({ value }) => {
+                  if (busy()) return;
+                  invalidate();
+                  broker.set(value ?? "");
+                }}
+                placeholder={csvMode() ? "选择券商" : "自动识别"}
+                accessibilityLabel={`${currentLabel()} 券商`}
               />
             </Field>
           </If>
           <Field class="min-w-[180px] flex-1">
             <FieldLabel><Text>导入账户</Text></FieldLabel>
             <Select
-              items={props.accounts.map((item) => ({ value: String(item.id), title: item.name }))}
+              items={activeAccounts().map((item) => ({ value: String(item.id), title: item.name }))}
               value={accountId() === null ? null : String(accountId())}
-              onChange={({ value }) => accountId.set(value ? Number(value) : null)}
-              placeholder="选择账户"
+              disabled={busy()}
+              onChange={({ value }) => {
+                if (busy()) return;
+                accountId.set(value ? Number(value) : null);
+                confirming.set(false);
+                committed.set(null);
+                error.set("");
+              }}
+              placeholder="选择账户（必选）"
               accessibilityLabel={csvMode() ? "CSV 导入账户" : `${currentLabel()} 导入账户`}
             />
           </Field>
@@ -1256,38 +1357,69 @@ function ImportTab(props: {
         <If when={!csvMode() && formatInfo()?.description}>
           <Text class="text-xs text-muted-foreground">{formatInfo()?.description}</Text>
         </If>
-        <Field>
-          <FieldLabel><Text>{currentLabel()} 内容</Text></FieldLabel>
-          <Textarea
-            value={content()}
-            onChange={({ value }) => content.set(value)}
-            placeholder={
-              csvMode()
-                ? "粘贴券商导出的 CSV 文本（含表头）"
-                : `粘贴 ${currentLabel()} 导出内容`
-            }
-            accessibilityLabel={`${currentLabel()} 内容`}
-            size="sm"
-            autoCapitalize="none"
-            autoCorrect={false}
-            class="max-h-48"
-          />
-          <FieldDescription>
-            解析与提交都在内存中完成；同一笔交易重复导入不会重复入账。
-          </FieldDescription>
-        </Field>
+        {/* Validate in receiveFiles: upstream accept silently discards invalid drops, leaving stale previews. */}
+        <FileUpload
+          accept={[]}
+          multiple={false}
+          maxSize={IMPORT_MAX_BYTES}
+          disabled={busy() || !supported(format())}
+          invalid={Boolean(error())}
+          onFiles={receiveFiles}
+        >
+          <FileUploadDropzone size="sm" accessibilityLabel="选择交易文件">
+            <FileUploadTitle>选择或拖入交易文件</FileUploadTitle>
+          </FileUploadDropzone>
+        </FileUpload>
+        <Text class="text-xs text-muted-foreground">
+          单个文件最多 1 MiB（1,048,576 字节）；支持 {IMPORT_EXTENSIONS[format()]?.join(" / ")}。图片 / OCR 暂不可用。
+        </Text>
+        <Text class="text-xs text-muted-foreground">
+          若选择后未显示文件，原生选择器可能取消或读取失败；请重试，或在非 XLSX 格式下粘贴文本。
+        </Text>
+        <If when={selectedFile()}>
+          <View class="flex-row flex-wrap gap-2">
+            <Text class="text-xs text-foreground">{selectedFile()!.name}</Text>
+            <Text class="text-xs text-muted-foreground">{selectedFile()!.size} 字节</Text>
+          </View>
+        </If>
+        <If when={format() === "xlsx"}>
+          <Text class="text-xs text-muted-foreground">XLSX 是二进制文件，请使用文件选择；不支持粘贴工作簿内容。</Text>
+        </If>
+        <If when={format() !== "xlsx"}>
+          <Field disabled={busy()}>
+            <FieldLabel><Text>{currentLabel()} 内容</Text></FieldLabel>
+            <Textarea
+              value={content()}
+              disabled={busy()}
+              onChange={({ value }) => {
+                if (busy()) return;
+                invalidate();
+                selectedFile.set(null);
+                content.set(value);
+              }}
+              placeholder={csvMode() ? "粘贴券商导出的 CSV 文本（含表头）" : `粘贴 ${currentLabel()} 导出内容`}
+              accessibilityLabel={`${currentLabel()} 内容`}
+              size="sm"
+              autoCapitalize="none"
+              autoCorrect={false}
+              class="max-h-48"
+            />
+            <FieldDescription>粘贴文本会替换已选文件；文本最多 1 MiB（UTF-8 字节数）。</FieldDescription>
+          </Field>
+        </If>
+        <Text class="text-xs text-muted-foreground">解析与提交都在内存中完成；同一笔交易重复导入不会重复入账。</Text>
         <If when={error()}>
           <FieldError>{error()}</FieldError>
         </If>
         <View class="flex-row flex-wrap items-center gap-2">
-          <Button variant="outline" onPress={doParse} loading={busy()} accessibilityLabel={`解析 ${currentLabel()}`}>
+          <Button variant="outline" onPress={doParse} loading={busy()} disabled={busy() || !supported(format())} accessibilityLabel={`解析 ${currentLabel()}`}>
             <Icon icon={FileUp} size={16} class="text-current" />
             <Text class="text-sm text-current">解析 {currentLabel()}</Text>
           </Button>
-          <Button onPress={doCommit} loading={busy()} disabled={!parsed()} accessibilityLabel={`导入 ${currentLabel()} 到账户`}>
+          <Button onPress={requestCommit} loading={busy()} disabled={busy() || !parsed() || parsed()!.record_count <= 0 || Boolean(committed()) || !supported(format())} accessibilityLabel={`导入 ${currentLabel()} 到账户`}>
             <Text class="text-sm text-current">导入到账户</Text>
           </Button>
-          <Button variant="ghost" onPress={() => { content.set(""); parsed.set(null); committed.set(null); error.set(""); }} accessibilityLabel="清空导入">
+          <Button variant="ghost" disabled={busy()} onPress={() => { if (!busy()) clearInput(); }} accessibilityLabel="清空导入">
             <Text class="text-sm text-current">清空</Text>
           </Button>
         </View>
@@ -1312,8 +1444,15 @@ function ImportTab(props: {
               </Each>
             </View>
           </If>
+          <If when={parsed()!.error_count > parsed()!.errors.length}>
+            <Text class="text-xs text-warning">仅返回 {parsed()!.errors.length} 条错误详情，共 {parsed()!.error_count} 条错误</Text>
+          </If>
+          <If when={parsed()!.skipped_count > 0 && format() !== "text"}>
+            <Text class="text-xs text-muted-foreground">后端未提供跳过记录的逐行详情</Text>
+          </If>
           <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-            <Table size="sm" accessibilityLabel={`${currentLabel()} 解析结果`}>
+            <Scroll horizontal class="w-full" accessibilityLabel="导入预览横向滚动">
+            <Table class="min-w-[566px]" size="sm" accessibilityLabel={`${currentLabel()} 解析结果`}>
               <TableHeader>
                 <TableRow>
                   <TableHead class="w-[110px] flex-none px-3">日期</TableHead>
@@ -1355,18 +1494,51 @@ function ImportTab(props: {
                 </Each>
               </TableBody>
             </Table>
+            </Scroll>
           </View>
         </View>
       </If>
 
       <If when={committed()}>
-        <View class="flex-row flex-wrap items-center gap-2 rounded-(--radius-md) border border-border bg-card p-3">
-          <Badge variant="success" presentation="dot">导入完成</Badge>
-          <Text class="text-sm text-foreground">
-            新增 {committed()!.inserted_count} 条，重复 {committed()!.duplicate_count} 条，失败 {committed()!.failed_count} 条
-          </Text>
+        <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Badge variant={committed()!.failed_count > 0 || committed()!.errors.length > 0 ? "destructive" : "success"} presentation="dot">
+              {committed()!.failed_count > 0 || committed()!.errors.length > 0 ? "导入存在失败" : "导入完成"}
+            </Badge>
+            <Text class="text-sm text-foreground">
+              新增 {committed()!.inserted_count} 条，重复 {committed()!.duplicate_count} 条，失败 {committed()!.failed_count} 条
+            </Text>
+          </View>
+          <If when={committed()!.errors.length > 0}>
+            <Text class="text-xs text-muted-foreground">错误中的 idx=N 为解析记录的从 0 开始索引，并非源文件行号；以下为后端原始详情。</Text>
+            <Each of={committed()!.errors} key={(item, index) => `${index}-${item}`}>
+              {(item) => <Text class="text-xs text-destructive">{item()}</Text>}
+            </Each>
+          </If>
+          <If when={committed()!.failed_count > committed()!.errors.length}>
+            <Text class="text-xs text-warning">仅返回 {committed()!.errors.length} 条失败详情，共 {committed()!.failed_count} 条失败</Text>
+          </If>
         </View>
       </If>
+
+      <AlertDialog open={confirming()} onOpenChange={({ open, reason }) => { if (!open && reason !== "select") confirming.set(false); }}>
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认导入交易？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将 {parsed()?.record_count ?? 0} 条解析记录导入 {accountLabel(props.accounts, accountId() ?? 0)}。
+              解析跳过 {parsed()?.skipped_count ?? 0} 条、错误 {parsed()?.error_count ?? 0} 条；这些记录不会进入预览。
+              确认后写入账户交易，重复记录由后端去重。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel accessibilityLabel="取消导入交易"><Text class="text-sm text-current">取消</Text></AlertDialogCancel>
+            <AlertDialogAction accessibilityLabel="确认导入交易" onPress={doCommit} loading={busy()}>
+              <Text class="text-sm text-current">确认导入</Text>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <If when={!parsed() && !error()}>
         <EmptyState
@@ -1374,8 +1546,8 @@ function ImportTab(props: {
           title={`尚未解析 ${currentLabel()}`}
           description={
             csvMode()
-              ? "选择券商并粘贴导出的 CSV 文本，先解析预览，再导入到目标账户。"
-              : `选择格式并粘贴 ${currentLabel()} 内容，先解析预览，再导入到目标账户。`
+              ? "选择券商并选择文件或粘贴 CSV 文本，先解析预览，再确认导入到目标账户。"
+              : `选择 ${currentLabel()} 文件${format() === "xlsx" ? "" : "或粘贴文本"}，先解析预览，再确认导入到目标账户。`
           }
         />
       </If>
