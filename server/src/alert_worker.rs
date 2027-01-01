@@ -49,7 +49,11 @@ impl MarketAlertContextProvider {
     }
 
     async fn watchlist_contexts(&self, rule: &AlertRule) -> Vec<AlertTargetContext> {
-        let codes = dsa_service_config::load_watchlist(&self.database);
+        let codes: BTreeSet<String> = dsa_service_config::load_watchlist(&self.database)
+            .into_iter()
+            .map(|code| market_core::symbol::normalize(&code))
+            .filter(|code| !code.is_empty())
+            .collect();
         if codes.is_empty() {
             return Self::unavailable(rule, "watchlist is empty");
         }
@@ -732,6 +736,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_deduplicates_watchlist_exchange_aliases() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        dsa_service_config::save_watchlist(&db, &["600519".into(), "SH.600519".into()])
+            .unwrap();
+        let provider = MarketAlertContextProvider::new(None, None, db);
+        let mut watchlist = rule(None);
+        watchlist.target_scope = "watchlist".into();
+        watchlist.target = "default".into();
+
+        let contexts = provider.contexts_for(&watchlist).await;
+
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].target, "600519");
+    }
+
+    #[tokio::test]
     async fn provider_expands_persisted_watchlist_symbols() {
         let db = Arc::new(Database::in_memory().unwrap());
         db.migrate().unwrap();
@@ -747,7 +768,7 @@ mod tests {
         let contexts = provider.contexts_for(&watchlist).await;
         assert_eq!(
             contexts.iter().map(|item| item.target.as_str()).collect::<Vec<_>>(),
-            vec!["600519", "000001.SZ"]
+            vec!["000001", "600519"]
         );
         assert!(contexts
             .iter()
