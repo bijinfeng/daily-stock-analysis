@@ -50,5 +50,8 @@ Files: portfolio-core/src/service.rs; focused service/integration tests; portfol
 
 - [x] Independent review of all changes and requirements; fix only verified issues, test-first.
 - [x] Run cargo test for portfolio/market crates, cargo test workspace, git diff --check. Preserve existing warnings in report.
-- [ ] Commit with required attribution, push requested branch, open PR to main with red/green evidence and limitations.
+- [x] Commit with required attribution, push requested branch, open PR to main with red/green evidence and limitations.
+- [x] Confirm PR #8 formally merged before ordinary-merging latest origin/main into this isolated branch; no force-push. Integration merge: fae167d065b5567da02b65e0740c9fa6f5c1d493, main parent ad90216feff9684bd5428189723033231686d0a1.
+- [x] Add paused-time cross-provider/cross-pair FX deadline tests and preserve market freshness/TypeScript contracts plus migration 14; rerun combined Rust/UI suites.
+- [ ] Push the new combined head normally and obtain fresh CI evidence for that exact SHA; old 852bb1f CI is not evidence for the new head.
 - [ ] Confirm head CI green and CLEAN/mergeable; ordinary merge only, no admin override or bypass. Report implementation/PR/merge SHA and uncovered external provider integration.

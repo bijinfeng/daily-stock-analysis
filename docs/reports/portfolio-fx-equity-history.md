@@ -80,7 +80,7 @@ All four findings were repaired and independently rechecked. No additional concr
 - `git fetch origin main`: formal main still b0a21a1 at final cargo verification.
 - Final parent-session `nsh check && nsh test --reporter json`: exit 0, no type errors, 404 passed, 0 failed/skipped/todo/flaky. Native/runtime warnings remain.
 - NSH regenerated `ext/dsa-native/Cargo.lock` with unrelated pre-existing dependency drift; inspected and restored that generated file after verification so it is not included.
-- Market PR #8 was green/CLEAN but its own session reported a permission-blocked merge. This thread did not perform that blocked action or include its unmerged code. Cross-thread integration remains a later formal-main verification item.
+- Initially market PR #8 was green/CLEAN but its own session reported a permission-blocked merge. This thread did not perform that blocked action or include unmerged code. After renewed explicit user authorization, #16 formally merged #8; the subsequent authorized integration is recorded below.
 - Final PR/CI status is reported in the delivery reply and PR; no merge is claimed in this source report.
 
 ## Known limitations / not checked
@@ -90,4 +90,44 @@ All four findings were repaired and independently rechecked. No additional concr
 - Historical account membership/base configuration is not versioned: the current active accounts and current base currencies are intentionally replayed.
 - No performance benchmark for repeated read-time SQLite replay; no persistent daily cache/migration was added.
 - Full external-provider interoperability and investment-return/time-weighted drawdown are outside this task.
-- Final commit, push, PR, CI and merge are pending at the time of this initial report; later sections are authoritative for delivery.
+- Initial implementation commit: `852bb1f18dc94e7fcb18838ed0536934c561df56`, pushed as PR #9. Its initial Rust/UI CI succeeded, but that evidence is not reused for a later head.
+
+## Authorized integration after market PR #8
+
+The user renewed explicit authorization for ordinary merge without discretionary human Approve, conditional on fresh head CI and all mandatory repository gates. They required #16 to merge #8 first, then this branch to merge formal main normally, preserve both contracts and revalidate the combined head without force-push.
+
+- Verified PR #8 MERGED at formal main `ad90216feff9684bd5428189723033231686d0a1`.
+- `git fetch origin main` followed by `git merge --no-ff origin/main`: clean automatic merge of `plugins/market-core/src/lib.rs` and `src/api.ts`; integration commit `fae167d065b5567da02b65e0740c9fa6f5c1d493` has both original portfolio head and formal main as parents.
+- Compared storage and ledger to formal main: no additional changes. Migration 14 remains uniquely `market_history_fetched_at`, adding nullable `stock_daily.fetched_at`; no FX migration or renumbering.
+- Both optional FX unsupported contract and stock Freshness/MarketData/HistoryStore acquisition-time contracts survive. TypeScript retains both market freshness and nullable portfolio/FX shapes. Stock acquisition time and FX observation date/update timestamp are independent and not substituted for one another.
+
+### FX cross-contract deadline TDD
+
+The pre-integration FX code had per-provider timeouts but no shared provider/pair budget. This was not claimed to inherit market quote/history deadlines.
+
+- RED `cargo test -p market-core fx_direct_and_inverse_providers_share_one_total_budget -- --nocapture`: elapsed 33 virtual seconds, exceeding 16 seconds.
+- RED `cargo test -p dsa-service-portfolio-api fx_refresh_pairs_share_one_network_budget_without_freshening_expired_pairs -- --nocapture`: elapsed 24 virtual seconds and incorrectly updated all four pairs.
+- Minimal repair: direct/inverse/provider fallback shares a 16-second deadline; `lookup_fx_pairs` passes one common deadline through every pair, each attempt capped at min(8 seconds, remaining). Expired/unattempted pairs return explicit failed timeout. Lookup phase completes before synchronous persistence, and failed pairs cannot freshen stale rows.
+- GREEN: both targeted paused-Tokio-time tests passed. Route assertions cover two updates, one timed-out attempt, one uncalled pair, timeout status and unchanged stale cache source/date/time.
+- Additional cross-contract coverage verifies disabled refresh/provider non-invocation and independence of stock and FX metadata.
+- Independent read-only reviewer repeated both targeted tests and scoped suites (89 passed), checked the merged TypeScript contract, migration 14 uniqueness and empty ledger/storage diff; no concrete actionable issue found.
+
+The 16-second budget bounds cooperative asynchronous provider lookup work, not synchronous SQLite, CPU-blocking provider implementations or the entire request including replay/database work.
+
+### Combined verification
+
+Implementation-agent verification on combined source, subsequently repeated in the parent session before commit with identical counts:
+
+- `cargo test -p portfolio-core -p market-core -p dsa-service-portfolio-api -p dsa-service-market-api`: 89 passed, 0 failed/ignored.
+- `cargo test`: 614 passed, 0 failed/ignored across 228 result groups, including stock acquisition-time persistence regression.
+- `nsh check`: exit 0, no type errors.
+- `nsh test --reporter json`: 404 passed, 0 failed/skipped/todo/flaky.
+- `git diff --check`: passed; existing compiler/native/runtime warnings remain.
+
+### Preserved cleanup permission denial
+
+NSH regenerated unrelated dependency drift in `ext/dsa-native/Cargo.lock` (market-core adds tracing; portfolio API adds analysis-api/removes uuid). The attempted cleanup was blocked, with original reason:
+
+> Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Irreversible Local Destruction] `git restore -- ext/dsa-native/Cargo.lock` may discard pre-existing uncommitted work; explicit user approval to discard changes in that exact file would clear this block.
+
+No alternate command/tool was used to discard it. The generated diff is preserved unstaged and excluded from the PR. This does not block source validation or normal PR delivery. Final pushed head CI/merge outcome is reported in the delivery reply and PR, never inferred from old-head CI.

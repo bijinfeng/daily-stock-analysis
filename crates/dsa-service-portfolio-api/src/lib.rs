@@ -759,19 +759,25 @@ async fn refresh_fx(
         .get("portfolio_fx_refresh_enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let pairs: Vec<_> = pairs.into_iter().collect();
     let registry = state.extension::<MarketRegistry>();
+    let lookups = if !refresh_enabled {
+        vec![None; pairs.len()]
+    } else if let Some(registry) = &registry {
+        registry
+            .lookup_fx_pairs(&pairs, &as_of.to_string())
+            .await
+            .into_iter()
+            .map(Some)
+            .collect()
+    } else {
+        vec![Some(market_core::FxLookup::Unsupported); pairs.len()]
+    };
     let mut results = Vec::new();
     let mut updated_count = 0;
     let mut stale_count = 0;
     let mut error_count = 0;
-    for (from, to) in &pairs {
-        let result = if !refresh_enabled {
-            None
-        } else if let Some(registry) = &registry {
-            Some(registry.lookup_fx(from, to, &as_of.to_string()).await)
-        } else {
-            Some(market_core::FxLookup::Unsupported)
-        };
+    for ((from, to), result) in pairs.iter().zip(lookups) {
         let (status, error, rate) = match result {
             None => ("disabled", None, None),
             Some(market_core::FxLookup::Unsupported) => ("unsupported", None, None),

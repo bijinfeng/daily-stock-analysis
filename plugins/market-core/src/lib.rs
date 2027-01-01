@@ -448,6 +448,36 @@ pub struct MarketRegistry {
 impl MarketRegistry {
     /// Only explicitly opted-in providers are queried. Invalid responses never reach storage.
     pub async fn lookup_fx(&self, from: &str, to: &str, as_of: &str) -> FxLookup {
+        self.lookup_fx_until(
+            from,
+            to,
+            as_of,
+            tokio::time::Instant::now() + DEFAULT_LOOKUP_TIMEOUT,
+        )
+        .await
+    }
+
+    /// A refresh shares one provider-lookup budget across every requested pair.
+    /// Persistence is performed by the caller after this network phase.
+    pub async fn lookup_fx_pairs(&self, pairs: &[(String, String)], as_of: &str) -> Vec<FxLookup> {
+        let deadline = tokio::time::Instant::now() + DEFAULT_LOOKUP_TIMEOUT;
+        let mut results = Vec::with_capacity(pairs.len());
+        for (from, to) in pairs {
+            results.push(self.lookup_fx_until(from, to, as_of, deadline).await);
+        }
+        results
+    }
+
+    async fn lookup_fx_until(
+        &self,
+        from: &str,
+        to: &str,
+        as_of: &str,
+        deadline: tokio::time::Instant,
+    ) -> FxLookup {
+        if tokio::time::Instant::now() >= deadline {
+            return FxLookup::Failed("FX lookup timed out (shared lookup budget)".into());
+        }
         let mut error = None;
         for (from, to) in [(from, to), (to, from)] {
             for id in self.default_order() {
@@ -457,9 +487,12 @@ impl MarketRegistry {
                 if !provider.supports_fx(from, to) {
                     continue;
                 }
-                let started = std::time::Instant::now();
-                let result = tokio::time::timeout(
-                    DEFAULT_PROVIDER_TIMEOUT,
+                let started = tokio::time::Instant::now();
+                if started >= deadline {
+                    return FxLookup::Failed("FX lookup timed out (shared lookup budget)".into());
+                }
+                let result = tokio::time::timeout_at(
+                    deadline.min(started + DEFAULT_PROVIDER_TIMEOUT),
                     provider.fx_rate(from, to, as_of),
                 )
                 .await;
@@ -1003,6 +1036,63 @@ mod tests {
                 last_error: None,
             }
         }
+    }
+
+    struct SlowFxProvider {
+        id: &'static str,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl MarketDataProvider for SlowFxProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn supports_fx(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn fx_rate(&self, from: &str, _: &str, _: &str) -> Result<Option<FxRate>> {
+            self.calls.lock().unwrap().push(from.into());
+            tokio::time::sleep(Duration::from_secs(if from == "USD" { 3 } else { 60 })).await;
+            Ok(None)
+        }
+        async fn quote(&self, _: &str) -> Result<Quote> {
+            unreachable!()
+        }
+        async fn history(&self, _: &str, _: usize) -> Result<Vec<DailyBar>> {
+            unreachable!()
+        }
+        fn health(&self) -> ProviderHealth {
+            ProviderHealth {
+                id: self.id.into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fx_direct_and_inverse_providers_share_one_total_budget() {
+        let registry = MarketRegistry::default();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for id in ["a", "b", "c"] {
+            registry.register(Arc::new(SlowFxProvider {
+                id,
+                calls: calls.clone(),
+            }));
+        }
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            registry.lookup_fx("USD", "CNY", "2026-12-31").await,
+            FxLookup::Failed(_)
+        ));
+        assert!(
+            started.elapsed() <= Duration::from_secs(16),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(*calls.lock().unwrap(), ["USD", "USD", "USD", "CNY"]);
     }
 
     fn lookup_error(message: &str) -> dsa_plugin_api::PluginError {

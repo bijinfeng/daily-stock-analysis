@@ -1,3 +1,101 @@
+struct DelayedFxFixture {
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+#[async_trait::async_trait]
+impl market_core::MarketDataProvider for DelayedFxFixture {
+    fn id(&self) -> &str {
+        "test.delayed.fx"
+    }
+    fn supports_fx(&self, _: &str, to: &str) -> bool {
+        to == "CNY"
+    }
+    async fn fx_rate(
+        &self,
+        from: &str,
+        to: &str,
+        as_of: &str,
+    ) -> dsa_plugin_api::Result<Option<market_core::FxRate>> {
+        self.calls.lock().unwrap().push(from.into());
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        Ok(Some(market_core::FxRate {
+            from_currency: from.into(),
+            to_currency: to.into(),
+            rate: 8.,
+            rate_date: as_of.into(),
+            source: self.id().into(),
+            updated_at: "2026-12-31T12:34:56Z".into(),
+        }))
+    }
+    async fn quote(&self, _: &str) -> dsa_plugin_api::Result<market_core::Quote> {
+        unreachable!()
+    }
+    async fn history(
+        &self,
+        _: &str,
+        _: usize,
+    ) -> dsa_plugin_api::Result<Vec<market_core::DailyBar>> {
+        unreachable!()
+    }
+    fn health(&self) -> market_core::ProviderHealth {
+        market_core::ProviderHealth {
+            id: self.id().into(),
+            healthy: true,
+            latency_ms: None,
+            last_error: None,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fx_refresh_pairs_share_one_network_budget_without_freshening_expired_pairs() {
+    let (state, s, id) = fx_state(0);
+    for currency in ["EUR", "GBP", "HKD"] {
+        s.record_cash(&serde_json::from_value(serde_json::json!({"account_id":id,"event_date":"2026-01-01","direction":"in","amount":100,"currency":currency})).unwrap()).unwrap();
+    }
+    for currency in ["EUR", "GBP", "HKD", "USD"] {
+        s.db.connection().unwrap().execute("INSERT INTO portfolio_fx_rates(from_currency,to_currency,rate_date,rate,source,is_stale,updated_at) VALUES (?1,'CNY','2026-12-30',7,'old',1,'original')", [currency]).unwrap();
+    }
+    let registry = Arc::new(MarketRegistry::default());
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    registry.register(Arc::new(DelayedFxFixture {
+        calls: calls.clone(),
+    }));
+    state.extensions.insert_arc(registry);
+    let started = tokio::time::Instant::now();
+    let (status, v) = call(
+        state,
+        "POST",
+        "/api/v1/portfolio/fx/refresh?as_of=2026-12-31",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(
+        started.elapsed() <= std::time::Duration::from_secs(16),
+        "elapsed {:?}: {v}",
+        started.elapsed()
+    );
+    assert_eq!(v["pair_count"], 4);
+    assert_eq!(v["updated_count"], 2);
+    assert_eq!(v["error_count"], 2);
+    assert_eq!(v["stale_count"], 2);
+    assert_eq!(*calls.lock().unwrap(), ["EUR", "GBP", "HKD"]);
+    for pair in v["pairs"].as_array().unwrap().iter().skip(2) {
+        assert_eq!(pair["status"], "failed", "{pair}");
+        assert!(
+            pair["error"].as_str().unwrap().contains("timed out"),
+            "{pair}"
+        );
+        assert!(pair["rate"].is_null());
+    }
+    for currency in ["HKD", "USD"] {
+        let row: (i64, f64, String, i64, String) = s.db.connection().unwrap().query_row(
+            "SELECT count(*),rate,source,is_stale,updated_at FROM portfolio_fx_rates WHERE from_currency=?1", [currency],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+        assert_eq!(row, (1, 7., "old".into(), 1, "original".into()));
+    }
+}
+
 struct FxFixture {
     mode: u8,
 }
@@ -23,6 +121,9 @@ impl market_core::MarketDataProvider for FxFixture {
             latency_ms: None,
             last_error: None,
         }
+    }
+    fn supports(&self, _: &str, _: market_core::ProviderOperation) -> bool {
+        false
     }
     fn supports_fx(&self, from: &str, to: &str) -> bool {
         if self.mode == 9 {
@@ -93,6 +194,128 @@ fn fx_state(mode: u8) -> (Arc<ApiState>, PortfolioService, i64) {
     state.extensions.insert_arc(registry);
     (state, s, a.id)
 }
+#[tokio::test(start_paused = true)]
+async fn disabled_fx_refresh_and_disabled_provider_do_not_call_network() {
+    let (state, s, _) = fx_state(0);
+    let registry = Arc::new(MarketRegistry::default());
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    registry.register(Arc::new(DelayedFxFixture {
+        calls: calls.clone(),
+    }));
+    registry.set_enabled("test.delayed.fx", false);
+    state.extensions.insert_arc(registry.clone());
+    let (_, v) = call(
+        state.clone(),
+        "POST",
+        "/api/v1/portfolio/fx/refresh?as_of=2026-12-31",
+        None,
+    )
+    .await;
+    assert_eq!(v["pairs"][0]["status"], "unsupported");
+    registry.set_enabled("test.delayed.fx", true);
+    dsa_service_config::save_system_config(
+        &s.db,
+        &BTreeMap::from([("portfolio_fx_refresh_enabled".into(), Value::Bool(false))]),
+    )
+    .unwrap();
+    let (_, v) = call(
+        state,
+        "POST",
+        "/api/v1/portfolio/fx/refresh?as_of=2026-12-31",
+        None,
+    )
+    .await;
+    assert_eq!(v["pairs"][0]["status"], "disabled");
+    assert!(calls.lock().unwrap().is_empty());
+    let count: i64 =
+        s.db.connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM portfolio_fx_rates", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn fx_and_stock_freshness_contracts_preserve_independent_sources_and_times() {
+    use market_core::HistoryStore;
+    let (state, s, _) = fx_state(8);
+    let registry = Arc::new(MarketRegistry::default());
+    registry.register(Arc::new(LiveQuoteStub));
+    // Stock capability never opts a provider into FX or invokes its stock methods for FX.
+    assert!(matches!(
+        registry.lookup_fx("USD", "CNY", "2026-12-31").await,
+        market_core::FxLookup::Unsupported
+    ));
+    registry.register(Arc::new(FxFixture { mode: 8 }));
+    let store = Arc::new(market_core::SqliteHistoryStore::new(s.db.clone()));
+    store
+        .save_with_fetched_at(
+            &[market_core::DailyBar {
+                symbol: "AAPL".into(),
+                trade_date: "2026-12-28".into(),
+                open: 10.,
+                high: 10.,
+                low: 10.,
+                close: 10.,
+                volume: 1.,
+                amount: None,
+                source: "stock.history.fixture".into(),
+                prev_close: None,
+            }],
+            Some(1234),
+        )
+        .unwrap();
+    registry.attach_history_store(store.clone());
+    state.extensions.insert_arc(registry.clone());
+    let quote = registry.lookup_quote_with_metadata("AAPL").await.unwrap();
+    assert_eq!(quote.data.source, "stub.live");
+    assert_eq!(quote.data.as_of, "2026-12-31 13:22:43");
+    assert_eq!(quote.freshness.source, "stub.live");
+    assert!(quote.freshness.fetched_at.is_some());
+    assert!(!quote.freshness.stale);
+    let hit = registry.lookup_quote_with_metadata("AAPL").await.unwrap();
+    assert_eq!(hit.freshness.cache, "memory");
+    assert_eq!(hit.freshness.fetched_at, quote.freshness.fetched_at);
+    let history = registry
+        .lookup_history_with_metadata("AAPL", 30)
+        .await
+        .unwrap();
+    assert_eq!(history.data[0].trade_date, "2026-12-28");
+    assert_eq!(history.freshness.source, "stock.history.fixture");
+    assert_eq!(history.freshness.cache, "sqlite");
+    assert_eq!(history.freshness.fetched_at, Some(1234));
+    assert!(history.freshness.stale);
+    let (_, v) = call(
+        state,
+        "POST",
+        "/api/v1/portfolio/fx/refresh?as_of=2026-12-31",
+        None,
+    )
+    .await;
+    assert_eq!(v["pairs"][0]["status"], "updated_stale");
+    let row: (String, String, String) =
+        s.db.connection()
+            .unwrap()
+            .query_row(
+                "SELECT rate_date,source,updated_at FROM portfolio_fx_rates",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+    assert_eq!(
+        row,
+        (
+            "2026-12-29".into(),
+            "test.fx".into(),
+            "2026-12-31T12:34:56Z".into()
+        )
+    );
+    assert_eq!(
+        store.load_snapshot("AAPL", 30).unwrap().fetched_at,
+        Some(1234)
+    );
+}
+
 #[tokio::test]
 async fn fx_refresh_discovers_cash_pairs_after_an_unsupported_currency() {
     let (state, s, id) = fx_state(0);
