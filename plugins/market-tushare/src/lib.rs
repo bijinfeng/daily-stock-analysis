@@ -43,6 +43,10 @@ impl TushareProvider {
     /// Tushare uses `600519.SH`, `000001.SZ`, `920748.BJ`.
     pub fn ts_code(raw: &str) -> String {
         let normalized = market_core::symbol::normalize(raw);
+        if market_core::symbol::market_of(raw) == market_core::symbol::Market::Hk {
+            let digits = normalized.trim_start_matches("HK");
+            return format!("{digits:0>5}.HK");
+        }
         if normalized.len() == 6 && normalized.chars().all(|c| c.is_ascii_digit()) {
             let suffix = if normalized.starts_with('6') || normalized.starts_with('5') {
                 "SH"
@@ -68,7 +72,10 @@ impl TushareProvider {
                 phase: dsa_plugin_api::LifecyclePhase::Start,
                 message: format!(
                     "Tushare error: {}",
-                    value.get("msg").and_then(|v| v.as_str()).unwrap_or("unknown")
+                    value
+                        .get("msg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
                 ),
             });
         }
@@ -93,17 +100,25 @@ impl TushareProvider {
         let get = |key: &str| -> Option<f64> {
             let index = fields.iter().position(|field| field == key)?;
             let value = row.get(index)?;
-            value.as_f64().or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
         };
-        let price = get("price").filter(|v| *v > 0.0).ok_or_else(|| PluginError::Lifecycle {
-            plugin: "market.tushare".into(),
-            phase: dsa_plugin_api::LifecyclePhase::Start,
-            message: "Tushare response has no price".into(),
-        })?;
+        let price = get("price")
+            .filter(|v| *v > 0.0)
+            .ok_or_else(|| PluginError::Lifecycle {
+                plugin: "market.tushare".into(),
+                phase: dsa_plugin_api::LifecyclePhase::Start,
+                message: "Tushare response has no price".into(),
+            })?;
         let prev_close = get("pre_close").unwrap_or(0.0);
         let change = get("change").unwrap_or(price - prev_close);
         let change_percent = get("pct_chg").unwrap_or_else(|| {
-            if prev_close != 0.0 { change / prev_close * 100.0 } else { 0.0 }
+            if prev_close != 0.0 {
+                change / prev_close * 100.0
+            } else {
+                0.0
+            }
         });
         let text = |key: &str| -> String {
             fields
@@ -146,23 +161,44 @@ impl TushareProvider {
                 phase: dsa_plugin_api::LifecyclePhase::Start,
                 message: format!(
                     "Tushare error: {}",
-                    value.get("msg").and_then(|v| v.as_str()).unwrap_or("unknown")
+                    value
+                        .get("msg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
                 ),
             });
         }
         let fields: Vec<String> = value
             .pointer("/data/fields")
             .and_then(|v| v.as_array())
-            .map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default();
-        let rows = value.pointer("/data/items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let rows = value
+            .pointer("/data/items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // Upstream daily/fund_daily use lots and thousands of currency units.
+        // hk_daily is already in shares/currency. Do not extend CN scaling to
+        // unrelated markets or to the separate quotation endpoint.
+        let (volume_scale, amount_scale) = match market_core::symbol::market_of(symbol) {
+            market_core::symbol::Market::Cn => (100.0, 1000.0),
+            _ => (1.0, 1.0),
+        };
         let mut bars: Vec<DailyBar> = Vec::new();
         for row in rows {
             let Some(row) = row.as_array() else { continue };
             let get = |key: &str| -> Option<f64> {
                 let index = fields.iter().position(|field| field == key)?;
                 let value = row.get(index)?;
-                value.as_f64().or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
             };
             let text = |key: &str| -> String {
                 fields
@@ -174,7 +210,6 @@ impl TushareProvider {
                     .to_owned()
             };
             let Some(close) = get("close") else { continue };
-            let prev_close = bars.last().map(|previous| previous.close);
             bars.push(DailyBar {
                 symbol: market_core::symbol::normalize(symbol),
                 trade_date: text("trade_date"),
@@ -182,13 +217,16 @@ impl TushareProvider {
                 high: get("high").unwrap_or(close),
                 low: get("low").unwrap_or(close),
                 close,
-                volume: get("vol").unwrap_or(0.0),
-                amount: get("amount"),
+                volume: get("vol").unwrap_or(0.0) * volume_scale,
+                amount: get("amount").map(|amount| amount * amount_scale),
                 source: "market.tushare".into(),
-                prev_close,
+                prev_close: None,
             });
         }
         bars.sort_by(|a, b| a.trade_date.cmp(&b.trade_date));
+        for index in 1..bars.len() {
+            bars[index].prev_close = Some(bars[index - 1].close);
+        }
         Ok(bars)
     }
 
@@ -241,8 +279,21 @@ impl MarketDataProvider for TushareProvider {
         let provider = self.clone();
         let symbol = symbol.to_owned();
         market_core::run_provider(move || {
+            let normalized = market_core::symbol::normalize(&symbol);
+            let api = if market_core::symbol::market_of(&symbol) == market_core::symbol::Market::Hk
+            {
+                "hk_daily"
+            } else if normalized.len() == 6
+                && ["51", "52", "56", "58", "15", "16", "18"]
+                    .iter()
+                    .any(|prefix| normalized.starts_with(prefix))
+            {
+                "fund_daily"
+            } else {
+                "daily"
+            };
             let body = provider.call(
-                "daily",
+                api,
                 serde_json::json!({"ts_code": Self::ts_code(&symbol), "limit": days}),
                 "ts_code,trade_date,open,high,low,close,vol,amount",
             )?;
@@ -254,7 +305,10 @@ impl MarketDataProvider for TushareProvider {
     fn health(&self) -> ProviderHealth {
         ProviderHealth {
             id: self.id().into(),
-            healthy: self.token.as_deref().is_some_and(|token| !token.trim().is_empty()),
+            healthy: self
+                .token
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty()),
             latency_ms: None,
             last_error: None,
         }
@@ -297,6 +351,80 @@ mod tests {
         let bars = TushareProvider::parse_history("600519", body).unwrap();
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[1].prev_close, Some(1728.0));
+    }
+
+    struct RecordingTransport(std::sync::Mutex<Vec<Value>>);
+
+    impl HttpClient for RecordingTransport {
+        fn send(
+            &self,
+            method: &str,
+            url: &str,
+            body: Option<&str>,
+        ) -> std::result::Result<FixtureResponse, String> {
+            assert_eq!(method, "POST");
+            assert_eq!(url, "https://api.tushare.pro");
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(body.unwrap()).unwrap());
+            Ok(FixtureResponse {
+                status: 200, headers: Default::default(),
+                body: r#"{"code":0,"data":{"fields":["trade_date","close","vol","amount"],"items":[["20261225",11,2,3]]}}"#.into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn history_uses_market_specific_endpoint_and_units() {
+        let transport = Arc::new(RecordingTransport(Default::default()));
+        let provider = TushareProvider::new(transport.clone(), Some("fixture-token".into()));
+        for (symbol, api, code, volume, amount) in [
+            ("00700", "hk_daily", "00700.HK", 2.0, 3.0),
+            ("600519", "daily", "600519.SH", 200.0, 3000.0),
+            ("510300", "fund_daily", "510300.SH", 200.0, 3000.0),
+            ("159915", "fund_daily", "159915.SZ", 200.0, 3000.0),
+            ("HK00700", "hk_daily", "00700.HK", 2.0, 3.0),
+            ("0700.HK", "hk_daily", "00700.HK", 2.0, 3.0),
+        ] {
+            let bars = provider.history(symbol, 10).await.unwrap();
+            let calls = transport.0.lock().unwrap();
+            let payload = calls.last().unwrap();
+            assert_eq!(payload["api_name"], api, "{symbol}");
+            assert_eq!(payload["params"]["ts_code"], code, "{symbol}");
+            assert_eq!(bars[0].volume, volume, "{symbol}");
+            assert_eq!(bars[0].amount, Some(amount), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn cn_daily_and_fund_units_are_shares_and_currency() {
+        let body = r#"{"code":0,"data":{"fields":["trade_date","open","high","low","close","vol","amount"],"items":[["20261225",10,12,9,11,2,3]]}}"#;
+        for symbol in ["600519", "510300", "000001", "920748"] {
+            let bars = TushareProvider::parse_history(symbol, body).unwrap();
+            assert_eq!(bars[0].volume, 200.0, "{symbol}");
+            assert_eq!(bars[0].amount, Some(3000.0), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn hk_daily_units_are_not_scaled() {
+        let body = r#"{"code":0,"data":{"fields":["trade_date","close","vol","amount"],"items":[["20261225",11,2,3]]}}"#;
+        for symbol in ["00700", "HK00700", "0700.HK"] {
+            let bars = TushareProvider::parse_history(symbol, body).unwrap();
+            assert_eq!(bars[0].volume, 2.0);
+            assert_eq!(bars[0].amount, Some(3.0));
+        }
+    }
+
+    #[test]
+    fn descending_history_derives_previous_close_in_date_order() {
+        let body = r#"{"code":0,"data":{"fields":["trade_date","close","vol","amount"],"items":[["20261226",12,2,3],["20261225",11,2,3]]}}"#;
+        let bars = TushareProvider::parse_history("600519", body).unwrap();
+        assert_eq!(bars[0].trade_date, "20261225");
+        assert_eq!(bars[0].prev_close, None);
+        assert_eq!(bars[1].prev_close, Some(11.0));
+        assert_eq!(bars[1].change_percent(), Some(100.0 / 11.0));
     }
 
     #[test]

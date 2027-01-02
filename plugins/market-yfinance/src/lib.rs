@@ -50,9 +50,8 @@ impl YfinanceProvider {
             .strip_prefix("HK")
             .or_else(|| upper.strip_suffix(".HK"))
             .or_else(|| {
-                ((4..=5).contains(&upper.len())
-                    && upper.chars().all(|c| c.is_ascii_digit()))
-                .then_some(upper.as_str())
+                ((4..=5).contains(&upper.len()) && upper.chars().all(|c| c.is_ascii_digit()))
+                    .then_some(upper.as_str())
             });
         if let Some(digits) = hk_digits {
             if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
@@ -83,7 +82,10 @@ impl YfinanceProvider {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let quote = result.pointer("/indicators/quote/0").cloned().unwrap_or(Value::Null);
+        let quote = result
+            .pointer("/indicators/quote/0")
+            .cloned()
+            .unwrap_or(Value::Null);
         let adjclose = result
             .pointer("/indicators/adjclose/0/adjclose")
             .and_then(|v| v.as_array())
@@ -114,10 +116,25 @@ impl YfinanceProvider {
                 .map(|dt| dt.format("%Y-%m-%d").to_string())
                 .unwrap_or_default();
             let prev_close = bars.last().map(|previous| previous.close);
-            let close = adjusted
+            // Match yfinance auto_adjust: the adjusted/raw close ratio applies
+            // to every price, never to volume. Invalid or missing adjustment
+            // leaves the entire raw candle intact, not just one of its prices.
+            let adjustment = adjusted
                 .as_ref()
                 .and_then(|rows| rows.get(index).copied().flatten())
-                .unwrap_or(close);
+                .filter(|adjusted| adjusted.is_finite() && *adjusted > 0.0)
+                .filter(|_| close.is_finite() && close > 0.0)
+                .map(|adjusted| (adjusted, adjusted / close))
+                .filter(|(_, ratio)| ratio.is_finite() && *ratio > 0.0)
+                .filter(|(_, ratio)| {
+                    [open, high, low]
+                        .iter()
+                        .all(|price| (price * ratio).is_finite())
+                });
+            let (open, high, low, close) = match adjustment {
+                Some((adjusted, ratio)) => (open * ratio, high * ratio, low * ratio, adjusted),
+                None => (open, high, low, close),
+            };
             bars.push(DailyBar {
                 symbol: symbol::normalize(symbol_raw),
                 trade_date,
@@ -210,7 +227,15 @@ impl MarketDataProvider for YfinanceProvider {
 impl YfinanceProvider {
     fn history_blocking(&self, symbol_raw: &str, days: usize) -> Result<Vec<DailyBar>> {
         let yahoo = Self::yahoo_symbol(symbol_raw);
-        let range = if days <= 5 { "5d" } else if days <= 30 { "1mo" } else if days <= 120 { "6mo" } else { "1y" };
+        let range = if days <= 5 {
+            "5d"
+        } else if days <= 30 {
+            "1mo"
+        } else if days <= 120 {
+            "6mo"
+        } else {
+            "1y"
+        };
         let url = format!(
             "https://query1.finance.yahoo.com/v8/finance/chart/{yahoo}?interval=1d&range={range}"
         );
@@ -252,6 +277,51 @@ mod tests {
         assert_eq!(YfinanceProvider::yahoo_symbol("HK00700"), "0700.HK");
         assert_eq!(YfinanceProvider::yahoo_symbol("0700.HK"), "0700.HK");
         assert_eq!(YfinanceProvider::yahoo_symbol("AAPL"), "AAPL");
+    }
+
+    #[test]
+    fn split_adjustment_scales_all_ohlc_but_not_volume() {
+        let body = r#"{"chart":{"result":[{"timestamp":[1798156800,1798243200],"indicators":{"quote":[{"open":[100,51],"high":[120,60],"low":[80,40],"close":[110,55],"volume":[200,300]}],"adjclose":[{"adjclose":[55,55]}]}}]}}"#;
+        let bars = YfinanceProvider::parse_chart("AAPL", body).unwrap();
+        assert_eq!(
+            (bars[0].open, bars[0].high, bars[0].low, bars[0].close),
+            (50.0, 60.0, 40.0, 55.0)
+        );
+        assert_eq!(
+            (bars[1].open, bars[1].high, bars[1].low, bars[1].close),
+            (51.0, 60.0, 40.0, 55.0)
+        );
+        assert_eq!(bars[0].volume, 200.0);
+        assert_eq!(bars[1].prev_close, Some(55.0));
+    }
+
+    #[test]
+    fn missing_or_invalid_adjustment_keeps_entire_raw_candle() {
+        for adjustment in [
+            "",
+            r#", "adjclose":[{"adjclose":[null]}]"#,
+            r#", "adjclose":[{"adjclose":[0]}]"#,
+            r#", "adjclose":[{"adjclose":[-55]}]"#,
+        ] {
+            let body = format!(
+                r#"{{"chart":{{"result":[{{"timestamp":[1798156800],"indicators":{{"quote":[{{"open":[100],"high":[120],"low":[80],"close":[110],"volume":[200]}}]{adjustment}}}}}]}}}}"#
+            );
+            let bars = YfinanceProvider::parse_chart("AAPL", &body).unwrap();
+            assert_eq!(
+                (bars[0].open, bars[0].high, bars[0].low, bars[0].close),
+                (100.0, 120.0, 80.0, 110.0)
+            );
+        }
+    }
+
+    #[test]
+    fn zero_raw_close_never_creates_partial_or_infinite_adjustment() {
+        let body = r#"{"chart":{"result":[{"timestamp":[1798156800],"indicators":{"quote":[{"open":[100],"high":[120],"low":[0],"close":[0],"volume":[200]}],"adjclose":[{"adjclose":[55]}]}}]}}"#;
+        let bars = YfinanceProvider::parse_chart("AAPL", body).unwrap();
+        assert_eq!(
+            (bars[0].open, bars[0].high, bars[0].low, bars[0].close),
+            (100.0, 120.0, 0.0, 0.0)
+        );
     }
 
     #[test]

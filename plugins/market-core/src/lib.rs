@@ -201,6 +201,21 @@ impl Quote {
     }
 }
 
+/// Institutional net buying/selling, in signed shares. This is not a price
+/// quote or OHLC bar and must never enter the price fallback/cache path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstitutionalFlow {
+    pub symbol: String,
+    pub name: String,
+    pub trade_date: String,
+    pub foreign_net: i64,
+    pub trust_net: i64,
+    pub dealer_net: i64,
+    pub total_net: i64,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyBar {
@@ -277,6 +292,15 @@ pub enum FxLookup {
 
 #[async_trait]
 pub trait MarketDataProvider: Send + Sync {
+    /// Supplementary signed-share data is opt-in, independent of price support.
+    fn supports_institutional_flow(&self, _symbol: &str) -> bool {
+        false
+    }
+
+    async fn institutional_flow(&self, _symbol: &str) -> Result<Option<InstitutionalFlow>> {
+        Ok(None)
+    }
+
     fn supports_fx(&self, _from: &str, _to: &str) -> bool {
         false
     }
