@@ -4,6 +4,211 @@ use dsa_service_storage::Database;
 use http_body_util::BodyExt;
 use std::sync::{Condvar, Mutex};
 
+#[tokio::test]
+async fn async_acceptance_returns_202_before_blocked_provider_finishes() {
+    let (state, db, _) = fixture();
+    let (release, started) = hold_provider(&state);
+    let mut request = tokio::spawn(async move {
+        analyze(
+            State(state),
+            Bytes::from_static(br#"{"stock_code":"600519","async_mode":true}"#),
+        )
+        .await
+        .map(IntoResponse::into_response)
+    });
+    started.notified().await;
+    let response = tokio::time::timeout(Duration::from_millis(200), &mut request).await;
+    drop(release);
+    assert!(
+        response.is_ok(),
+        "async acceptance waited for blocked execution"
+    );
+    assert_eq!(
+        response.unwrap().unwrap().unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert!(row_exists(&db), "202 requires durable acceptance");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_async_duplicates_are_rejected_atomically() {
+    let (state, db, _) = fixture();
+    let (release, _) = hold_provider(&state);
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let requests: Vec<_> = (0..2)
+        .map(|_| {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                analyze(
+                    State(state),
+                    Bytes::from_static(br#"{"stock_code":"SH.600519","async_mode":true}"#),
+                )
+                .await
+            })
+        })
+        .collect();
+    barrier.wait().await;
+    let responses = tokio::time::timeout(Duration::from_millis(200), async {
+        let mut requests = requests.into_iter();
+        (
+            requests.next().unwrap().await.unwrap(),
+            requests.next().unwrap().await.unwrap(),
+        )
+    })
+    .await;
+    drop(release);
+    assert!(
+        responses.is_ok(),
+        "async duplicate admission blocked on execution"
+    );
+    let (one, two) = responses.unwrap();
+    let mut statuses = [
+        one.map(IntoResponse::into_response).unwrap().status(),
+        two.map(IntoResponse::into_response).unwrap().status(),
+    ];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::ACCEPTED, StatusCode::CONFLICT]);
+    assert_eq!(
+        db.connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM dsa_jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn review_admission_lock_cannot_be_bypassed_by_sync_flag() {
+    let (state, _, _) = fixture();
+    let (release, started) = hold_provider(&state);
+    let accepted = market_review(State(state.clone()), Bytes::from_static(br#"{}"#))
+        .await
+        .unwrap();
+    assert_eq!(accepted.0, StatusCode::ACCEPTED);
+    started.notified().await;
+    let second = tokio::time::timeout(
+        Duration::from_millis(200),
+        market_review(State(state), Bytes::from_static(br#"{"async_mode":false}"#)),
+    )
+    .await;
+    drop(release);
+    assert!(
+        second.is_ok(),
+        "review lock was bypassed and request waited for another execution"
+    );
+    assert_eq!(
+        second.unwrap().unwrap_err().into_response().status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[test]
+fn upstream_symbol_forms_normalize_without_collapsing_index_identity() {
+    for (raw, expected) in [
+        ("SH.600519", "600519"),
+        ("1810.HK", "HK01810"),
+        ("7203.T", "7203.T"),
+        ("005930.KS", "005930.KS"),
+        ("2330.TW", "2330.TW"),
+        ("BHP.AX", "BHP.AX"),
+        ("usAAPL", "AAPL"),
+        ("SH000001", "sh000001"),
+        ("000001", "000001"),
+        ("000300.CSI", "sh000300"),
+    ] {
+        assert_eq!(
+            normalize_analysis_symbol(raw).as_deref(),
+            Some(expected),
+            "{raw}"
+        );
+    }
+    assert!(normalize_analysis_symbol("csi000300").is_none());
+}
+
+#[test]
+fn malformed_nonstring_batch_entries_are_not_silently_discarded() {
+    let body = Bytes::from_static(br#"{"stock_codes":["600519",42,null,{}],"async_mode":true}"#);
+    let parsed = parse_analyze_body(&body).unwrap();
+    assert_eq!(parsed.rejected.len(), 3);
+}
+
+#[tokio::test]
+async fn malformed_symbols_are_explicitly_rejected() {
+    let (state, _, _) = fixture();
+    let response = analyze(
+        State(state),
+        Bytes::from_static(br#"{"stock_code":"bad!!!","async_mode":true}"#),
+    )
+    .await;
+    assert_eq!(
+        response
+            .map(IntoResponse::into_response)
+            .unwrap_or_else(IntoResponse::into_response)
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
+fn batch_bound_counts_raw_tokens_without_silent_truncation() {
+    for count in [21, 50] {
+        let codes: Vec<_> = (0..count).map(|n| format!("{:06}", 600000 + n)).collect();
+        let body = Bytes::from(json!({"stock_codes": codes, "async_mode": true}).to_string());
+        assert_eq!(
+            parse_analyze_body(&body).unwrap().codes.len(),
+            count,
+            "input was silently truncated"
+        );
+    }
+    let body =
+        Bytes::from(json!({"stock_codes": vec!["600519"; 51], "async_mode": true}).to_string());
+    assert!(
+        parse_analyze_body(&body).is_err(),
+        "raw duplicates must count toward max50"
+    );
+}
+
+#[tokio::test]
+async fn stream_observes_jobs_created_after_connection() {
+    let (state, _, _) = fixture();
+    let mut body = tasks_stream(State(state.clone()))
+        .await
+        .unwrap()
+        .into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(!first.is_empty());
+    let Json(completed) = invoke(state, "analysis").await.unwrap();
+    let mut events = String::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !events.contains("event: task_completed") {
+            let later = body.frame().await;
+            assert!(
+                later.is_some(),
+                "SSE closed after initial snapshot instead of delivering later lifecycle"
+            );
+            let data = later.unwrap().unwrap().into_data().unwrap();
+            events.push_str(&String::from_utf8_lossy(&data));
+        }
+    })
+    .await
+    .unwrap();
+    for event in [
+        "task_created",
+        "task_started",
+        "task_progress",
+        "task_completed",
+    ] {
+        assert!(
+            events.contains(&format!("event: {event}")),
+            "missing {event}"
+        );
+    }
+    assert!(events.contains(completed["task_id"].as_str().unwrap()));
+    assert!(events.contains("\"progress\":100"));
+}
+
 fn fixture() -> (Arc<ApiState>, Arc<Database>, JobQueue) {
     let db = Arc::new(Database::in_memory().unwrap());
     db.migrate().unwrap();
@@ -57,10 +262,12 @@ async fn second_adapter_does_not_recover_live_work() {
         .await
         .unwrap()
         .into_body()
-        .collect()
+        .frame()
         .await
         .unwrap()
-        .to_bytes();
+        .unwrap()
+        .into_data()
+        .unwrap();
     assert!(
         std::str::from_utf8(&stream)
             .unwrap()
@@ -270,7 +477,7 @@ async fn cancellation_before_common_runner_panic_keeps_durable_outcome() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retained_success_without_result_is_unavailable_for_both_sync_routes() {
+async fn retained_success_without_result_is_unavailable_for_both_sync_runners() {
     use tower::ServiceExt;
     for (kind, uri, body) in [
         (
@@ -278,7 +485,11 @@ async fn retained_success_without_result_is_unavailable_for_both_sync_routes() {
             "/api/v1/analysis/analyze",
             r#"{"stock_code":"600519"}"#,
         ),
-        ("market_review", "/api/v1/analysis/market-review", "{}"),
+        (
+            "market_review",
+            "/api/v1/analysis/market-review",
+            r#"{"async_mode":false}"#,
+        ),
     ] {
         let (state, db, queue) = fixture();
         job_runtime(&state).unwrap();
@@ -286,7 +497,14 @@ async fn retained_success_without_result_is_unavailable_for_both_sync_routes() {
         // Pause acceptance after enqueue, so a different queue runner wins
         // without executing analysis or producing an analysis result.
         let conn = db.connection().unwrap();
+        let runner_state = state.clone();
         let request = tokio::spawn(async move {
+            if kind == "market_review" {
+                return market_review_sync(State(runner_state), Bytes::from_static(b"{}"))
+                    .await
+                    .map(IntoResponse::into_response)
+                    .unwrap_or_else(IntoResponse::into_response);
+            }
             app.oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -348,9 +566,35 @@ async fn invoke(state: Arc<ApiState>, kind: &str) -> Result<Json<Value>, ApiErro
             Bytes::from_static(br#"{"stock_code":"600519"}"#),
         )
         .await
+        .map(|(_, json)| json)
     } else {
-        market_review(State(state), Bytes::from_static(br#"{}"#)).await
+        market_review_sync(State(state), Bytes::from_static(br#"{}"#)).await
     }
+}
+
+// Exercise the shared synchronous supervisor for review lifecycle regressions;
+// the public review endpoint is intentionally always background acceptance.
+async fn market_review_sync(
+    State(state): State<Arc<ApiState>>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let request = parse_market_review_body(&body)?;
+    let registry = llm_registry(&state);
+    job_runtime(&state)?
+        .execute(
+            "market_review",
+            json!({"task_type":"market_review","status":"pending"}),
+            move || {
+                Box::pin(execute_market_review(
+                    service.clone(),
+                    registry.clone(),
+                    request.clone(),
+                ))
+            },
+        )
+        .await
+        .map(Json)
 }
 
 fn row(db: &Database) -> (String, String, Value) {
@@ -384,14 +628,16 @@ async fn readers(state: Arc<ApiState>, id: &str, expected: &str) {
         .await
         .unwrap()
         .into_body()
-        .collect()
+        .frame()
         .await
         .unwrap()
-        .to_bytes();
+        .unwrap()
+        .into_data()
+        .unwrap();
     let first = std::str::from_utf8(&stream)
         .unwrap()
-        .lines()
-        .next()
+        .split("\n\n")
+        .find(|event| event.starts_with("data: "))
         .unwrap()
         .strip_prefix("data: ")
         .unwrap();

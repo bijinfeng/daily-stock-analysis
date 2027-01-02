@@ -48,6 +48,610 @@ async fn terminal(runtime: &PortfolioAnalysisJobs, id: &str) -> Value {
     .expect("durable task must become terminal")
 }
 
+#[tokio::test(start_paused = true)]
+async fn continuous_stream_heartbeats_and_disconnect_releases_subscription() {
+    use http_body_util::BodyExt;
+    let runtime = runtime();
+    assert_eq!(runtime.events.receiver_count(), 0);
+    let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+        .await
+        .unwrap()
+        .into_body();
+    assert_eq!(runtime.events.receiver_count(), 1);
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("event: connected"));
+    let heartbeat = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(String::from_utf8_lossy(&heartbeat).contains("event: heartbeat"));
+    drop(body);
+    assert_eq!(runtime.events.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn stream_connected_precedes_compatibility_snapshot() {
+    use http_body_util::BodyExt;
+    let runtime = runtime();
+    let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+        .await
+        .unwrap()
+        .into_body();
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let frame = String::from_utf8_lossy(&frame);
+    assert!(frame.starts_with("event: connected\n"));
+    assert!(frame.contains("\n\ndata: {\"tasks\":[],\"type\":\"tasks\"}\n\n"));
+}
+
+#[tokio::test]
+async fn stream_initial_bounds_history_without_limiting_active_replay() {
+    use http_body_util::BodyExt;
+    let runtime = runtime();
+    for n in 0..150 {
+        insert_job(
+            runtime.service.database(),
+            &format!("active-{n}"),
+            "analysis",
+            "running",
+            &json!({"status":"running"}),
+        )
+        .unwrap();
+    }
+    runtime
+        .service
+        .connection()
+        .unwrap()
+        .execute("UPDATE dsa_jobs SET created_at = 1", [])
+        .unwrap();
+    for n in 0..300 {
+        insert_job(
+            runtime.service.database(),
+            &format!("history-{n}"),
+            "analysis",
+            "completed",
+            &json!({"status":"completed","report":"historic payload"}),
+        )
+        .unwrap();
+    }
+    let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+        .await
+        .unwrap()
+        .into_body();
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let frame = String::from_utf8_lossy(&frame);
+    let snapshot = frame
+        .split("\n\n")
+        .find(|event| event.starts_with("data: "))
+        .unwrap();
+    let snapshot: Value = serde_json::from_str(snapshot.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(
+        snapshot["tasks"].as_array().unwrap().len(),
+        100,
+        "compatibility history stays bounded"
+    );
+    let active: Vec<Value> = frame
+        .split("\n\n")
+        .filter_map(|event| event.strip_prefix("event: task_created\ndata: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(
+        active.len(),
+        150,
+        "every active task, including those older than history, must replay"
+    );
+    for n in 0..150 {
+        assert!(
+            active
+                .iter()
+                .any(|task| task["task_id"] == format!("active-{n}"))
+        );
+    }
+    runtime.publish(
+        "task_progress",
+        json!({"task_id":"active-0","status":"running","progress":80}),
+    );
+    let progress = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(String::from_utf8_lossy(&progress).contains("event: task_progress"));
+    runtime.persist_terminal(
+        "active-0",
+        "completed",
+        json!({"task_id":"active-0","status":"completed","progress":100}),
+    );
+    let completed = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(String::from_utf8_lossy(&completed).contains("event: task_completed"));
+}
+
+#[test]
+fn creation_during_snapshot_load_preserves_named_lifecycle_after_fast_completion() {
+    let runtime = runtime();
+    let mut receiver = runtime.subscribe();
+    let id = "created-during-snapshot";
+    let (rows, fence) = runtime
+        .snapshot_with_fence(|| {
+            // Admission without the pending-writes barrier can occur after the
+            // last query, while the snapshot loader is still returning.
+            let rows = list_task_rows(runtime.service.database(), i64::MAX)?;
+            let mut task = json!({"task_id":id,"status":"pending","progress":0});
+            insert_job(runtime.service.database(), id, "analysis", "pending", &task)?;
+            runtime.publish("task_created", task.clone());
+            task["status"] = json!("running");
+            task["progress"] = json!(10);
+            update_job(runtime.service.database(), id, "running", &task)?;
+            runtime.publish("task_started", task.clone());
+            runtime.publish("task_progress", task);
+            Ok((rows, vec![]))
+        })
+        .unwrap();
+    assert!(
+        rows.is_empty(),
+        "the new task was not covered by the snapshot"
+    );
+    // By the time live notifications are consumed, the durable lookup sees a
+    // terminal task. A conservative fence must still admit its entire lifecycle.
+    runtime.persist_terminal(
+        id,
+        "completed",
+        json!({"task_id":id,"status":"completed","progress":100}),
+    );
+    let mut watermarks = BTreeMap::new();
+    let mut events = Vec::new();
+    let mut creation_sequence = None;
+    while let Ok((sequence, event, task)) = receiver.try_recv() {
+        if event == "task_created" {
+            creation_sequence = Some(sequence);
+        }
+        if stream_notification_is_current(
+            &runtime,
+            &mut watermarks,
+            &task,
+            event == "task_created" && sequence > fence,
+        )
+        .unwrap()
+        {
+            events.push(event);
+        }
+    }
+    assert_eq!(
+        events,
+        [
+            "task_created",
+            "task_started",
+            "task_progress",
+            "task_completed"
+        ],
+        "a task absent from the snapshot must retain its named live lifecycle"
+    );
+    assert!(creation_sequence.unwrap() > fence);
+}
+
+#[test]
+fn stream_terminal_bookkeeping_is_bounded_but_retains_active_ordering() {
+    let mut watermarks = Default::default();
+    advance_stream_watermark(
+        &mut watermarks,
+        &json!({"task_id":"active","status":"running","progress":80}),
+    );
+    for n in 0..1000 {
+        advance_stream_watermark(
+            &mut watermarks,
+            &json!({"task_id":format!("terminal-{n}"),"status":"completed","progress":100}),
+        );
+    }
+    assert!(
+        watermarks.len() <= 257,
+        "terminal watermarks must not grow with task history"
+    );
+    assert!(!advance_stream_watermark(
+        &mut watermarks,
+        &json!({"task_id":"active","status":"pending","progress":0})
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn evicted_terminal_watermark_does_not_allow_stale_progress() {
+    use http_body_util::BodyExt;
+    let runtime = runtime();
+    insert_job(
+        runtime.service.database(),
+        "zz-evicted",
+        "analysis",
+        "completed",
+        &json!({"task_id":"zz-evicted","status":"completed","progress":100}),
+    )
+    .unwrap();
+    let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+        .await
+        .unwrap()
+        .into_body();
+    let _ = body.frame().await;
+    for n in 0..300 {
+        let id = format!("terminal-{n}");
+        insert_job(
+            runtime.service.database(),
+            &id,
+            "analysis",
+            "completed",
+            &json!({"status":"completed"}),
+        )
+        .unwrap();
+        runtime.publish(
+            "task_completed",
+            json!({"task_id":id,"status":"completed","progress":100}),
+        );
+        let _ = body.frame().await;
+    }
+    runtime.publish(
+        "task_progress",
+        json!({"task_id":"zz-evicted","status":"running","progress":10}),
+    );
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let frame = String::from_utf8_lossy(&frame);
+    assert!(
+        frame.contains("event: heartbeat"),
+        "evicted terminal regressed: {frame}"
+    );
+    assert!(!frame.contains("event: task_progress"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn suppressed_unverifiable_notification_is_recovered_after_transient_storage_failure() {
+    use http_body_util::BodyExt;
+    let runtime = runtime();
+    let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+        .await
+        .unwrap()
+        .into_body();
+    let _ = body.frame().await;
+    insert_job(
+        runtime.service.database(),
+        "unseen-a",
+        "analysis",
+        "completed",
+        &json!({"task_id":"unseen-a","status":"completed","progress":100}),
+    )
+    .unwrap();
+    insert_job(
+        runtime.service.database(),
+        "blocked-b",
+        "analysis",
+        "running",
+        &json!({"task_id":"blocked-b","status":"running"}),
+    )
+    .unwrap();
+    runtime.service.connection().unwrap().execute_batch(
+        "CREATE TRIGGER reject_terminal BEFORE UPDATE ON dsa_jobs WHEN NEW.id = 'blocked-b' BEGIN SELECT RAISE(FAIL, 'fixture'); END;"
+    ).unwrap();
+    runtime.persist_terminal(
+        "blocked-b",
+        "completed",
+        json!({"task_id":"blocked-b","status":"completed"}),
+    );
+    runtime.publish(
+        "task_progress",
+        json!({"task_id":"unseen-a","status":"running","progress":10}),
+    );
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(String::from_utf8_lossy(&frame).contains("event: error"));
+    runtime
+        .service
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_terminal")
+        .unwrap();
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let frame = String::from_utf8_lossy(&frame);
+    assert!(frame.split("\n\n").any(|event|
+        event.starts_with("event: task_completed\n") && event.contains("unseen-a")),
+        "suppressed notification must leave authoritative recovery owed: {frame}");
+}
+
+#[tokio::test]
+async fn lag_replay_is_not_limited_to_compatibility_history_or_watermark_capacity() {
+    use http_body_util::BodyExt;
+    let runtime = runtime();
+    let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+        .await
+        .unwrap()
+        .into_body();
+    let _ = body.frame().await;
+    for n in 0..600 {
+        let id = format!("lost-{n}");
+        insert_job(
+            runtime.service.database(),
+            &id,
+            "analysis",
+            "completed",
+            &json!({"status":"completed"}),
+        )
+        .unwrap();
+        runtime.publish("task_completed", json!({"task_id":id,"status":"completed"}));
+    }
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let frame = String::from_utf8_lossy(&frame);
+    let terminals: Vec<Value> = frame
+        .split("\n\n")
+        .filter_map(|event| event.strip_prefix("event: task_completed\ndata: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(terminals.len(), 600);
+    for n in 0..600 {
+        assert!(
+            terminals
+                .iter()
+                .any(|task| task["task_id"] == format!("lost-{n}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn lagged_stream_resynchronizes_authoritative_terminal_rows() {
+    use http_body_util::BodyExt;
+    let runtime = runtime();
+    let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+        .await
+        .unwrap()
+        .into_body();
+    let _ = body.frame().await;
+    let (status, accepted) = runtime
+        .submit_analysis(
+            AnalyzeRequest {
+                codes: vec!["600519".into()],
+                report_type: "detailed".into(),
+                language: "en".into(),
+                async_mode: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = accepted["task_id"].as_str().unwrap();
+    let result = terminal(&runtime, id).await;
+    assert_eq!(result["status"], "completed");
+    for _ in 0..300 {
+        runtime.publish("task_progress", json!({"task_id":id}));
+    }
+    let resync = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let resync = String::from_utf8_lossy(&resync);
+    assert!(resync.contains("event: tasks_resync"));
+    assert!(
+        resync.contains("event: task_completed"),
+        "original lifecycle listeners also need terminal replay after lag"
+    );
+    assert!(resync.contains("\"status\":\"completed\""));
+    assert!(resync.contains(id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lagged_stream_retries_failed_snapshot_without_another_lag_or_terminal_write() {
+    use http_body_util::BodyExt;
+    let runtime = runtime();
+    let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+        .await
+        .unwrap()
+        .into_body();
+    let _ = body.frame().await;
+    // A is already durable; only its notification is lost in the overflow.
+    insert_job(
+        runtime.service.database(),
+        "lost-a",
+        "analysis",
+        "completed",
+        &json!({"task_id":"lost-a","status":"completed","progress":100}),
+    )
+    .unwrap();
+    runtime.publish(
+        "task_completed",
+        json!({"task_id":"lost-a","status":"completed"}),
+    );
+    insert_job(
+        runtime.service.database(),
+        "blocked-b",
+        "analysis",
+        "running",
+        &json!({"task_id":"blocked-b","status":"running"}),
+    )
+    .unwrap();
+    runtime.service.connection().unwrap().execute_batch(
+        "CREATE TRIGGER reject_terminal BEFORE UPDATE ON dsa_jobs WHEN NEW.id = 'blocked-b' BEGIN SELECT RAISE(FAIL, 'fixture'); END;"
+    ).unwrap();
+    runtime.persist_terminal(
+        "blocked-b",
+        "completed",
+        json!({"task_id":"blocked-b","status":"completed","progress":100}),
+    );
+    for _ in 0..300 {
+        runtime.publish("task_progress", json!({"task_id":"overflow"}));
+    }
+    let error = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(String::from_utf8_lossy(&error).contains("event: error"));
+    // A permanent failure must wait for the heartbeat, not busy-loop errors.
+    let before = tokio::time::Instant::now();
+    let retry = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(tokio::time::Instant::now() - before >= Duration::from_secs(30));
+    assert!(String::from_utf8_lossy(&retry).contains("event: heartbeat"));
+    runtime
+        .service
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_terminal")
+        .unwrap();
+    // No further A writes or overflow: the same connection must retry its snapshot.
+    let mut recovered = false;
+    for _ in 0..4 {
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let frame = String::from_utf8_lossy(&frame);
+        recovered |= frame
+            .split("\n\n")
+            .any(|event| event.starts_with("event: task_completed\n") && event.contains("lost-a"));
+        if recovered {
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "lost durable A terminal must be replayed after B recovers"
+    );
+    drop(body);
+    assert_eq!(runtime.events.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn snapshot_and_resync_never_replay_older_running_state_after_completion() {
+    use http_body_util::BodyExt;
+    for lag in [false, true] {
+        let runtime = runtime();
+        let done = runtime
+            .execute("analysis", json!({"task_type":"analysis"}), || {
+                Box::pin(async { Ok(json!({"results":[{"record_id":1}]})) })
+            })
+            .await
+            .unwrap();
+        let old_id = done["task_id"].as_str().unwrap();
+        let mut body = tasks_stream(State(state_for_runtime(&runtime)))
+            .await
+            .unwrap()
+            .into_body();
+        let _ = body.frame().await;
+        // Simulate notifications buffered while a snapshot reads the later DB
+        // state. Notification transport must not regress the durable outcome.
+        for _ in 0..if lag { 300 } else { 1 } {
+            runtime.publish(
+                "task_progress",
+                json!({"task_id":old_id,"status":"running","progress":10}),
+            );
+        }
+        if lag {
+            let resync = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert!(String::from_utf8_lossy(&resync).contains("event: tasks_resync"));
+        }
+        let (_, new) = runtime
+            .submit_analysis(
+                AnalyzeRequest {
+                    codes: vec!["000001".into()],
+                    report_type: "detailed".into(),
+                    language: "zh".into(),
+                    async_mode: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let next = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let next = String::from_utf8_lossy(&next);
+        assert!(
+            next.contains(new["task_id"].as_str().unwrap()),
+            "stale notification regressed completed task: {next}"
+        );
+        assert!(next.contains("event: task_created"));
+    }
+}
+
+#[tokio::test]
+async fn review_admission_releases_on_failure_timeout_and_recovery() {
+    for fail in [false, true] {
+        let mut runtime = runtime();
+        runtime.timeout = Duration::from_millis(10);
+        let accepted = runtime
+            .submit_background(
+                "market_review",
+                json!({"task_type":"market_review","status":"pending"}),
+                move || {
+                    Box::pin(async move {
+                        if fail {
+                            Err("fixture failure".into())
+                        } else {
+                            std::future::pending().await
+                        }
+                    })
+                },
+            )
+            .unwrap();
+        assert!(
+            runtime
+                .submit_background(
+                    "market_review",
+                    json!({"task_type":"market_review"}),
+                    || Box::pin(async { Ok(json!({})) })
+                )
+                .is_err()
+        );
+        let terminal = terminal(&runtime, accepted["task_id"].as_str().unwrap()).await;
+        assert_eq!(
+            terminal["error_code"],
+            if fail {
+                "execution_failed"
+            } else {
+                "timed_out"
+            }
+        );
+        let next = runtime
+            .submit_background(
+                "market_review",
+                json!({"task_type":"market_review"}),
+                || Box::pin(async { Err("end fixture".into()) }),
+            )
+            .unwrap();
+        assert_ne!(next["task_id"], accepted["task_id"]);
+    }
+    let db = Arc::new(Database::in_memory().unwrap());
+    db.migrate().unwrap();
+    insert_job(
+        &db,
+        "interrupted-review",
+        "market_review",
+        "running",
+        &json!({"task_type":"market_review"}),
+    )
+    .unwrap();
+    let runtime =
+        PortfolioAnalysisJobs::new(AnalysisService::new(db.clone()), JobQueue::default()).unwrap();
+    assert_eq!(
+        load_job(&db, "interrupted-review").unwrap().unwrap().1,
+        "failed"
+    );
+    assert!(
+        runtime
+            .submit_background(
+                "market_review",
+                json!({"task_type":"market_review"}),
+                || Box::pin(async { Err("end fixture".into()) })
+            )
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn public_batch_returns_every_accepted_duplicate_and_rejected_entry() {
+    let mut runtime = runtime();
+    runtime.executor = Arc::new(|_, _, _| Box::pin(std::future::pending()));
+    let request = parse_analyze_body(&Bytes::from_static(
+        br#"{"stock_codes":["600519","SH.600519","bad!!!","000001"],"async_mode":true}"#,
+    ))
+    .unwrap();
+    let (status, batch) = runtime.submit_analysis(request, None).unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(batch["accepted"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["duplicates"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["rejected"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        batch["duplicates"][0]["existing_task_id"],
+        batch["accepted"][0]["task_id"]
+    );
+    for count in [21, 50] {
+        let mut request = AnalyzeRequest {
+            report_type: "detailed".into(),
+            language: "zh".into(),
+            async_mode: true,
+            ..Default::default()
+        };
+        request.codes = (0..count).map(|n| format!("{:06}", 601000 + n)).collect();
+        let (_, batch) = runtime.submit_analysis(request, None).unwrap();
+        assert_eq!(
+            batch["accepted"].as_array().unwrap().len()
+                + batch["duplicates"].as_array().unwrap().len(),
+            count
+        );
+    }
+}
+
 #[tokio::test]
 async fn terminal_queue_before_finalizer_registration_is_unavailable_on_every_reader() {
     use axum::response::IntoResponse;
@@ -290,6 +894,7 @@ async fn retained_success_reuses_real_completed_payload_without_overwriting_it()
                                 codes: vec!["600519".into()],
                                 report_type: "detailed".into(),
                                 language: "zh".into(),
+                                ..Default::default()
                             },
                         )
                         .await?;

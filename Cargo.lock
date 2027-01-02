@@ -963,6 +963,7 @@ dependencies = [
  "dsa-service-jobs",
  "dsa-service-storage",
  "dsa-ui-api",
+ "futures-util",
  "http-body-util",
  "llm-core",
  "rusqlite",
