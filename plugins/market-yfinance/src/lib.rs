@@ -1,12 +1,14 @@
 //! yfinance adapter. yfinance wraps Yahoo Finance's chart API; the Rust plugin
-//! calls `query1.finance.yahoo.com/v8/finance/chart/{symbol}` directly, plus the
-//! Stooq CSV fallback yfinance uses for US symbols.
+//! calls `query1.finance.yahoo.com/v8/finance/chart/{symbol}` directly.
 
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginError, PluginManifest, Result};
 use dsa_service_http::HttpClient;
 use market_core::symbol;
-use market_core::{DailyBar, MarketDataProvider, ProviderHealth, Quote};
+use market_core::{
+    AdjustmentMode, AdjustmentSpec, AmountUnit, CapabilityAvailability, DailyBar, DataUnits,
+    MarketDataProvider, ProviderCapability, ProviderHealth, ProviderOperation, Quote, VolumeUnit,
+};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -21,7 +23,7 @@ impl YfinanceProvider {
         Self {
             manifest: PluginManifest::builder("market.yfinance")
                 .name("Yahoo Finance (yfinance)")
-                .description("Yahoo Finance chart API with Stooq fallback")
+                .description("Yahoo Finance chart API daily market data")
                 .requires("market-core@^0.1")
                 .provides("market.provider")
                 .capability("network.http:query1.finance.yahoo.com")
@@ -101,7 +103,10 @@ impl YfinanceProvider {
             (!numbers.is_empty()).then_some(numbers)
         });
         let mut bars: Vec<DailyBar> = Vec::new();
-        for (index, ts) in timestamps.iter().enumerate() {
+        let mut indices: Vec<usize> = (0..timestamps.len()).collect();
+        indices.sort_by_key(|index| timestamps[*index].as_i64().unwrap_or(i64::MIN));
+        for index in indices {
+            let ts = &timestamps[index];
             let (Some(close), Some(open), Some(high), Some(low)) = (
                 closes.get(index).copied().flatten(),
                 opens.get(index).copied().flatten(),
@@ -135,6 +140,8 @@ impl YfinanceProvider {
                 Some((adjusted, ratio)) => (open * ratio, high * ratio, low * ratio, adjusted),
                 None => (open, high, low, close),
             };
+            let volume = volumes.get(index).copied().flatten().unwrap_or(0.0);
+            let amount = (volume.is_finite() && close.is_finite()).then_some(volume * close);
             bars.push(DailyBar {
                 symbol: symbol::normalize(symbol_raw),
                 trade_date,
@@ -142,8 +149,8 @@ impl YfinanceProvider {
                 high,
                 low,
                 close,
-                volume: volumes.get(index).copied().flatten().unwrap_or(0.0),
-                amount: None,
+                volume,
+                amount,
                 source: "market.yfinance".into(),
                 prev_close,
             });
@@ -198,7 +205,7 @@ impl MarketDataProvider for YfinanceProvider {
                 high: Some(last.high),
                 low: Some(last.low),
                 volume: last.volume,
-                amount: None,
+                amount: last.amount,
                 source: "market.yfinance".into(),
                 market: Some(market.as_str().into()),
                 currency: Some(market.currency().into()),
@@ -212,6 +219,26 @@ impl MarketDataProvider for YfinanceProvider {
         let provider = self.clone();
         let symbol_raw = symbol_raw.to_owned();
         market_core::run_provider(move || provider.history_blocking(&symbol_raw, days)).await
+    }
+
+    fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
+        ProviderCapability {
+            provider: self.id().into(),
+            market: symbol::market_of(symbol),
+            operation,
+            availability: CapabilityAvailability::Available,
+            units: DataUnits {
+                volume: VolumeUnit::Native,
+                amount: AmountUnit::Currency,
+            },
+            // Yahoo's auto-adjusted chart response applies a per-row factor to
+            // every OHLC value. The factor is intentionally left unset here;
+            // parse_chart derives it from each row's adjclose/close pair.
+            adjustment: AdjustmentSpec {
+                mode: AdjustmentMode::Qfq,
+                factor: None,
+            },
+        }
     }
 
     fn health(&self) -> ProviderHealth {
@@ -292,7 +319,54 @@ mod tests {
             (51.0, 60.0, 40.0, 55.0)
         );
         assert_eq!(bars[0].volume, 200.0);
+        assert_eq!(bars[0].amount, Some(11000.0));
+        assert_eq!(bars[1].amount, Some(16500.0));
         assert_eq!(bars[1].prev_close, Some(55.0));
+    }
+
+    #[test]
+    fn reverse_timestamps_are_sorted_before_previous_close_derivation() {
+        let body = r#"{"chart":{"result":[{"timestamp":[1798243200,1798156800],"indicators":{"quote":[{"open":[51,100],"high":[60,120],"low":[40,80],"close":[55,110],"volume":[300,200]}],"adjclose":[{"adjclose":[55,55]}]}}]}}"#;
+        let bars = YfinanceProvider::parse_chart("AAPL", body).unwrap();
+        assert!(bars[0].trade_date < bars[1].trade_date);
+        assert_eq!(bars[0].close, 55.0);
+        assert_eq!(bars[1].close, 55.0);
+        assert_eq!(bars[1].prev_close, Some(55.0));
+        assert_eq!(bars[0].volume, 200.0);
+        assert_eq!(bars[1].volume, 300.0);
+    }
+
+    #[test]
+    fn capabilities_report_yahoo_adjustment_and_amount_contract() {
+        struct NoopHttpClient;
+        impl dsa_service_http::HttpClient for NoopHttpClient {
+            fn send(
+                &self,
+                _method: &str,
+                _url: &str,
+                _body: Option<&str>,
+            ) -> std::result::Result<dsa_service_http::FixtureResponse, String> {
+                Err("not used by capability tests".into())
+            }
+        }
+
+        let provider = YfinanceProvider::new(Arc::new(NoopHttpClient));
+        let capability = provider.capability("AAPL", ProviderOperation::History);
+        assert_eq!(capability.availability, CapabilityAvailability::Available);
+        assert_eq!(
+            capability.units,
+            DataUnits {
+                volume: VolumeUnit::Native,
+                amount: AmountUnit::Currency
+            }
+        );
+        assert_eq!(
+            capability.adjustment,
+            AdjustmentSpec {
+                mode: AdjustmentMode::Qfq,
+                factor: None
+            }
+        );
     }
 
     #[test]

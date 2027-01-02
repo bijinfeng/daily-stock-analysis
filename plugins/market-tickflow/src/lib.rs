@@ -9,11 +9,23 @@ use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginError, PluginManifest, Result};
 use dsa_service_http::HttpClient;
 use market_core::symbol;
-use market_core::{DailyBar, MarketDataProvider, ProviderHealth, Quote};
+use market_core::{
+    convert_volume, AdjustmentMode, AdjustmentSpec, AmountUnit, CapabilityAvailability,
+    CapabilityUnavailable, DailyBar, DataUnits, MarketDataProvider, ProviderCapability,
+    ProviderHealth, ProviderOperation, Quote, VolumeUnit,
+};
 use serde_json::Value;
 use std::sync::Arc;
 
 const DEFAULT_BASE: &str = "https://api.tickflow.org";
+
+fn normalized_volume(raw: &str, value: f64) -> f64 {
+    if symbol::market_of(raw) == symbol::Market::Cn {
+        convert_volume(value, VolumeUnit::Lots)
+    } else {
+        value
+    }
+}
 
 #[derive(Clone)]
 pub struct TickflowProvider {
@@ -129,7 +141,7 @@ impl TickflowProvider {
             open: num(&["open"]),
             high: num(&["high"]),
             low: num(&["low"]),
-            volume: num(&["volume", "vol"]).unwrap_or(0.0),
+            volume: normalized_volume(raw, num(&["volume", "vol"]).unwrap_or(0.0)),
             amount: num(&["amount", "turnover"]),
             source: "market.tickflow".into(),
             market: Some(market.as_str().into()),
@@ -168,9 +180,10 @@ impl TickflowProvider {
         let len = timestamps.len().min(closes.len());
         let mut bars: Vec<DailyBar> = Vec::with_capacity(len);
         for index in 0..len {
-            let Some(close) = closes[index].as_f64() else { continue };
+            let Some(close) = closes[index].as_f64() else {
+                continue;
+            };
             let date = timestamp_to_date(timestamps[index].as_i64());
-            let prev_close = bars.last().map(|previous: &DailyBar| previous.close);
             bars.push(DailyBar {
                 symbol: symbol::normalize(raw),
                 trade_date: date,
@@ -178,14 +191,50 @@ impl TickflowProvider {
                 high: highs.get(index).and_then(Value::as_f64).unwrap_or(close),
                 low: lows.get(index).and_then(Value::as_f64).unwrap_or(close),
                 close,
-                volume: volumes.get(index).and_then(Value::as_f64).unwrap_or(0.0),
+                volume: normalized_volume(
+                    raw,
+                    volumes.get(index).and_then(Value::as_f64).unwrap_or(0.0),
+                ),
                 amount: amounts.get(index).and_then(Value::as_f64),
                 source: "market.tickflow".into(),
-                prev_close,
+                prev_close: None,
             });
         }
         bars.sort_by(|a, b| a.trade_date.cmp(&b.trade_date));
+        for index in 1..bars.len() {
+            bars[index].prev_close = Some(bars[index - 1].close);
+        }
         Ok(bars)
+    }
+
+    fn capability_for(&self, raw: &str, operation: ProviderOperation) -> ProviderCapability {
+        let market = symbol::market_of(raw);
+        let supported = market == symbol::Market::Cn && Self::tickflow_symbol(raw).is_some();
+        let availability = if !supported {
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+        } else if self.key().is_err() {
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::MissingConfiguration)
+        } else {
+            CapabilityAvailability::Available
+        };
+        ProviderCapability {
+            provider: self.id().into(),
+            market,
+            operation,
+            availability,
+            units: DataUnits {
+                volume: VolumeUnit::Shares,
+                amount: AmountUnit::Currency,
+            },
+            adjustment: AdjustmentSpec {
+                mode: if operation == ProviderOperation::History {
+                    AdjustmentMode::None
+                } else {
+                    AdjustmentMode::Native
+                },
+                factor: None,
+            },
+        }
     }
 }
 
@@ -193,7 +242,11 @@ impl TickflowProvider {
 fn timestamp_to_date(timestamp: Option<i64>) -> String {
     timestamp
         .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|utc| (utc + chrono::Duration::hours(8)).format("%Y-%m-%d").to_string())
+        .map(|utc| {
+            (utc + chrono::Duration::hours(8))
+                .format("%Y-%m-%d")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -233,7 +286,7 @@ impl MarketDataProvider for TickflowProvider {
                 .ok_or_else(|| error("TickFlow supports A-share/ETF symbols only"))?;
             let count = days.clamp(1, 10_000);
             let url = format!(
-                "{}/v1/klines?symbol={code}&period=1d&count={count}&adjust=forward",
+                "{}/v1/klines?symbol={code}&period=1d&count={count}&adjust=none",
                 provider.base_url.trim_end_matches('/')
             );
             let body = provider
@@ -246,14 +299,21 @@ impl MarketDataProvider for TickflowProvider {
         .await
     }
 
-    fn supports(&self, symbol: &str, _operation: market_core::ProviderOperation) -> bool {
-        Self::tickflow_symbol(symbol).is_some()
+    fn supports(&self, symbol: &str, operation: market_core::ProviderOperation) -> bool {
+        self.capability(symbol, operation).is_available()
+    }
+
+    fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
+        self.capability_for(symbol, operation)
     }
 
     fn health(&self) -> ProviderHealth {
         ProviderHealth {
             id: self.id().into(),
-            healthy: self.api_key.as_deref().is_some_and(|key| !key.trim().is_empty()),
+            healthy: self
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty()),
             latency_ms: None,
             last_error: None,
         }
@@ -273,12 +333,35 @@ impl Plugin for TickflowProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsa_service_http::{FixtureResponse, HttpClient};
+
+    struct NoopHttpClient;
+
+    impl HttpClient for NoopHttpClient {
+        fn send(
+            &self,
+            _method: &str,
+            _url: &str,
+            _body: Option<&str>,
+        ) -> std::result::Result<FixtureResponse, String> {
+            Err("not used by capability tests".into())
+        }
+    }
 
     #[test]
     fn maps_a_share_symbols() {
-        assert_eq!(TickflowProvider::tickflow_symbol("600519").unwrap(), "600519.SH");
-        assert_eq!(TickflowProvider::tickflow_symbol("000001").unwrap(), "000001.SZ");
-        assert_eq!(TickflowProvider::tickflow_symbol("920748").unwrap(), "920748.BJ");
+        assert_eq!(
+            TickflowProvider::tickflow_symbol("600519").unwrap(),
+            "600519.SH"
+        );
+        assert_eq!(
+            TickflowProvider::tickflow_symbol("000001").unwrap(),
+            "000001.SZ"
+        );
+        assert_eq!(
+            TickflowProvider::tickflow_symbol("920748").unwrap(),
+            "920748.BJ"
+        );
         assert!(TickflowProvider::tickflow_symbol("AAPL").is_none());
     }
 
@@ -289,8 +372,85 @@ mod tests {
         assert_eq!(quote.price, 1728.0);
         assert_eq!(quote.prev_close, 1699.0);
         assert!((quote.change_percent - 1.706_886).abs() < 1e-3);
-        assert_eq!(quote.volume, 123456.0);
+        assert_eq!(quote.volume, 12_345_600.0);
         assert_eq!(quote.source, "market.tickflow");
+    }
+
+    #[test]
+    fn converts_mainland_lot_volume_in_quote_fixture_to_shares() {
+        let body = r#"{"data":[{"last_price":10.0,"prev_close":9.0,"volume":2}]}"#;
+        let quote = TickflowProvider::parse_quote("600519", body).unwrap();
+        assert_eq!(quote.volume, 200.0);
+    }
+
+    #[test]
+    fn does_not_apply_mainland_lot_conversion_to_non_cn_symbols() {
+        let body = r#"{"data":[{"last_price":10.0,"prev_close":9.0,"volume":2}]}"#;
+        let quote = TickflowProvider::parse_quote("HK00700", body).unwrap();
+        assert_eq!(quote.volume, 2.0);
+    }
+
+    #[test]
+    fn sorts_reverse_columnar_history_before_assigning_prev_close() {
+        let body = r#"{"data":{"timestamp":[1798214400000,1798128000000],"open":[1728.0,1700.0],"high":[1760.0,1735.0],"low":[1720.0,1690.0],"close":[1750.0,1728.0],"volume":[2,3],"amount":[228000000.0,213456789.0]}}"#;
+        let bars = TickflowProvider::parse_history("600519", body).unwrap();
+        assert_eq!(bars[0].trade_date, "2026-12-25");
+        assert_eq!(bars[1].trade_date, "2026-12-26");
+        assert_eq!(bars[0].prev_close, None);
+        assert_eq!(bars[1].prev_close, Some(1728.0));
+        assert_eq!(bars[0].volume, 300.0);
+        assert_eq!(bars[1].volume, 200.0);
+    }
+
+    #[test]
+    fn missing_api_key_makes_supported_symbols_unavailable() {
+        use market_core::{
+            CapabilityAvailability, CapabilityUnavailable, ProviderOperation,
+        };
+
+        let provider = TickflowProvider::new(Arc::new(NoopHttpClient), None);
+        let capability = provider.capability("600519", ProviderOperation::History);
+        assert_eq!(
+            capability.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::MissingConfiguration)
+        );
+        assert!(!provider.supports("600519", ProviderOperation::History));
+
+        let blank_provider = TickflowProvider::new(Arc::new(NoopHttpClient), Some("  ".into()));
+        let blank = blank_provider.capability("600519", ProviderOperation::Quote);
+        assert_eq!(
+            blank.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::MissingConfiguration)
+        );
+        assert!(!blank_provider.supports("600519", ProviderOperation::Quote));
+    }
+
+    #[test]
+    fn configured_api_key_keeps_supported_symbols_available() {
+        use market_core::{
+            AdjustmentMode, CapabilityAvailability, ProviderOperation, VolumeUnit,
+        };
+
+        let provider = TickflowProvider::new(Arc::new(NoopHttpClient), Some(" test-key ".into()));
+        let cn = provider.capability("600519", ProviderOperation::History);
+        assert_eq!(cn.availability, CapabilityAvailability::Available);
+        assert!(provider.supports("600519", ProviderOperation::History));
+        assert_eq!(cn.units.volume, VolumeUnit::Shares);
+        assert_eq!(cn.adjustment.mode, AdjustmentMode::None);
+        assert_eq!(cn.adjustment.factor, None);
+        let quote = provider.capability("600519", ProviderOperation::Quote);
+        assert_eq!(quote.adjustment.mode, AdjustmentMode::Native);
+
+        for symbol in ["HK00700", "AAPL"] {
+            let capability = provider.capability(symbol, ProviderOperation::Quote);
+            assert!(!provider.supports(symbol, ProviderOperation::Quote));
+            assert_eq!(
+                capability.availability,
+                CapabilityAvailability::Unavailable(
+                    market_core::CapabilityUnavailable::UnsupportedMarket
+                )
+            );
+        }
     }
 
     #[test]
@@ -302,7 +462,7 @@ mod tests {
         assert_eq!(bars[1].trade_date, "2026-12-26");
         assert_eq!(bars[1].open, 1728.0);
         assert_eq!(bars[1].close, 1750.0);
-        assert_eq!(bars[1].volume, 130000.0);
+        assert_eq!(bars[1].volume, 13_000_000.0);
         assert_eq!(bars[1].prev_close, Some(1728.0));
     }
 }

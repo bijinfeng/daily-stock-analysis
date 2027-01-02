@@ -7,7 +7,11 @@
 
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginError, PluginManifest, Result};
-use market_core::{DailyBar, MarketDataProvider, ProviderHealth, Quote};
+use market_core::{
+    AdjustmentMode, AdjustmentSpec, AmountUnit, CapabilityAvailability, CapabilityUnavailable,
+    DailyBar, DataUnits, MarketDataProvider, ProviderCapability, ProviderHealth, ProviderOperation,
+    Quote, VolumeUnit,
+};
 #[cfg(feature = "futu-client")]
 use tokio::sync::Mutex;
 #[cfg(feature = "futu-client")]
@@ -20,6 +24,34 @@ const MARKET_HK: i32 = 1;
 const MARKET_US: i32 = 11;
 const MARKET_SH: i32 = 21;
 const MARKET_SZ: i32 = 22;
+
+fn supported_market(market: market_core::symbol::Market) -> bool {
+    matches!(
+        market,
+        market_core::symbol::Market::Cn
+            | market_core::symbol::Market::Hk
+            | market_core::symbol::Market::Us
+    )
+}
+
+fn adjustment_mode_for_market(market: market_core::symbol::Market) -> AdjustmentMode {
+    match market {
+        market_core::symbol::Market::Hk => AdjustmentMode::None,
+        market_core::symbol::Market::Cn | market_core::symbol::Market::Us => {
+            AdjustmentMode::Forward
+        }
+        _ => AdjustmentMode::Native,
+    }
+}
+
+#[cfg(feature = "futu-client")]
+fn rehab_type_for_market(market: i32) -> RehabType {
+    if market == MARKET_HK {
+        RehabType::None
+    } else {
+        RehabType::Forward
+    }
+}
 
 #[derive(Clone)]
 pub struct FutuProvider {
@@ -87,16 +119,17 @@ impl FutuProvider {
             None
         };
         if let Some(digits) = hk_digits {
-            if !digits.is_empty()
-                && digits.len() <= 5
-                && digits.chars().all(|c| c.is_ascii_digit())
+            if !digits.is_empty() && digits.len() <= 5 && digits.chars().all(|c| c.is_ascii_digit())
             {
                 return Some((MARKET_HK, format!("{digits:0>5}")));
             }
             return None;
         }
         // US forms: AAPL, AAPL.US, US.AAPL.
-        let us = upper.strip_suffix(".US").or_else(|| upper.strip_prefix("US.")).unwrap_or(&upper);
+        let us = upper
+            .strip_suffix(".US")
+            .or_else(|| upper.strip_prefix("US."))
+            .unwrap_or(&upper);
         if !us.is_empty()
             && us.len() <= 10
             && us.chars().all(|c| c.is_ascii_alphabetic() || c == '.')
@@ -177,7 +210,10 @@ impl FutuProvider {
     /// Maps an OpenD `KLine` onto a domain bar. Returns `None` for blank
     /// points, which OpenD inserts for halts/suspended sessions.
     #[cfg(feature = "futu-client")]
-    pub fn from_kline(raw: &str, bar: &truefix_futu_client::pb::qot_common::KLine) -> Option<DailyBar> {
+    pub fn from_kline(
+        raw: &str,
+        bar: &truefix_futu_client::pb::qot_common::KLine,
+    ) -> Option<DailyBar> {
         if bar.is_blank {
             return None;
         }
@@ -207,8 +243,8 @@ impl MarketDataProvider for FutuProvider {
     }
 
     async fn quote(&self, symbol: &str) -> Result<Quote> {
-        let (market, code) = Self::security(symbol)
-            .ok_or_else(|| error("Futu does not support this symbol"))?;
+        let (market, code) =
+            Self::security(symbol).ok_or_else(|| error("Futu does not support this symbol"))?;
         #[cfg(not(feature = "futu-client"))]
         {
             let _ = (market, code);
@@ -218,38 +254,41 @@ impl MarketDataProvider for FutuProvider {
         }
         #[cfg(feature = "futu-client")]
         {
-        let client = self.client().await?;
-        let response = client
-            .quote()
-            .get_security_snapshot(truefix_futu_client::quote::GetSecuritySnapshotRequest {
-                security_list: vec![truefix_futu_client::pb::qot_common::Security { market, code }],
-                header: None,
-            })
-            .await
-            .map_err(|e| error(format!("OpenD snapshot failed: {e}")))?;
-        let snapshot = response
-            .snapshot_list
-            .first()
-            .ok_or_else(|| error("OpenD returned no snapshot"))?;
-        let basic = &snapshot.basic;
-        Ok(Self::from_snapshot(
-            symbol,
-            basic.name.clone().unwrap_or_default(),
-            basic.cur_price,
-            basic.last_close_price,
-            basic.open_price,
-            basic.high_price,
-            basic.low_price,
-            basic.volume as f64,
-            Some(basic.turnover),
-            basic.update_time.clone(),
-        ))
+            let client = self.client().await?;
+            let response = client
+                .quote()
+                .get_security_snapshot(truefix_futu_client::quote::GetSecuritySnapshotRequest {
+                    security_list: vec![truefix_futu_client::pb::qot_common::Security {
+                        market,
+                        code,
+                    }],
+                    header: None,
+                })
+                .await
+                .map_err(|e| error(format!("OpenD snapshot failed: {e}")))?;
+            let snapshot = response
+                .snapshot_list
+                .first()
+                .ok_or_else(|| error("OpenD returned no snapshot"))?;
+            let basic = &snapshot.basic;
+            Ok(Self::from_snapshot(
+                symbol,
+                basic.name.clone().unwrap_or_default(),
+                basic.cur_price,
+                basic.last_close_price,
+                basic.open_price,
+                basic.high_price,
+                basic.low_price,
+                basic.volume as f64,
+                Some(basic.turnover),
+                basic.update_time.clone(),
+            ))
         }
     }
 
     async fn history(&self, symbol: &str, days: usize) -> Result<Vec<DailyBar>> {
-        let (market, code) = Self::security(symbol)
-            .ok_or_else(|| error("Futu does not support this symbol"))?;
+        let (market, code) =
+            Self::security(symbol).ok_or_else(|| error("Futu does not support this symbol"))?;
         #[cfg(not(feature = "futu-client"))]
         {
             let _ = (market, code, days);
@@ -259,25 +298,28 @@ impl MarketDataProvider for FutuProvider {
         }
         #[cfg(feature = "futu-client")]
         {
-        let client = self.client().await?;
-        let response = client
-            .quote()
-            .get_kl(truefix_futu_client::quote::GetKlRequest {
-                rehab_type: RehabType::Forward as i32,
-                kl_type: KlType::Day as i32,
-                security: Some(truefix_futu_client::pb::qot_common::Security { market, code }),
-                req_num: days.clamp(1, 1000) as i32,
-                header: None,
-            })
-            .await
-            .map_err(|e| error(format!("OpenD kline failed: {e}")))?;
-        let mut bars: Vec<DailyBar> = response
-            .kl_list
-            .iter()
-            .filter_map(|bar| Self::from_kline(symbol, bar))
-            .collect();
-        bars.sort_by(|a, b| a.trade_date.cmp(&b.trade_date));
-        Ok(bars)
+            let client = self.client().await?;
+            let response = client
+                .quote()
+                .get_kl(truefix_futu_client::quote::GetKlRequest {
+                    rehab_type: rehab_type_for_market(market) as i32,
+                    kl_type: KlType::Day as i32,
+                    security: Some(truefix_futu_client::pb::qot_common::Security { market, code }),
+                    req_num: days.clamp(1, 1000) as i32,
+                    header: None,
+                })
+                .await
+                .map_err(|e| error(format!("OpenD kline failed: {e}")))?;
+            let mut bars: Vec<DailyBar> = response
+                .kl_list
+                .iter()
+                .filter_map(|bar| Self::from_kline(symbol, bar))
+                .collect();
+            bars.sort_by(|a, b| a.trade_date.cmp(&b.trade_date));
+            for index in 1..bars.len() {
+                bars[index].prev_close = Some(bars[index - 1].close);
+            }
+            Ok(bars)
         }
     }
 
@@ -294,6 +336,58 @@ impl MarketDataProvider for FutuProvider {
             healthy,
             latency_ms: None,
             last_error,
+        }
+    }
+
+    fn supports(&self, symbol: &str, _operation: ProviderOperation) -> bool {
+        if !supported_market(market_core::symbol::market_of(symbol)) {
+            return false;
+        }
+        #[cfg(feature = "futu-client")]
+        {
+            true
+        }
+        #[cfg(not(feature = "futu-client"))]
+        {
+            false
+        }
+    }
+
+    fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
+        let market = market_core::symbol::market_of(symbol);
+        let availability = if !supported_market(market) {
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+        } else {
+            #[cfg(feature = "futu-client")]
+            {
+                CapabilityAvailability::Available
+            }
+            #[cfg(not(feature = "futu-client"))]
+            {
+                CapabilityAvailability::Unavailable(CapabilityUnavailable::MissingConfiguration)
+            }
+        };
+        let adjustment = if operation == ProviderOperation::History {
+            AdjustmentSpec {
+                mode: adjustment_mode_for_market(market),
+                factor: None,
+            }
+        } else {
+            AdjustmentSpec {
+                mode: AdjustmentMode::Native,
+                factor: None,
+            }
+        };
+        ProviderCapability {
+            provider: self.id().into(),
+            market,
+            operation,
+            availability,
+            units: DataUnits {
+                volume: VolumeUnit::Native,
+                amount: AmountUnit::Currency,
+            },
+            adjustment,
         }
     }
 }
@@ -316,13 +410,31 @@ mod tests {
 
     #[test]
     fn maps_futu_securities() {
-        assert_eq!(FutuProvider::security("600519").unwrap(), (21, "600519".into()));
-        assert_eq!(FutuProvider::security("000001").unwrap(), (22, "000001".into()));
-        assert_eq!(FutuProvider::security("HK00700").unwrap(), (1, "00700".into()));
-        assert_eq!(FutuProvider::security("00700").unwrap(), (1, "00700".into()));
-        assert_eq!(FutuProvider::security("700.HK").unwrap(), (1, "00700".into()));
+        assert_eq!(
+            FutuProvider::security("600519").unwrap(),
+            (21, "600519".into())
+        );
+        assert_eq!(
+            FutuProvider::security("000001").unwrap(),
+            (22, "000001".into())
+        );
+        assert_eq!(
+            FutuProvider::security("HK00700").unwrap(),
+            (1, "00700".into())
+        );
+        assert_eq!(
+            FutuProvider::security("00700").unwrap(),
+            (1, "00700".into())
+        );
+        assert_eq!(
+            FutuProvider::security("700.HK").unwrap(),
+            (1, "00700".into())
+        );
         assert_eq!(FutuProvider::security("AAPL").unwrap(), (11, "AAPL".into()));
-        assert_eq!(FutuProvider::security("AAPL.US").unwrap(), (11, "AAPL".into()));
+        assert_eq!(
+            FutuProvider::security("AAPL.US").unwrap(),
+            (11, "AAPL".into())
+        );
         assert!(FutuProvider::security("").is_none());
     }
 
@@ -347,6 +459,65 @@ mod tests {
     }
 
     #[test]
+    fn capability_uses_market_specific_futu_adjustments_and_native_volume() {
+        let provider = FutuProvider::new("127.0.0.1", 11111, "fixture");
+        let hk = provider.capability("00700", ProviderOperation::History);
+        let cn = provider.capability("600519", ProviderOperation::History);
+        let us = provider.capability("AAPL", ProviderOperation::History);
+        assert_eq!(hk.adjustment.mode, AdjustmentMode::None);
+        assert_eq!(cn.adjustment.mode, AdjustmentMode::Forward);
+        assert_eq!(us.adjustment.mode, AdjustmentMode::Forward);
+        assert_eq!(hk.units.volume, VolumeUnit::Native);
+        assert_eq!(hk.units.amount, AmountUnit::Currency);
+    }
+
+    #[test]
+    fn unsupported_futu_market_is_typed_unavailable() {
+        let provider = FutuProvider::new("127.0.0.1", 11111, "fixture");
+        let capability = provider.capability("7203.T", ProviderOperation::History);
+        assert_eq!(
+            capability.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+        );
+    }
+
+    #[cfg(not(feature = "futu-client"))]
+    #[test]
+    fn disabled_futu_client_is_explicitly_unavailable() {
+        let provider = FutuProvider::new("127.0.0.1", 11111, "fixture");
+        let capability = provider.capability("600519", ProviderOperation::Quote);
+        assert_eq!(
+            capability.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::MissingConfiguration)
+        );
+    }
+
+    #[test]
+    fn native_futu_volume_fixture_is_not_lot_converted() {
+        let quote = FutuProvider::from_snapshot(
+            "600519",
+            "fixture".into(),
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+            2.0,
+            None,
+            "2026-12-26 16:08:00".into(),
+        );
+        assert_eq!(quote.volume, 2.0);
+    }
+
+    #[test]
+    #[cfg(feature = "futu-client")]
+    fn rehab_type_matches_futu_market_without_network() {
+        assert_eq!(rehab_type_for_market(MARKET_HK) as i32, RehabType::None as i32);
+        assert_eq!(rehab_type_for_market(MARKET_SH) as i32, RehabType::Forward as i32);
+        assert_eq!(rehab_type_for_market(MARKET_US) as i32, RehabType::Forward as i32);
+    }
+
+    #[test]
     #[cfg(feature = "futu-client")]
     fn kline_projection_skips_blank_points() {
         let bar = KLine {
@@ -366,7 +537,10 @@ mod tests {
         assert_eq!(mapped.close, 1728.0);
         assert_eq!(mapped.prev_close, Some(1699.0));
         assert_eq!(mapped.volume, 123456.0);
-        let blank = KLine { is_blank: true, ..bar };
+        let blank = KLine {
+            is_blank: true,
+            ..bar
+        };
         assert!(FutuProvider::from_kline("600519", &blank).is_none());
     }
 }
