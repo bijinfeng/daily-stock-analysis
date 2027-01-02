@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -192,6 +193,10 @@ impl Default for SourceInput {
 
 fn validation_error(message: impl Into<String>) -> ApiError {
     ApiError::bad_request_code("validation_error", message)
+}
+
+fn json_rejection(error: JsonRejection) -> ApiError {
+    validation_error(format!("invalid JSON body: {error}"))
 }
 
 fn normalize_source(mut input: SourceInput) -> Result<SourceInput, ApiError> {
@@ -744,17 +749,19 @@ fn normalize_published_at(value: &str) -> Option<String> {
                 .map(|date| Utc.from_utc_datetime(&date))
                 .ok_or(())
         })
-        .ok();
-    let parsed = parsed.or_else(|| {
-        let numeric = value.parse::<i64>().ok()?;
-        let millis = if numeric.unsigned_abs() >= 100_000_000_000 {
-            numeric
-        } else {
-            numeric.checked_mul(1_000)?
-        };
-        Utc.timestamp_millis_opt(millis).single()
-    })?;
+        .ok()?;
     Some(parsed.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+fn normalize_newsnow_timestamp(value: &Value) -> Option<String> {
+    let millis = match value {
+        Value::Number(number) => number.as_i64()?,
+        Value::String(text) => text.trim().parse::<i64>().ok()?,
+        _ => return None,
+    };
+    Utc.timestamp_millis_opt(millis)
+        .single()
+        .map(|date| date.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
 fn parse_xml_feed(body: &str) -> Vec<FeedEntry> {
@@ -826,15 +833,15 @@ fn parse_newsnow(body: &str) -> Vec<FeedEntry> {
                 .or_else(|| item.get("sourceName"))
                 .and_then(Value::as_str)
                 .map(|text| text.trim().to_owned());
-            let published_at = ["publishedAt", "pubDate", "time", "timestamp"]
+            let published_at = ["publishedAt", "pubDate", "time"]
                 .iter()
                 .find_map(|key| item.get(*key))
                 .and_then(|value| match value {
-                    Value::String(text) => Some(text.clone()),
-                    Value::Number(number) => Some(number.to_string()),
+                    Value::String(text) => Some(text.as_str()),
                     _ => None,
                 })
-                .and_then(|value| normalize_published_at(&value));
+                .and_then(normalize_published_at)
+                .or_else(|| item.get("timestamp").and_then(normalize_newsnow_timestamp));
             Some(FeedEntry {
                 title,
                 summary,
@@ -917,7 +924,7 @@ async fn fetch_search_entries(
     match outcome {
         Ok(response) => Ok(feed_entries_from_search(response)),
         Err(error) => {
-            let message = error.to_string();
+            let message = format!("{error:?}");
             let api_error = map_search_error(&error);
             Err(SourceFetchError {
                 error: api_error,
@@ -990,8 +997,9 @@ async fn test_source(
 }
 
 async fn validate_source(
-    Json(request): Json<SourceManagementRequest>,
+    request: Result<Json<SourceManagementRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Json(request) = request.map_err(json_rejection)?;
     let source = resolve_source_management(request)?;
     Ok(Json(json!({
         "valid": true,
@@ -1001,8 +1009,9 @@ async fn validate_source(
 
 async fn preview_source(
     State(state): State<Arc<ApiState>>,
-    Json(request): Json<SourceManagementRequest>,
+    request: Result<Json<SourceManagementRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Json(request) = request.map_err(json_rejection)?;
     let source = resolve_source_management(request)?;
     let entries = fetch_entries_for_source(&state, &source.source_type, &source.url, 5)
         .await
@@ -1018,8 +1027,9 @@ async fn preview_source(
 
 async fn apply_source(
     State(state): State<Arc<ApiState>>,
-    Json(request): Json<SourceManagementRequest>,
+    request: Result<Json<SourceManagementRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Json(request) = request.map_err(json_rejection)?;
     let source = resolve_source_management(request)?;
     let db = database(&state)?;
     let conn = db.connection().map_err(storage_error)?;
@@ -1205,6 +1215,35 @@ async fn fetch_source(
     })))
 }
 
+fn mark_source_failed(
+    conn: &Connection,
+    source_id: i64,
+    message: &str,
+    now: &str,
+) -> Result<(), ApiError> {
+    conn.execute(
+        "UPDATE intelligence_sources SET last_status = 'failed', last_error = ?1, \
+         updated_at = ?2 WHERE id = ?3",
+        params![message, now, source_id],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+fn mark_source_success(
+    conn: &Connection,
+    source_id: i64,
+    now: &str,
+) -> Result<(), ApiError> {
+    conn.execute(
+        "UPDATE intelligence_sources SET last_status = 'success', last_error = NULL, \
+         last_fetched_at = ?1, updated_at = ?1 WHERE id = ?2",
+        params![now, source_id],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
 async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
     let db = database(&state)?;
     let sources = {
@@ -1225,38 +1264,68 @@ async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>
         let fetched =
             fetch_entries_for_source(&state, &source.source_type, &source.url, 100).await;
         let now = Utc::now().to_rfc3339();
-        let conn = db.connection().map_err(storage_error)?;
-        match fetched {
-            Ok(entries) => {
-                let saved = upsert_items(&conn, source, &entries, &now)?;
-                if source.source_type == "search" {
-                    let _ = upsert_news_intel(&conn, source, &entries, &now)?;
-                }
-                saved_total += saved;
-                let _ = apply_retention(&conn);
-                let _ = conn.execute(
-                    "UPDATE intelligence_sources SET last_status = 'success', last_error = NULL, \
-                     last_fetched_at = ?1, updated_at = ?1 WHERE id = ?2",
-                    params![now, source.id],
-                );
+        let conn = match db.connection() {
+            Ok(conn) => conn,
+            Err(error) => {
                 results.push(json!({
-                    "ok": true,
+                    "ok": false,
                     "source_id": source.id,
-                    "fetched_count": entries.len(),
-                    "saved_count": saved,
+                    "error": error.to_string(),
                 }));
+                continue;
             }
+        };
+        match fetched {
             Err(failure) => {
-                let _ = conn.execute(
-                    "UPDATE intelligence_sources SET last_status = 'failed', last_error = ?1, \
-                     updated_at = ?2 WHERE id = ?3",
-                    params![failure.message, now, source.id],
-                );
+                let _ = mark_source_failed(&conn, source.id, &failure.message, &now);
                 results.push(json!({
                     "ok": false,
                     "source_id": source.id,
                     "error": failure.message,
                 }));
+            }
+            Ok(entries) => {
+                let persisted = (|| {
+                    let saved = upsert_items(&conn, source, &entries, &now)?;
+                    let news_saved = if source.source_type == "search" {
+                        upsert_news_intel(&conn, source, &entries, &now)?
+                    } else {
+                        0
+                    };
+                    apply_retention(&conn)?;
+                    Ok::<_, ApiError>((saved, news_saved))
+                })();
+                match persisted {
+                    Err(error) => {
+                        let message = format!("{error:?}");
+                        let _ = mark_source_failed(&conn, source.id, &message, &now);
+                        results.push(json!({
+                            "ok": false,
+                            "source_id": source.id,
+                            "error": message,
+                        }));
+                    }
+                    Ok((saved, news_saved)) => {
+                        saved_total += saved;
+                        if let Err(error) = mark_source_success(&conn, source.id, &now) {
+                            let message = format!("{error:?}");
+                            let _ = mark_source_failed(&conn, source.id, &message, &now);
+                            results.push(json!({
+                                "ok": false,
+                                "source_id": source.id,
+                                "error": message,
+                            }));
+                        } else {
+                            results.push(json!({
+                                "ok": true,
+                                "source_id": source.id,
+                                "fetched_count": entries.len(),
+                                "saved_count": saved,
+                                "news_intel_saved_count": news_saved,
+                            }));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1569,7 +1638,7 @@ mod tests {
                     "Stub snippet",
                     "Stub Source",
                 )
-                .with_published_at(Some("2026-12-30T00:00:00Z".into()))],
+                .with_published_at(Some("Wed, 30 Dec 2026 00:00:00 GMT".into()))],
             ))
         }
     }
@@ -1632,6 +1701,38 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn call_raw(
+        state: Arc<ApiState>,
+        method: &str,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, String, Value) {
+        let response = router_with(state, routes())
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            content_type,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     #[tokio::test]
@@ -1780,16 +1881,17 @@ mod tests {
 
         let db = state.extension::<Database>().unwrap();
         let conn = db.connection().unwrap();
-        let (code, query_source, url): (String, String, String) = conn
+        let (code, query_source, url, published_date): (String, String, String, Option<String>) = conn
             .query_row(
-                "SELECT code, query_source, url FROM news_intel WHERE code = '600519'",
+                "SELECT code, query_source, url, published_date FROM news_intel WHERE code = '600519'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
         assert_eq!(code, "600519");
         assert_eq!(query_source, "intelligence_search");
         assert_eq!(url, "https://example.com/stub");
+        assert_eq!(published_date.as_deref(), Some("2026-12-30T00:00:00Z"));
     }
 
     #[tokio::test]
@@ -2126,6 +2228,259 @@ mod tests {
             .any(|item| item["ok"] == false));
     }
 
+    #[tokio::test]
+    async fn source_management_rejects_ambiguous_or_invalid_requests() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/preview-failure.xml",
+            FixtureResponse {
+                status: 500,
+                headers: HashMap::new(),
+                body: "upstream failure".into(),
+            },
+        );
+        let (status, both) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/validate",
+            Some(json!({
+                "source": {"name": "Both", "url": "https://example.com/a"},
+                "template_id": "sec-company-news"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{both}");
+        assert_eq!(both["error"], "validation_error");
+
+        let (status, neither) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/validate",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{neither}");
+        assert_eq!(neither["error"], "validation_error");
+
+        let (status, content_type, invalid_json) = call_raw(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/preview",
+            "{",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_json}");
+        assert!(content_type.starts_with("application/json"), "{content_type}");
+        assert_eq!(invalid_json["error"], "validation_error");
+
+        let (status, preview_failure) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/preview",
+            Some(json!({
+                "source": {
+                    "name": "Preview failure",
+                    "url": "https://example.com/preview-failure.xml",
+                    "market": "cn"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{preview_failure}");
+        assert_eq!(preview_failure["error"], "bad_gateway");
+
+        let db = state.extension::<Database>().unwrap();
+        db.connection()
+            .unwrap()
+            .execute("DROP TABLE intelligence_sources", [])
+            .unwrap();
+        let (status, apply_failure) = call(
+            state,
+            "POST",
+            "/api/v1/intelligence/sources/apply",
+            Some(json!({
+                "source": {
+                    "name": "Apply storage failure",
+                    "url": "https://example.com/apply-failure.xml",
+                    "market": "cn"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{apply_failure}");
+        assert_eq!(apply_failure["error"], "internal_error");
+    }
+
+    #[tokio::test]
+    async fn fetch_enabled_persists_failure_then_clears_it_on_retry() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/retry.xml",
+            FixtureResponse {
+                status: 500,
+                headers: HashMap::new(),
+                body: "first failure".into(),
+            },
+        );
+        transport.add(
+            "GET https://example.com/retry.xml",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: "<rss><channel><item><title>Recovered</title>\
+                       <link>https://example.com/recovered</link></item></channel></rss>"
+                    .into(),
+            },
+        );
+        let (_, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Retry source",
+                "url": "https://example.com/retry.xml",
+                "market": "cn"
+            })),
+        )
+        .await;
+        let id = created["id"].as_i64().unwrap();
+
+        let (status, first) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["results"][0]["ok"], false);
+        let (_, listed) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/intelligence/sources",
+            None,
+        )
+        .await;
+        let failed = listed["items"].as_array().unwrap().iter().find(|item| item["id"] == id).unwrap();
+        assert_eq!(failed["last_status"], "failed");
+        assert!(failed["last_error"].as_str().unwrap().contains("500"));
+
+        let (status, second) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["results"][0]["ok"], true);
+        let (_, listed) = call(state, "GET", "/api/v1/intelligence/sources", None).await;
+        let recovered = listed["items"].as_array().unwrap().iter().find(|item| item["id"] == id).unwrap();
+        assert_eq!(recovered["last_status"], "success");
+        assert!(recovered["last_error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn fetch_enabled_continues_after_persistence_errors() {
+        let (state, transport) = state();
+        for url in ["https://example.com/persist-a.xml", "https://example.com/persist-b.xml"] {
+            transport.add(
+                format!("GET {url}"),
+                FixtureResponse {
+                    status: 200,
+                    headers: HashMap::new(),
+                    body: "<rss><channel><item><title>Persist item</title>\
+                           <link>https://example.com/persist-item</link></item></channel></rss>"
+                        .into(),
+                },
+            );
+        }
+        for (name, url) in [
+            ("Persistence A", "https://example.com/persist-a.xml"),
+            ("Persistence B", "https://example.com/persist-b.xml"),
+        ] {
+            let (_, created) = call(
+                state.clone(),
+                "POST",
+                "/api/v1/intelligence/sources",
+                Some(json!({"name": name, "url": url, "market": "cn"})),
+            )
+            .await;
+            assert!(created["id"].is_number());
+        }
+        state
+            .extension::<Database>()
+            .unwrap()
+            .connection()
+            .unwrap()
+            .execute("DROP TABLE intelligence_items", [])
+            .unwrap();
+
+        let (status, result) = call(
+            state,
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["source_count"], 2);
+        assert_eq!(result["results"].as_array().unwrap().len(), 2);
+        assert!(result["results"].as_array().unwrap().iter().all(|item| item["ok"] == false));
+    }
+
+    #[tokio::test]
+    async fn fetch_enabled_reports_status_update_errors() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/status-error.xml",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: "<rss><channel><item><title>Status item</title>\
+                       <link>https://example.com/status-item</link></item></channel></rss>"
+                    .into(),
+            },
+        );
+        let (_, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Status update error",
+                "url": "https://example.com/status-error.xml",
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert!(created["id"].is_number());
+        state
+            .extension::<Database>()
+            .unwrap()
+            .connection()
+            .unwrap()
+            .execute(
+                "CREATE TRIGGER fail_intelligence_source_status BEFORE UPDATE ON intelligence_sources BEGIN SELECT RAISE(ABORT, 'status update blocked'); END",
+                [],
+            )
+            .unwrap();
+
+        let (status, result) = call(
+            state,
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["source_count"], 1);
+        assert_eq!(result["results"][0]["ok"], false);
+        assert!(result["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("status update blocked"));
+    }
+
     #[test]
     fn normalizes_rss_atom_newsnow_and_search_dates() {
         let xml = "<rss><channel>\
@@ -2146,11 +2501,26 @@ mod tests {
         assert_eq!(dates[0], Some("2026-12-30T00:00:00Z"));
         assert_eq!(dates[1], Some("2026-12-30T00:00:00Z"));
         assert_eq!(dates[2], Some("2026-12-30T00:00:00Z"));
-        assert_eq!(dates[3], Some("2026-12-30T00:00:00Z"));
+        assert_eq!(dates[3], None);
+
+        let atom = "<feed><entry><title>Atom item</title>\
+            <link href=\"https://example.com/atom\"/><updated>2026-12-30T08:00:00+08:00</updated>\
+            </entry></feed>";
+        let atom_entries = parse_xml_feed(atom);
+        assert_eq!(atom_entries.len(), 1);
+        assert_eq!(atom_entries[0].url, "https://example.com/atom");
+        assert_eq!(
+            atom_entries[0].published_at.as_deref(),
+            Some("2026-12-30T00:00:00Z")
+        );
 
         let newsnow = parse_newsnow(
             r#"[{"title":"NewsNow millis","url":"https://example.com/5","timestamp":1798588800000},
-                {"title":"NewsNow date","url":"https://example.com/6","publishedAt":"2026-12-30"}]"#,
+                {"title":"NewsNow lower millis","url":"https://example.com/6","timestamp":99999999999},
+                {"title":"NewsNow upper millis","url":"https://example.com/7","timestamp":100000000000},
+                {"title":"NewsNow negative millis","url":"https://example.com/8","timestamp":-1000},
+                {"title":"NewsNow too large","url":"https://example.com/9","timestamp":9223372036854775807},
+                {"title":"NewsNow date","url":"https://example.com/10","publishedAt":"2026-12-30"}]"#,
         );
         assert_eq!(
             newsnow[0].published_at.as_deref(),
@@ -2158,6 +2528,19 @@ mod tests {
         );
         assert_eq!(
             newsnow[1].published_at.as_deref(),
+            Some("1973-03-03T09:46:39Z")
+        );
+        assert_eq!(
+            newsnow[2].published_at.as_deref(),
+            Some("1973-03-03T09:46:40Z")
+        );
+        assert_eq!(
+            newsnow[3].published_at.as_deref(),
+            Some("1969-12-31T23:59:59Z")
+        );
+        assert_eq!(newsnow[4].published_at, None);
+        assert_eq!(
+            newsnow[5].published_at.as_deref(),
             Some("2026-12-30T00:00:00Z")
         );
 
@@ -2217,6 +2600,51 @@ mod tests {
         let (status, items) = call(state, "GET", "/api/v1/intelligence/items", None).await;
         assert_eq!(status, StatusCode::OK, "{items}");
         assert_eq!(items["items"][0]["published_at"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn newsnow_timestamp_contract_persists_milliseconds() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/newsnow.json",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: r#"[{"title":"Boundary timestamp","url":"https://example.com/boundary","timestamp":99999999999},
+                    {"title":"Unknown timestamp","url":"https://example.com/unknown","timestamp":9223372036854775807}]"#
+                    .into(),
+            },
+        );
+        let (status, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "NewsNow boundary source",
+                "source_type": "newsnow",
+                "url": "https://example.com/newsnow.json",
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_i64().unwrap();
+        let (status, fetched) = call(
+            state.clone(),
+            "POST",
+            &format!("/api/v1/intelligence/sources/{id}/fetch"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fetched}");
+        let (status, items) = call(state, "GET", "/api/v1/intelligence/items", None).await;
+        assert_eq!(status, StatusCode::OK, "{items}");
+        let rows = items["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let boundary = rows.iter().find(|item| item["title"] == "Boundary timestamp").unwrap();
+        let unknown = rows.iter().find(|item| item["title"] == "Unknown timestamp").unwrap();
+        assert_eq!(boundary["published_at"], "1973-03-03T09:46:39Z");
+        assert!(unknown["published_at"].is_null());
     }
 
     #[tokio::test]
