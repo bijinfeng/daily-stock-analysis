@@ -4,7 +4,11 @@
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginError, PluginManifest, Result};
 use dsa_service_http::HttpClient;
-use market_core::{DailyBar, MarketDataProvider, ProviderHealth, Quote};
+use market_core::{
+    AdjustmentMode, AdjustmentSpec, AmountUnit, CapabilityAvailability, CapabilityUnavailable,
+    DailyBar, DataUnits, MarketDataProvider, ProviderCapability, ProviderHealth, ProviderOperation,
+    Quote, VolumeUnit,
+};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -59,7 +63,10 @@ impl StooqProvider {
             phase: dsa_plugin_api::LifecyclePhase::Start,
             message: "empty Stooq payload".into(),
         })?;
-        let quoted = last.split(',').map(|part| part.trim_matches('"')).collect::<Vec<_>>();
+        let quoted = last
+            .split(',')
+            .map(|part| part.trim_matches('"'))
+            .collect::<Vec<_>>();
         if quoted.len() < 7 {
             return Err(PluginError::Lifecycle {
                 plugin: "market.stooq".into(),
@@ -72,11 +79,26 @@ impl StooqProvider {
         let (date, open, high, low, close, volume) = if quoted.len() >= 8 {
             (
                 quoted.get(1 + offset).copied().unwrap_or(""),
-                quoted.get(3 + offset).and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                quoted.get(4 + offset).and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                quoted.get(5 + offset).and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                quoted.get(6 + offset).and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                quoted.get(7 + offset).and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                quoted
+                    .get(3 + offset)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                quoted
+                    .get(4 + offset)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                quoted
+                    .get(5 + offset)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                quoted
+                    .get(6 + offset)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                quoted
+                    .get(7 + offset)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
             )
         } else {
             return Err(PluginError::Lifecycle {
@@ -85,23 +107,14 @@ impl StooqProvider {
                 message: "malformed Stooq quote row".into(),
             });
         };
-        let market = market_core::symbol::market_of(symbol);
-        Ok(Quote {
-            symbol: market_core::symbol::normalize(symbol),
-            name: String::new(),
-            price: close,
-            prev_close: 0.0,
-            change: 0.0,
-            change_percent: 0.0,
-            open: Some(open),
-            high: Some(high),
-            low: Some(low),
-            volume,
-            amount: None,
-            source: "market.stooq".into(),
-            market: Some(market.as_str().into()),
-            currency: Some(market.currency().into()),
-            as_of: date.to_owned(),
+        let _ = (symbol, date, open, high, low, close, volume);
+        // Stooq's quote endpoint contains only the current daily row. Returning
+        // a Quote here would fabricate prev_close/change as zero, so the valid
+        // price row is intentionally surfaced as an explicit unavailable result.
+        Err(PluginError::Lifecycle {
+            plugin: "market.stooq".into(),
+            phase: dsa_plugin_api::LifecyclePhase::Start,
+            message: "Stooq quote previous close unavailable".into(),
         })
     }
 
@@ -120,7 +133,6 @@ impl StooqProvider {
             if parse(1) == 0.0 && parse(4) == 0.0 {
                 continue;
             }
-            let prev_close = bars.last().map(|previous: &DailyBar| previous.close);
             bars.push(DailyBar {
                 symbol: market_core::symbol::normalize(symbol),
                 trade_date: fields[0].into(),
@@ -131,8 +143,12 @@ impl StooqProvider {
                 volume: parse(5),
                 amount: None,
                 source: "market.stooq".into(),
-                prev_close,
+                prev_close: None,
             });
+        }
+        bars.sort_by(|a, b| a.trade_date.cmp(&b.trade_date));
+        for index in 1..bars.len() {
+            bars[index].prev_close = Some(bars[index - 1].close);
         }
         Ok(bars)
     }
@@ -184,6 +200,35 @@ impl MarketDataProvider for StooqProvider {
         .await
     }
 
+    fn supports(&self, symbol: &str, _operation: ProviderOperation) -> bool {
+        matches!(
+            market_core::symbol::market_of(symbol),
+            market_core::symbol::Market::Us
+        )
+    }
+
+    fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
+        let market = market_core::symbol::market_of(symbol);
+        ProviderCapability {
+            provider: self.id().into(),
+            market,
+            operation,
+            availability: if self.supports(symbol, operation) {
+                CapabilityAvailability::Available
+            } else {
+                CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+            },
+            units: DataUnits {
+                volume: VolumeUnit::Native,
+                amount: AmountUnit::Unavailable,
+            },
+            adjustment: AdjustmentSpec {
+                mode: AdjustmentMode::None,
+                factor: None,
+            },
+        }
+    }
+
     fn health(&self) -> ProviderHealth {
         ProviderHealth {
             id: self.id().into(),
@@ -215,11 +260,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_single_quote_csv() {
+    fn quote_without_previous_close_is_explicitly_unavailable() {
         let body = "Symbol,Date,Time,Open,High,Low,Close,Volume\nAAPL.US,2026-12-26,22:00:00,180.0,185.0,179.0,183.5,1234567\n";
-        let quote = StooqProvider::parse_quote("AAPL", body).unwrap();
-        assert_eq!(quote.price, 183.5);
-        assert_eq!(quote.volume, 1234567.0);
+        let result = StooqProvider::parse_quote("AAPL", body);
+        assert!(matches!(
+            result,
+            Err(PluginError::Lifecycle { message, .. })
+                if message.contains("previous close unavailable")
+        ));
     }
 
     #[test]
@@ -228,5 +276,58 @@ mod tests {
         let bars = StooqProvider::parse_history("AAPL", body).unwrap();
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[1].prev_close, Some(172.0));
+    }
+
+    #[test]
+    fn reverse_history_is_sorted_before_previous_close_derivation() {
+        let body = "Date,Open,High,Low,Close,Volume\n2026-12-25,172.0,180.0,171.0,178.0,1500\n2026-12-24,170.0,175.0,169.0,172.0,1000\n";
+        let bars = StooqProvider::parse_history("AAPL", body).unwrap();
+        assert_eq!(
+            bars.iter()
+                .map(|bar| bar.trade_date.as_str())
+                .collect::<Vec<_>>(),
+            ["2026-12-24", "2026-12-25",]
+        );
+        assert_eq!(bars[0].prev_close, None);
+        assert_eq!(bars[1].prev_close, Some(172.0));
+    }
+
+    #[test]
+    fn capabilities_are_daily_us_extension_only() {
+        struct NoopHttpClient;
+        impl dsa_service_http::HttpClient for NoopHttpClient {
+            fn send(
+                &self,
+                _method: &str,
+                _url: &str,
+                _body: Option<&str>,
+            ) -> std::result::Result<dsa_service_http::FixtureResponse, String> {
+                Err("not used by capability tests".into())
+            }
+        }
+
+        let provider = StooqProvider::new(Arc::new(NoopHttpClient));
+        let us = provider.capability("AAPL", ProviderOperation::History);
+        assert_eq!(us.availability, CapabilityAvailability::Available);
+        assert_eq!(
+            us.units,
+            DataUnits {
+                volume: VolumeUnit::Native,
+                amount: AmountUnit::Unavailable
+            }
+        );
+        assert_eq!(
+            us.adjustment,
+            AdjustmentSpec {
+                mode: AdjustmentMode::None,
+                factor: None
+            }
+        );
+
+        let cn = provider.capability("600519", ProviderOperation::Quote);
+        assert_eq!(
+            cn.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+        );
     }
 }
