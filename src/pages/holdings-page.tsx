@@ -1,4 +1,6 @@
-import { Scroll, Text, View, resource, signal, type ScrollRef } from "nsh";
+import { Scroll, Text, View, effect, resource, signal, type ScrollRef } from "nsh";
+import { navigateQuery, routeUrl } from "../router";
+import { decodeHoldingsQuery, encodeHoldingsQuery, validFilterDate, type HoldingsQuery } from "../route-query";
 import { Icon } from "nsh-icon";
 import {
   Briefcase,
@@ -467,8 +469,8 @@ function TradeDialog(props: {
   };
 
   return (
-    <Dialog open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }}>
-      <DialogContent class="sm:max-w-[520px]">
+    <Dialog open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }} accessibilityLabel="录入交易对话框">
+      <DialogContent class="sm:max-w-[520px]" accessibilityLabel="录入交易对话框">
         <DialogHeader>
           <DialogTitle>录入交易</DialogTitle>
           <DialogDescription>买入/卖出会进入 FIFO 或加权平均成本重放。</DialogDescription>
@@ -897,27 +899,36 @@ function PositionsTab(props: {
 function TradesTab(props: {
   accounts: PortfolioAccount[];
   accountId: number | null;
-  onAccount: (id: number | null) => void;
+  page: number;
+  onPage: (page: number, history?: "push" | "replace") => void;
   onCreate: () => void;
   refreshTick: number;
   onChanged: () => void;
   onRefresh: () => void;
 }) {
-  const page = signal(1);
+  const page = () => props.page;
   const pendingDelete = signal<PortfolioTrade | null>(null);
   const deleting = signal(false);
 
+  const requestKey = () => `${props.accountId ?? "all"}|${page()}|${props.refreshTick}`;
   const trades = resource(
-    () => `${props.accountId ?? "all"}|${page()}|${props.refreshTick}`,
-    async (_key, { signal: abort }) =>
-      fetchPortfolioTrades(
+    requestKey,
+    async (key, { signal: abort }) => {
+      const requestedPage = page();
+      const result = await fetchPortfolioTrades(
         {
           account_id: props.accountId ?? undefined,
-          page: page(),
+          page: requestedPage,
           page_size: PAGE_SIZE,
         },
         abort,
-      ),
+      );
+      // Only this completed read can reconcile its page; pending, failed or
+      // superseded reads must never apply an older total to the current URL.
+      const validPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+      if (!abort.aborted && requestKey() === key && requestedPage > validPage) props.onPage(validPage, "replace");
+      return result;
+    },
   );
 
   const items = (): PortfolioTrade[] => trades()?.items ?? [];
@@ -1041,12 +1052,12 @@ function TradesTab(props: {
       </If>
       <If when={total() > PAGE_SIZE}>
         <View class="flex-row items-center justify-center gap-2">
-          <Button variant="outline" size="sm" disabled={page() <= 1} onPress={() => page.set(page() - 1)} accessibilityLabel="上一页">
+          <Button variant="outline" size="sm" disabled={page() <= 1} onPress={() => props.onPage(page() - 1)} accessibilityLabel="上一页">
             <Icon icon={ChevronLeft} size={14} class="text-current" />
             <Text class="text-sm text-current">上一页</Text>
           </Button>
           <Text class="font-mono text-xs tabular-nums text-muted-foreground">{page()} / {pages()}</Text>
-          <Button variant="outline" size="sm" disabled={page() >= pages()} onPress={() => page.set(page() + 1)} accessibilityLabel="下一页">
+          <Button variant="outline" size="sm" disabled={page() >= pages()} onPress={() => props.onPage(page() + 1)} accessibilityLabel="下一页">
             <Text class="text-sm text-current">下一页</Text>
             <Icon icon={ChevronRight} size={14} class="text-current" />
           </Button>
@@ -1807,16 +1818,29 @@ function ImportTab(props: {
 // ---------------------------------------------------------------------------
 
 export function HoldingsPage() {
-  const tab = signal("positions");
-  const accountId = signal<number | null>(null);
-  const costMethod = signal("fifo");
+  // One applied object keeps account/cost/date/page transitions atomic for reads.
+  const applied = signal(decodeHoldingsQuery(routeUrl()));
+  const tab = () => applied().tab;
+  const accountId = () => applied().account_id;
+  const costMethod = () => applied().cost_method;
+  const asOf = () => applied().as_of;
+  const dateInput = signal(asOf());
+  const dateError = signal("");
+  const applyQuery = (next: HoldingsQuery, history: "push" | "replace" = "push") => navigateQuery(encodeHoldingsQuery(next), { history });
+  const applyFilter = (next: Partial<HoldingsQuery>) => applyQuery({ ...applied(), ...next, page: 1 });
+  const applyDate = () => {
+    const value = dateInput().trim();
+    if (value && !validFilterDate(value)) { dateError.set("请输入有效快照日期（YYYY-MM-DD）"); return; }
+    dateError.set("");
+    applyFilter({ as_of: value });
+  };
   const refreshTick = signal(0);
   const accountDialog = signal(false);
   const tradeDialog = signal(false);
   const updatedByScope = signal<Record<string, string>>({});
-  const ledgerReadErrors = signal<Record<string, { scope: number | null; method: string; message: string }>>({});
+  const ledgerReadErrors = signal<Record<string, { scope: number | null; method: string; date: string; message: string }>>({});
   const ledgerReadBusy = signal<Record<string, boolean>>({});
-  const scopeKey = (scope: number | null, method: string) => `${scope ?? "all"}|${method}`;
+  const scopeKey = (scope: number | null, method: string, date = asOf()) => `${scope ?? "all"}|${method}${date ? `|${date}` : ""}`;
   const lastUpdated = () => ledgerReadErrors()[scopeKey(accountId(), costMethod())] ? "" : updatedByScope()[scopeKey(accountId(), costMethod())] ?? "";
   const fxBusy = signal(false);
   const fxResult = signal<FxRefreshResult | null>(null);
@@ -1836,23 +1860,35 @@ export function HoldingsPage() {
   const closeLedger = () => { ledgerRevision += 1; mountedLedgerRead = null; ledgerKind.set(null); };
   const openLedger = (kind: LedgerKind) => { ledgerRevision += 1; mountedLedgerRead = null; ledgerKind.set(kind); };
 
+  let hydratedAccountId = accountId();
+  effect(() => {
+    const next = decodeHoldingsQuery(routeUrl());
+    // History must use the selector's closure lifecycle, invalidating captured
+    // ledger scope without clearing the page-level uncertain-write protection.
+    if (next.account_id !== hydratedAccountId) closeLedger();
+    hydratedAccountId = next.account_id;
+    applied.set(next);
+    dateInput.set(next.as_of);
+    dateError.set("");
+  });
+
   const accounts = resource(
     () => `accounts|${refreshTick()}`,
     async (_key, { signal: abort }) => fetchPortfolioAccounts(abort),
   );
   const snapshot = resource(
-    () => `${accountId() ?? "all"}|${costMethod()}|${refreshTick()}`,
+    () => `${accountId() ?? "all"}|${costMethod()}|${asOf()}|${refreshTick()}`,
     async (_key, { signal: abort }) =>
       fetchPortfolioSnapshot(
-        { account_id: accountId() ?? undefined, cost_method: costMethod() as "fifo" | "avg" },
+        { account_id: accountId() ?? undefined, cost_method: costMethod() as "fifo" | "avg", as_of: asOf() || undefined },
         abort,
       ),
   );
   const risk = resource(
-    () => `${accountId() ?? "all"}|${costMethod()}|${refreshTick()}`,
+    () => `${accountId() ?? "all"}|${costMethod()}|${asOf()}|${refreshTick()}`,
     async (_key, { signal: abort }) =>
       fetchPortfolioRisk(
-        { account_id: accountId() ?? undefined, cost_method: costMethod() as "fifo" | "avg" },
+        { account_id: accountId() ?? undefined, cost_method: costMethod() as "fifo" | "avg", as_of: asOf() || undefined },
         abort,
       ),
   );
@@ -1862,18 +1898,18 @@ export function HoldingsPage() {
     refreshTick.set(refreshTick() + 1);
   };
 
-  const refreshLedgerResults = async (scope = accountId(), method = costMethod()) => {
-    const key = scopeKey(scope, method);
+  const refreshLedgerResults = async (scope = accountId(), method = costMethod(), date = asOf()) => {
+    const key = scopeKey(scope, method, date);
     // A page-level retry and a dialog refresh must not race for the same scope.
     if (ledgerReadBusy()[key]) throw new Error("正在读取该账户结果，请稍后核对");
     ledgerReadBusy.set({ ...ledgerReadBusy(), [key]: true });
-    const current = () => scope === accountId() && method === costMethod();
+    const current = () => scope === accountId() && method === costMethod() && date === asOf();
     const params = { account_id: scope ?? undefined };
     try {
       const results = await Promise.allSettled([
         fetchPortfolioAccounts().then(result => { accounts.mutate(result); }),
-        fetchPortfolioSnapshot({ ...params, cost_method: method as "fifo" | "avg" }).then(result => { if (current()) snapshot.mutate(result); }),
-        fetchPortfolioRisk({ ...params, cost_method: method as "fifo" | "avg" }).then(result => { if (current()) risk.mutate(result); }),
+        fetchPortfolioSnapshot({ ...params, cost_method: method as "fifo" | "avg", as_of: date || undefined }).then(result => { if (current()) snapshot.mutate(result); }),
+        fetchPortfolioRisk({ ...params, cost_method: method as "fifo" | "avg", as_of: date || undefined }).then(result => { if (current()) risk.mutate(result); }),
         fetchPortfolioTrades({ ...params, page: 1, page_size: PAGE_SIZE }),
         fetchCashLedger({ ...params, page: 1, page_size: PAGE_SIZE }),
         fetchCorporateActions({ ...params, page: 1, page_size: PAGE_SIZE }),
@@ -1884,7 +1920,7 @@ export function HoldingsPage() {
       const messages = results.flatMap((result, index) => result.status === "rejected" ? [`${names[index]}：${ledgerError(result.reason)}`] : []);
       if (messages.length) {
         const message = messages.join("；");
-        ledgerReadErrors.set({ ...ledgerReadErrors(), [key]: { scope, method, message } });
+        ledgerReadErrors.set({ ...ledgerReadErrors(), [key]: { scope, method, date, message } });
         throw new Error(message);
       }
       const remaining = { ...ledgerReadErrors() };
@@ -1947,7 +1983,7 @@ export function HoldingsPage() {
     try {
       await deletePortfolioAccount(target.id);
       toast("账户已删除", { kind: "success", description: target.name });
-      if (accountId() === target.id) accountId.set(null);
+      if (accountId() === target.id) applyFilter({ account_id: null });
       deletingAccount.set(null);
       refresh();
     } catch (err) {
@@ -2037,7 +2073,7 @@ export function HoldingsPage() {
           <Select
             items={[{ value: "", title: "全部账户" }, ...accountList().map((item) => ({ value: String(item.id), title: item.name }))]}
             value={accountId() === null ? "" : String(accountId())}
-            onChange={({ value }) => { closeLedger(); accountId.set(value ? Number(value) : null); }}
+            onChange={({ value }) => { closeLedger(); applyFilter({ account_id: value ? Number(value) : null }); }}
             accessibilityLabel="持仓账户"
           />
         </Field>
@@ -2046,10 +2082,17 @@ export function HoldingsPage() {
           <Select
             items={COST_METHOD_ITEMS}
             value={costMethod()}
-            onChange={({ value }) => { if (value) costMethod.set(value); }}
+            onChange={({ value }) => { if (value) applyFilter({ cost_method: value }); }}
             accessibilityLabel="成本法"
           />
         </Field>
+        <Field class="min-w-[160px] flex-1" invalid={Boolean(dateError())}>
+          <FieldLabel><Text>快照截至日期</Text></FieldLabel>
+          <Input value={dateInput()} onChange={({ value }) => { dateInput.set(value); dateError.set(""); }} onSubmit={applyDate} placeholder="YYYY-MM-DD（留空为最新）" accessibilityLabel="持仓快照日期" />
+          <If when={dateError()}><FieldError>{dateError()}</FieldError></If>
+        </Field>
+        <Button variant="outline" onPress={applyDate} accessibilityLabel="应用快照日期"><Text class="text-sm text-current">应用日期</Text></Button>
+        <Text class="w-full text-xs text-muted-foreground">日期仅用于持仓快照与风险报告；交易和账本仍显示完整流水。留空使用最新快照。</Text>
         <If when={lastUpdated()}>
           <Text class="text-xs text-muted-foreground">更新于 {lastUpdated()}</Text>
         </If>
@@ -2059,11 +2102,11 @@ export function HoldingsPage() {
         {(entry) => <View class="gap-2 rounded-(--radius-md) border border-border p-3">
           <Text class="text-xs text-warning">账本写入后的数据读取失败；当前数值可能过期。{entry()[1].scope === null ? "全部账户" : accountLabel(accountList(), entry()[1].scope!)} · {entry()[1].method}</Text>
           <FieldError>{entry()[1].message}</FieldError>
-          <Button variant="outline" size="xs" disabled={ledgerLocked() || ledgerReadBusy()[entry()[0]]} accessibilityLabel={`重试持仓账本读取 ${entry()[0]}`} onPress={() => { void refreshLedgerResults(entry()[1].scope, entry()[1].method).catch(() => {}); }}><Text class="text-xs text-current">仅重试读取</Text></Button>
+          <Button variant="outline" size="xs" disabled={ledgerLocked() || ledgerReadBusy()[entry()[0]]} accessibilityLabel={`重试持仓账本读取 ${entry()[0]}`} onPress={() => { void refreshLedgerResults(entry()[1].scope, entry()[1].method, entry()[1].date).catch(() => {}); }}><Text class="text-xs text-current">仅重试读取</Text></Button>
         </View>}
       </Each>
 
-      <Tabs value={tab()} onChange={({ value }) => { tab.set(value); scrollRef()?.scrollTo({ y: 0, animated: false }); }} class="min-h-0">
+      <Tabs value={tab()} onChange={({ value }) => { applyQuery({ ...applied(), tab: value }); scrollRef()?.scrollTo({ y: 0, animated: false }); }} class="min-h-0 min-w-0">
         <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
           <TabsList variant="line" size="sm" accessibilityLabel="持仓视图">
             <TabsTrigger value="positions" selected={tab() === "positions"}>持仓与风险</TabsTrigger>
@@ -2131,7 +2174,8 @@ export function HoldingsPage() {
           <TradesTab
             accounts={accountList()}
             accountId={accountId()}
-            onAccount={accountId.set}
+            page={applied().page}
+            onPage={(page, history) => applyQuery({ ...applied(), page }, history)}
             onCreate={() => tradeDialog.set(true)}
             refreshTick={refreshTick() + ledgerRefreshTick()}
             onChanged={refresh}
