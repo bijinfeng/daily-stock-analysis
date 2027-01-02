@@ -266,10 +266,106 @@ pub struct ProviderHealth {
 /// Capability-bound operations a provider declares it can serve. A provider
 /// that only returns quotes is skipped during history fallback instead of
 /// spending a timeout budget first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderOperation {
     Quote,
     History,
+}
+
+/// Why a provider cannot serve a capability. This is deliberately separate
+/// from transport errors so callers can distinguish an unavailable route from
+/// a failed request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityUnavailable {
+    UnsupportedMarket,
+    UnsupportedOperation,
+    MissingConfiguration,
+    NotImplemented,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityAvailability {
+    Available,
+    Unavailable(CapabilityUnavailable),
+}
+
+impl CapabilityAvailability {
+    pub fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeUnit {
+    Shares,
+    Lots,
+    Native,
+}
+
+impl VolumeUnit {
+    /// Converts a protocol lot count to shares. Shares and native values are
+    /// intentionally passed through because native protocols define their own
+    /// unit and must not inherit a mainland lot convention.
+    pub fn to_shares(self, value: f64) -> f64 {
+        match self {
+            Self::Lots => value * 100.0,
+            Self::Shares | Self::Native => value,
+        }
+    }
+}
+
+/// Pure conversion helper for providers whose protocol explicitly reports lots.
+pub fn convert_volume(value: f64, unit: VolumeUnit) -> f64 {
+    unit.to_shares(value)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmountUnit {
+    Currency,
+    Native,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjustmentMode {
+    None,
+    Forward,
+    Qfq,
+    Native,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AdjustmentSpec {
+    pub mode: AdjustmentMode,
+    pub factor: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataUnits {
+    pub volume: VolumeUnit,
+    pub amount: AmountUnit,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderCapability {
+    pub provider: String,
+    pub market: symbol::Market,
+    pub operation: ProviderOperation,
+    pub availability: CapabilityAvailability,
+    pub units: DataUnits,
+    pub adjustment: AdjustmentSpec,
+}
+
+impl ProviderCapability {
+    pub fn is_available(&self) -> bool {
+        self.availability.is_available()
+    }
 }
 
 /// Explicit FX contract. Stock symbol support does not imply FX support.
@@ -328,6 +424,31 @@ pub trait MarketDataProvider: Send + Sync {
     /// Defaults to true; adapters narrow it where their upstream API does.
     fn supports(&self, _symbol: &str, _operation: ProviderOperation) -> bool {
         true
+    }
+
+    /// Typed capability metadata for a symbol and operation. The default keeps
+    /// legacy providers source-compatible and maps their boolean support into
+    /// an explicit availability result.
+    fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
+        let availability = if self.supports(symbol, operation) {
+            CapabilityAvailability::Available
+        } else {
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+        };
+        ProviderCapability {
+            provider: self.id().to_owned(),
+            market: symbol::market_of(symbol),
+            operation,
+            availability,
+            units: DataUnits {
+                volume: VolumeUnit::Native,
+                amount: AmountUnit::Native,
+            },
+            adjustment: AdjustmentSpec {
+                mode: AdjustmentMode::Native,
+                factor: None,
+            },
+        }
     }
 }
 
@@ -620,6 +741,17 @@ impl MarketRegistry {
             .expect("market registry poisoned")
             .get(id)
             .cloned()
+    }
+
+    /// Returns typed capability metadata for an enabled provider.
+    pub fn capability(
+        &self,
+        provider: &str,
+        symbol: &str,
+        operation: ProviderOperation,
+    ) -> Option<ProviderCapability> {
+        self.provider(provider)
+            .map(|provider| provider.capability(symbol, operation))
     }
 
     pub fn ids(&self) -> Vec<String> {
@@ -1995,6 +2127,55 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         registry.set_enabled("market.history", false);
         assert!(!registry.supports_operation("600519", ProviderOperation::History));
+    }
+
+    #[test]
+    fn capability_contract_carries_market_operation_units_and_adjustment() {
+        let provider = StubProvider {
+            id: "market.fixture",
+            fail: false,
+            calls: Arc::new(AtomicUsize::new(0)),
+            supported: true,
+        };
+
+        let cn = provider.capability("600519", ProviderOperation::Quote);
+        assert_eq!(cn.provider, "market.fixture");
+        assert_eq!(cn.market, symbol::Market::Cn);
+        assert_eq!(cn.operation, ProviderOperation::Quote);
+        assert_eq!(cn.availability, CapabilityAvailability::Available);
+        assert_eq!(cn.units.volume, VolumeUnit::Native);
+        assert_eq!(cn.units.amount, AmountUnit::Native);
+        assert_eq!(cn.adjustment.mode, AdjustmentMode::Native);
+        assert_eq!(cn.adjustment.factor, None);
+        assert!(cn.is_available());
+
+        let hk = provider.capability("00700", ProviderOperation::History);
+        assert_eq!(hk.market, symbol::Market::Hk);
+        assert_eq!(hk.operation, ProviderOperation::History);
+    }
+
+    #[test]
+    fn capability_volume_conversion_only_expands_lots() {
+        assert_eq!(VolumeUnit::Lots.to_shares(2.0), 200.0);
+        assert_eq!(VolumeUnit::Shares.to_shares(2.0), 2.0);
+        assert_eq!(VolumeUnit::Native.to_shares(2.0), 2.0);
+    }
+
+    #[test]
+    fn capability_default_maps_legacy_unsupported_to_typed_unavailable() {
+        let provider = StubProvider {
+            id: "market.fixture",
+            fail: false,
+            calls: Arc::new(AtomicUsize::new(0)),
+            supported: false,
+        };
+
+        let capability = provider.capability("600519", ProviderOperation::Quote);
+        assert_eq!(
+            capability.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+        );
+        assert!(!capability.is_available());
     }
 
     #[test]

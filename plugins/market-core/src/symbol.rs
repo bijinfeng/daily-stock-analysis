@@ -1,7 +1,10 @@
 //! Symbol normalization shared by every provider adapter. Mirrors the upstream
 //! `normalize_stock_code` rules so adapters agree on market prefixes and suffixes.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Market {
     Cn,
     Hk,
