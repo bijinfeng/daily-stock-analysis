@@ -213,50 +213,53 @@ impl NotifyService {
                 });
                 continue;
             };
-            let mut attempt_count = 0u32;
+            let mut invocation_count = 0u32;
+            let mut wire_attempts = 0u32;
             let mut outcome: Option<ChannelOutcome> = None;
-            while attempt_count < retry.max_attempts.max(1) {
-                attempt_count += 1;
-                match channel.send(message).await {
-                    Ok(result) if result.success => {
-                        outcome = Some(result);
-                        break;
-                    }
-                    Ok(result) => {
-                        let should_retry = result.retryable && attempt_count < retry.max_attempts;
-                        outcome = Some(result);
-                        if !should_retry {
-                            break;
-                        }
-                    }
+            while invocation_count < retry.max_attempts {
+                invocation_count += 1;
+                let result = match channel.send(message).await {
+                    Ok(result) => result,
                     Err(error) => {
-                        outcome = Some(ChannelOutcome {
-                            success: false,
-                            receipt: ReceiptStatus::Failed,
-                            error_code: Some("transport_error".into()),
-                            retryable: true,
-                            diagnostics: Some(error.to_string()),
-                            attempts: attempt_count,
-                        });
-                        if attempt_count >= retry.max_attempts {
-                            break;
-                        }
+                        let (code, retryable, count) = match error {
+                            crate::NotifyError::Transport(_) => ("transport_error", true, 1),
+                            crate::NotifyError::Validation(_) => ("validation_error", false, 0),
+                            crate::NotifyError::NotConfigured(_) => ("not_configured", false, 0),
+                            crate::NotifyError::NotFound(_) => ("channel_unavailable", false, 0),
+                            crate::NotifyError::Storage(_) => ("storage_error", false, 0),
+                        };
+                        let mut result = ChannelOutcome::failed(code, retryable, None);
+                        result.attempts = count;
+                        result
                     }
+                };
+                wire_attempts = wire_attempts.saturating_add(result.attempts);
+                let should_retry =
+                    !result.success && result.retryable && invocation_count < retry.max_attempts;
+                let provider_delay = crate::channels::retry_after_seconds(&result).unwrap_or(0);
+                outcome = Some(result);
+                if !should_retry {
+                    break;
                 }
-                if retry.backoff_seconds > 0 {
-                    tokio_sleep(Duration::from_millis(
-                        retry.backoff_seconds.saturating_mul(1_000).min(5_000),
-                    ))
-                    .await;
+                // No durable scheduler exists here. Never shorten a provider's
+                // delay: leave long hints in a failed/retryable receipt instead
+                // of blocking an inline dispatch for hours or retrying early.
+                if provider_delay > 60 {
+                    break;
+                }
+                let backoff = retry
+                    .backoff_seconds
+                    .saturating_mul(1u64 << invocation_count.saturating_sub(1))
+                    .min(60);
+                let delay = backoff.max(provider_delay);
+                if delay > 0 {
+                    tokio_sleep(Duration::from_secs(delay)).await;
                 }
             }
-            let outcome = outcome.unwrap_or(ChannelOutcome {
-                success: false,
-                receipt: ReceiptStatus::Failed,
-                error_code: Some("no_attempt".into()),
-                retryable: false,
-                diagnostics: None,
-                attempts: attempt_count,
+            let outcome = outcome.unwrap_or_else(|| {
+                let mut result = ChannelOutcome::failed("no_attempt", false, None);
+                result.attempts = 0;
+                result
             });
             if outcome.success {
                 delivered = true;
@@ -267,7 +270,7 @@ impl NotifyService {
                 receipt: outcome.receipt,
                 error_code: outcome.error_code,
                 retryable: outcome.retryable,
-                attempts: outcome.attempts.max(attempt_count),
+                attempts: wire_attempts,
                 diagnostics: outcome.diagnostics,
             });
         }
@@ -456,6 +459,139 @@ mod tests {
                 .suppressed
                 .as_deref(),
             Some("duplicate")
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_attempts_are_summed_across_channel_retries() {
+        struct ChunkAttempts(AtomicU32);
+        #[async_trait]
+        impl NotificationChannel for ChunkAttempts {
+            fn id(&self) -> &str {
+                "chunks"
+            }
+            fn display_name(&self) -> &str {
+                "Chunks"
+            }
+            async fn send(&self, _: &NotificationMessage) -> ChannelResult {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut outcome = ChannelOutcome::failed("http_503", true, None);
+                    outcome.attempts = 2;
+                    Ok(outcome)
+                } else {
+                    Ok(ChannelOutcome::ok(3))
+                }
+            }
+        }
+        let registry = ChannelRegistry::default();
+        registry.register(Arc::new(ChunkAttempts(AtomicU32::new(0))));
+        let result = NotifyService::new(registry)
+            .dispatch(
+                &NotificationMessage::new("title", "body"),
+                &SendOptions {
+                    retry: RetryPolicy {
+                        max_attempts: 2,
+                        backoff_seconds: 0,
+                    },
+                    ..Default::default()
+                },
+                Utc::now().naive_utc(),
+            )
+            .await;
+        assert!(result.delivered);
+        assert_eq!(result.attempts[0].attempts, 5);
+    }
+
+    #[tokio::test]
+    async fn validation_errors_are_not_retried_or_counted_as_wire_attempts() {
+        struct Invalid(AtomicU32);
+        #[async_trait]
+        impl NotificationChannel for Invalid {
+            fn id(&self) -> &str {
+                "invalid"
+            }
+            fn display_name(&self) -> &str {
+                "Invalid"
+            }
+            async fn send(&self, _: &NotificationMessage) -> ChannelResult {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::NotifyError::Validation("invalid local input".into()))
+            }
+        }
+        let channel = Arc::new(Invalid(AtomicU32::new(0)));
+        let registry = ChannelRegistry::default();
+        registry.register(channel.clone());
+        let result = NotifyService::new(registry)
+            .dispatch(
+                &NotificationMessage::new("title", "body"),
+                &SendOptions {
+                    retry: RetryPolicy {
+                        max_attempts: 3,
+                        backoff_seconds: 0,
+                    },
+                    ..Default::default()
+                },
+                Utc::now().naive_utc(),
+            )
+            .await;
+        assert!(!result.delivered);
+        assert_eq!(channel.0.load(Ordering::SeqCst), 1);
+        assert_eq!(result.attempts[0].attempts, 0);
+        assert!(!result.attempts[0].retryable);
+        assert_eq!(
+            result.attempts[0].error_code.as_deref(),
+            Some("validation_error")
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_after_beyond_inline_budget_is_not_shortened() {
+        struct Deferred(AtomicU32);
+        #[async_trait]
+        impl NotificationChannel for Deferred {
+            fn id(&self) -> &str {
+                "deferred"
+            }
+            fn display_name(&self) -> &str {
+                "Deferred"
+            }
+            async fn send(&self, _: &NotificationMessage) -> ChannelResult {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ChannelOutcome::failed("http_429", true, Some(
+                    r#"{"notify_http":{"retry_after_seconds":86400,"provider_code":429,"formatting_error":false,"completed_parts":0}}"#.into(),
+                )))
+            }
+        }
+        let channel = Arc::new(Deferred(AtomicU32::new(0)));
+        let registry = ChannelRegistry::default();
+        registry.register(channel.clone());
+        let result = NotifyService::new(registry)
+            .dispatch(
+                &NotificationMessage::new("title", "body"),
+                &SendOptions {
+                    retry: RetryPolicy {
+                        max_attempts: 3,
+                        backoff_seconds: 0,
+                    },
+                    ..Default::default()
+                },
+                Utc::now().naive_utc(),
+            )
+            .await;
+        assert!(!result.delivered);
+        assert_eq!(channel.0.load(Ordering::SeqCst), 1);
+        assert!(result.attempts[0].retryable);
+        assert_eq!(result.attempts[0].attempts, 1);
+        assert_eq!(
+            crate::channels::retry_after_seconds(&ChannelOutcome {
+                success: false,
+                receipt: result.attempts[0].receipt,
+                error_code: result.attempts[0].error_code.clone(),
+                retryable: true,
+                diagnostics: result.attempts[0].diagnostics.clone(),
+                attempts: 1,
+            }),
+            Some(86400)
         );
     }
 
