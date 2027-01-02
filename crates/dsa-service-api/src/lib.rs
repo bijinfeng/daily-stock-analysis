@@ -338,7 +338,23 @@ pub fn fail_closed_auth(state: &ApiState) {
     set_runtime_auth_enabled(state, true);
 }
 
-/// Applies configuration values that affect the in-process API middleware.
+/// Applies selected configuration values that affect the in-process API middleware.
+pub fn apply_system_config_keys(
+    state: &ApiState,
+    values: &std::collections::BTreeMap<String, Value>,
+    keys: &[String],
+) {
+    if keys
+        .iter()
+        .any(|key| key.trim() == "admin_auth_enabled")
+    {
+        if let Some(enabled) = values.get("admin_auth_enabled").and_then(Value::as_bool) {
+            set_runtime_auth_enabled(state, enabled);
+        }
+    }
+}
+
+/// Applies all persisted configuration values during startup.
 pub fn apply_system_config(state: &ApiState, values: &std::collections::BTreeMap<String, Value>) {
     if let Some(enabled) = values.get("admin_auth_enabled").and_then(Value::as_bool) {
         set_runtime_auth_enabled(state, enabled);

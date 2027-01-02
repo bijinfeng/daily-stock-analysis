@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dsa_service_api::{
-    apply_system_config, persist_system_auth_config_tx, validate_system_auth_config, ApiError,
+    apply_system_config_keys, persist_system_auth_config_tx, validate_system_auth_config, ApiError,
     ApiState, AuthMutationLock,
 };
 use dsa_service_config::{
@@ -529,6 +529,7 @@ async fn update_config(
             return Ok(conflict_response(&current));
         }
     }
+    let previous_auth_enabled = values.get("admin_auth_enabled").cloned();
     let (updated, applied_keys) = apply_items(&mut values, &request.items, request.mask_token.as_deref());
     let issues = validate_values(&values);
     if !issues.is_empty() {
@@ -542,7 +543,8 @@ async fn update_config(
         )
             .into_response());
     }
-    let auth_toggle_updated = applied_keys.iter().any(|key| key == "admin_auth_enabled");
+    let auth_toggle_updated = applied_keys.iter().any(|key| key == "admin_auth_enabled")
+        && previous_auth_enabled != values.get("admin_auth_enabled").cloned();
     if auth_toggle_updated {
         validate_system_auth_config(&state, &values, request.current_password.as_deref())?;
     }
@@ -560,9 +562,14 @@ async fn update_config(
         || (runtime_updated && !reload_requested);
     let reloaded = reload_requested && runtime_updated;
     if reloaded {
-        apply_system_config(&state, &values);
-        if let Some(scheduler) = state.extension::<Scheduler>() {
-            scheduler.wake();
+        apply_system_config_keys(&state, &values, &applied_keys);
+        if applied_keys
+            .iter()
+            .any(|key| matches!(key.trim(), "scheduler_enabled" | "scheduler_interval_minutes"))
+        {
+            if let Some(scheduler) = state.extension::<Scheduler>() {
+                scheduler.wake();
+            }
         }
     }
     let next = config_version(&values);
@@ -697,20 +704,25 @@ async fn import_config(
         }
     }
     let imported = parse_env(&request.content);
+    let previous_auth_enabled = values.get("admin_auth_enabled").cloned();
     let mut restart_required = false;
     let mut runtime_updated = false;
-    let mut auth_toggle_updated = false;
+    let mut imported_keys = Vec::new();
     let mut imported_count = 0;
     for (key, value) in imported {
         if is_secret_key(&key) && value.as_str() == Some("***") {
             continue;
         }
-        auth_toggle_updated |= key.trim() == "admin_auth_enabled";
         runtime_updated |= is_runtime_config_key(&key);
         restart_required |= !is_runtime_config_key(&key);
+        imported_keys.push(key.clone());
         values.insert(key, value);
         imported_count += 1;
     }
+    let auth_toggle_updated = imported_keys
+        .iter()
+        .any(|key| key.trim() == "admin_auth_enabled")
+        && previous_auth_enabled != values.get("admin_auth_enabled").cloned();
     let issues = validate_values(&values);
     if !issues.is_empty() {
         return Ok((
@@ -738,9 +750,14 @@ async fn import_config(
     restart_required |= runtime_updated && !reload_requested;
     let reloaded = reload_requested && runtime_updated;
     if reloaded {
-        apply_system_config(&state, &values);
-        if let Some(scheduler) = state.extension::<Scheduler>() {
-            scheduler.wake();
+        apply_system_config_keys(&state, &values, &imported_keys);
+        if imported_keys
+            .iter()
+            .any(|key| matches!(key.trim(), "scheduler_enabled" | "scheduler_interval_minutes"))
+        {
+            if let Some(scheduler) = state.extension::<Scheduler>() {
+                scheduler.wake();
+            }
         }
     }
     Ok(Json(json!({
