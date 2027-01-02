@@ -1,4 +1,6 @@
-import { Scroll, Text, View, resource, signal } from "nsh";
+import { Scroll, Text, View, cleanup, effect, resource, signal } from "nsh";
+import { navigateQuery, routeUrl } from "../router";
+import { decodeScreenerQuery, encodeScreenerQuery, type ScreenerQuery } from "../route-query";
 import { Icon } from "nsh-icon";
 import {
   Bookmark,
@@ -92,7 +94,6 @@ import {
 } from "../components";
 import { fmtAmount, fmtDateTime, fmtPct, fmtPrice } from "../format";
 
-const DEFAULT_MARKET = "cn";
 const MARKET_ITEMS: SelectItem[] = [
   { value: "cn", title: "A 股" },
   { value: "us", title: "美股" },
@@ -563,8 +564,10 @@ function StrategyCatalog(props: {
   market: string;
   onSelect: (name: string) => void;
   onMarket: (market: string) => void;
+  search: string;
+  onSearch: (value: string) => void;
 }) {
-  const query = signal("");
+  const query = () => props.search;
   const market = () => props.market;
   const all = () => strategiesForMarket(props.strategies, market());
   const needle = () => query().trim().toLowerCase();
@@ -608,7 +611,7 @@ function StrategyCatalog(props: {
           </FieldLabel>
           <Input
             value={query()}
-            onChange={({ value }) => query.set(value)}
+            onChange={({ value }) => props.onSearch(value)}
             placeholder="按名称、标签或描述过滤"
             accessibilityLabel="搜索策略"
             cleanable={true}
@@ -668,6 +671,8 @@ function StrategyCatalog(props: {
                     variant="ghost"
                     size="sm"
                     onPress={() => openDetail(item().name)}
+                    expanded={detail() === item().name}
+                    expandable
                     accessibilityLabel={`查看策略 ${item().display_name}`}
                   >
                     <Icon icon={Bookmark} size={14} class="text-current" />
@@ -765,8 +770,9 @@ function CheckResultPanel(props: { result: ScreeningCheckResult; onUseSample: ()
         </View>
         <Text class="text-xs text-muted-foreground">来源：{snapshotSourceLabel(result().provenance)}</Text>
       </View>
-      <View class="overflow-hidden rounded-(--radius-md) border border-border bg-card">
-        <Table size="sm" accessibilityLabel="硬过滤检查明细">
+      <View class="min-w-0 overflow-hidden rounded-(--radius-md) border border-border bg-card">
+        <Scroll horizontal class="w-full" role="region" accessibilityLabel="硬过滤横向滚动">
+        <Table class="min-w-[748px]" size="sm" accessibilityLabel="硬过滤检查明细">
           <TableHeader>
             <TableRow>
               <TableHead class="w-[168px] flex-none px-3">条件</TableHead>
@@ -783,6 +789,7 @@ function CheckResultPanel(props: { result: ScreeningCheckResult; onUseSample: ()
             </Each>
           </TableBody>
         </Table>
+        </Scroll>
       </View>
       <If when={result().checks.length === 0}>
         <EmptyState
@@ -811,7 +818,7 @@ function HardFilterTab(props: {
   const items = () => strategiesForMarket(props.strategies, props.market).map((item) => ({ value: item.name, title: item.display_name }));
 
   const runCheck = async () => {
-    if (checking()) return;
+    if (checking() || !items().some(item => item.value === props.selected)) return;
     const parsed = parseRowsInput(props.snapshotText);
     if (parsed.error) {
       error.set(parsed.error);
@@ -898,7 +905,7 @@ function HardFilterTab(props: {
           <FieldError>{error()}</FieldError>
         </If>
         <View class="flex-row flex-wrap items-center gap-2">
-          <Button onPress={runCheck} loading={checking()} accessibilityLabel="检查硬过滤条件">
+          <Button onPress={runCheck} loading={checking()} disabled={!props.selected} accessibilityLabel="检查硬过滤条件">
             <Icon icon={Search} size={16} class="text-current" />
             <Text class="text-sm text-current">检查硬过滤</Text>
           </Button>
@@ -976,6 +983,8 @@ function PickRow(props: { pick: ScreeningPick; expanded: boolean; onToggle: () =
           variant="ghost"
           size="xs"
           onPress={props.onToggle}
+          expanded={props.expanded}
+          expandable
           accessibilityLabel={`${props.expanded ? "收起" : "展开"} ${pick().code} 选股依据`}
         >
           <Text class="text-xs text-current">{props.expanded ? "收起" : "依据"}</Text>
@@ -1111,17 +1120,32 @@ function RunTab(props: {
   onUseSample: () => void;
   onMarket: (market: string) => void;
   onSelect: (name: string) => void;
-  onResult: (result: ScreeningResult) => void;
+  runId: string;
+  result: ScreeningResult | null;
+  onResult: (result: ScreeningResult | null) => void;
   onHistoryRefresh: () => void;
 }) {
   const running = signal(false);
   const error = signal("");
-  const result = signal<ScreeningResult | null>(null);
+  const localResult = () => props.result?.run_id === props.runId ? props.result : null;
+  const stored = resource(
+    () => props.runId && !localResult() ? props.runId : null,
+    async (runId, { signal: abort }) => runId ? fetchScreeningRun(runId, abort) : null,
+  );
+  // Resource data may be retained during a key change. Never show A under B's
+  // address, nor relabel a stored result with the current form configuration.
+  const storedRun = () => stored()?.run_id === props.runId && !stored.error() ? stored() : null;
+  const result = () => localResult() ?? storedRun()?.result ?? null;
   const expanded = signal<string | null>(null);
   const items = () => strategiesForMarket(props.strategies, props.market).map((item) => ({ value: item.name, title: item.display_name }));
+  // An explicit POST may finish after Back/Forward or leaving the page. Its
+  // persisted run still exists, but must not overwrite the newer view intent.
+  let runIntent = 0;
+  effect(() => { routeUrl(); runIntent += 1; });
+  cleanup(() => { runIntent += 1; });
 
   const run = async () => {
-    if (running()) return;
+    if (running() || !items().some(item => item.value === props.selected)) return;
     const parsed = parseRowsInput(props.rowsText);
     if (parsed.error) {
       error.set(parsed.error);
@@ -1129,6 +1153,7 @@ function RunTab(props: {
     }
     error.set("");
     running.set(true);
+    const intent = runIntent;
     try {
       const response = await runScreening({
         strategy: props.selected,
@@ -1138,12 +1163,13 @@ function RunTab(props: {
         risk_enabled: props.riskEnabled,
         portfolio_diversity_enabled: props.portfolioEnabled,
       });
-      result.set(response);
-      props.onResult(response);
       props.onHistoryRefresh();
+      if (intent !== runIntent) return;
+      props.onResult(response);
       toast(`选股完成：${response.picks.length} 个候选`, { kind: "success" });
     } catch (err) {
-      result.set(null);
+      if (intent !== runIntent) return;
+      props.onResult(null);
       error.set(errorMessage(err));
     } finally {
       running.set(false);
@@ -1250,7 +1276,7 @@ function RunTab(props: {
         </If>
 
         <View class="flex-row flex-wrap items-center gap-2">
-          <Button onPress={run} loading={running()} accessibilityLabel="运行选股">
+          <Button onPress={run} loading={running()} disabled={!props.selected} accessibilityLabel="运行选股">
             <Icon icon={Play} size={16} class="text-current" />
             <Text class="text-sm text-current">运行选股</Text>
           </Button>
@@ -1280,7 +1306,23 @@ function RunTab(props: {
           </View>
         </If>
       </If>
-      <If when={!result() && !error()}>
+      <If when={props.runId && !localResult()}>
+        <If when={stored.error()}>
+          <If when={isServiceUnavailable(stored.error())}>
+            <DisabledAlert title="选股历史不可用" onRetry={() => stored.refetch()} />
+          </If>
+          <If when={!isServiceUnavailable(stored.error())}>
+            <ErrorAlert title="无法加载运行详情" error={stored.error()} onRetry={() => stored.refetch()} />
+          </If>
+        </If>
+        <If when={stored.loading() && !storedRun()}>
+          <LoadingCard rows={3} label="正在加载运行详情" />
+        </If>
+        <If when={storedRun() && !storedRun()!.result}>
+          <EmptyState icon={CircleAlert} title="该运行没有保存结果" description="数据库中的结果字段为空或无法解析。" />
+        </If>
+      </If>
+      <If when={!props.runId && !result() && !error()}>
         <EmptyState
           icon={ChartColumn}
           title="尚未运行选股"
@@ -1801,29 +1843,67 @@ function SavedViewsPanel(props: {
 // ---------------------------------------------------------------------------
 
 export function ScreenerPage() {
-  const tab = signal("strategies");
-  const market = signal(DEFAULT_MARKET);
-  const selectedStrategy = signal("");
-  const selectedRunId = signal("");
+  const applied = signal(decodeScreenerQuery(routeUrl()));
+  const tab = () => applied().tab;
+  const market = () => applied().market;
+  const selectedRunId = () => applied().run_id;
+  const maxResults = () => applied().max_results;
+  const riskEnabled = () => applied().risk_enabled;
+  const portfolioEnabled = () => applied().portfolio_enabled;
+  const hotspotProvider = () => applied().hotspot_provider;
+  const hotspotTop = () => applied().hotspot_top;
   const historyTick = signal(0);
+  // Snapshots and mutation/action drafts deliberately remain local.
   const snapshotText = signal(JSON.stringify(SAMPLE_SNAPSHOT, null, 2));
   const rowsText = signal(JSON.stringify(SAMPLE_ROWS, null, 2));
-  const maxResults = signal<number | null>(null);
-  const riskEnabled = signal(true);
-  const portfolioEnabled = signal(true);
   const lastResult = signal<ScreeningResult | null>(null);
-  const hotspotProviderInput = signal("");
-  const hotspotProvider = signal("");
-  const hotspotTop = signal<number | null>(10);
+  const hotspotProviderInput = signal(hotspotProvider());
   const hotspotTick = signal(0);
   const statusOpen = signal<string[]>([]);
   let hotspotTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelHotspot = () => {
+    if (hotspotTimer !== undefined) clearTimeout(hotspotTimer);
+    hotspotTimer = undefined;
+  };
+  cleanup(cancelHotspot);
+  let locallyAppliedQuery: string | undefined;
+  const queryText = (address: string) => address.split("#", 1)[0].split("?")[1] ?? "";
+  effect(() => {
+    const address = routeUrl();
+    const next = decodeScreenerQuery(address);
+    const localApply = locallyAppliedQuery !== undefined && queryText(address) === locallyAppliedQuery;
+    locallyAppliedQuery = undefined;
+    // Local configuration changes must not leak or erase a pending provider
+    // draft. Browser/host history always wins and cancels its stale timer.
+    if (!localApply || hotspotTimer === undefined) {
+      cancelHotspot();
+      hotspotProviderInput.set(next.hotspot_provider);
+    }
+    if (!localApply) lastResult.set(null);
+    applied.set(next);
+  });
+  const applyQuery = (next: ScreenerQuery) => {
+    if (next.run_id !== applied().run_id) lastResult.set(null);
+    const available = strategiesForMarket(strategies(), next.market);
+    const strategy = next.strategy && !available.some(item => item.name === next.strategy)
+      ? defaultStrategy(available, next.market) : next.strategy;
+    const query = encodeScreenerQuery({ ...next, strategy });
+    locallyAppliedQuery = query !== queryText(routeUrl()) ? query : undefined;
+    navigateQuery(query);
+  };
+  const configure = (patch: Partial<ScreenerQuery>) => {
+    lastResult.set(null);
+    applyQuery({ ...applied(), ...patch, run_id: "" });
+  };
+  const commitHotspot = () => {
+    cancelHotspot();
+    applyQuery({ ...applied(), hotspot_provider: hotspotProviderInput().trim() });
+    hotspotTick.set(hotspotTick() + 1);
+  };
   const onHotspotProviderInput = (value: string) => {
     hotspotProviderInput.set(value);
-    if (hotspotTimer) clearTimeout(hotspotTimer);
-    hotspotTimer = setTimeout(() => {
-      hotspotProvider.set(hotspotProviderInput().trim());
-    }, 350);
+    cancelHotspot();
+    hotspotTimer = setTimeout(commitHotspot, 350);
   };
 
   const catalog = resource(async ({ signal: abort }) => fetchScreeningStrategies(abort));
@@ -1840,29 +1920,30 @@ export function ScreenerPage() {
       ),
   );
   const savedViews = resource(async ({ signal: abort }) => fetchScreeningViews(abort));
-  const history = resource(
-    () => `${historyTick()}|${selectedStrategy()}|${market()}`,
-    async (_key, { signal: abort }) => fetchScreeningHistory({ limit: 20 }, abort),
-  );
+  // The history API supports a fixed limit, not strategy/market/date filters.
+  const history = resource(historyTick, async (_key, { signal: abort }) => fetchScreeningHistory({ limit: 20 }, abort));
 
   const strategies = (): ScreeningStrategyInfo[] => catalog()?.strategies ?? [];
   const runs = (): ScreeningRunSummary[] => history()?.runs ?? [];
   const views = (): ScreeningSavedView[] => savedViews()?.views ?? [];
-  /** Effective strategy: the explicit pick, or the market's built-in default. */
-  const activeStrategy = (): string => selectedStrategy() || defaultStrategy(strategies(), market());
-
-  /** Changing markets can invalidate the selected strategy's scope. */
-  const changeMarket = (next: string) => {
-    market.set(next);
-    const available = strategiesForMarket(strategies(), next);
-    if (!available.some((item) => item.name === activeStrategy())) {
-      selectedStrategy.set("");
-    }
-    selectedRunId.set("");
-    lastResult.set(null);
+  /** Membership and scope are checked even on direct links and catalogue refresh. */
+  const activeStrategy = (): string => {
+    const available = strategiesForMarket(strategies(), market());
+    return available.some(item => item.name === applied().strategy)
+      ? applied().strategy : defaultStrategy(available, market());
   };
 
-  const selectStrategy = (name: string) => selectedStrategy.set(name);
+  const changeMarket = (next: string) => {
+    if (!MARKET_ITEMS.some(item => item.value === next)) return;
+    const available = strategiesForMarket(strategies(), next);
+    const strategy = available.some(item => item.name === activeStrategy())
+      ? activeStrategy() : defaultStrategy(available, next);
+    configure({ market: next, strategy });
+  };
+
+  const selectStrategy = (name: string) => {
+    if (strategiesForMarket(strategies(), market()).some(item => item.name === name)) configure({ strategy: name });
+  };
 
   const refreshHistory = () => historyTick.set(historyTick() + 1);
 
@@ -1882,23 +1963,16 @@ export function ScreenerPage() {
   };
 
   const loadSavedView = (view: ScreeningSavedView) => {
-    const nextMarket = view.market || market();
-    if (view.market) market.set(view.market);
+    const nextMarket = MARKET_ITEMS.some(item => item.value === view.market) ? view.market : market();
     const available = strategiesForMarket(strategies(), nextMarket);
-    if (view.strategy && available.some((item) => item.name === view.strategy)) {
-      selectedStrategy.set(view.strategy);
-    } else {
-      selectedStrategy.set("");
-    }
+    const strategy = available.some(item => item.name === view.strategy) ? view.strategy : defaultStrategy(available, nextMarket);
     const params = view.params ?? {};
-    if (typeof params.max_results === "number") maxResults.set(params.max_results);
-    if (typeof params.risk_enabled === "boolean") riskEnabled.set(params.risk_enabled);
-    if (typeof params.portfolio_diversity_enabled === "boolean") {
-      portfolioEnabled.set(params.portfolio_diversity_enabled);
-    }
-    selectedRunId.set("");
-    lastResult.set(null);
-    tab.set("run");
+    configure({
+      tab: "run", market: nextMarket, strategy,
+      max_results: typeof params.max_results === "number" ? params.max_results : null,
+      risk_enabled: typeof params.risk_enabled === "boolean" ? params.risk_enabled : true,
+      portfolio_enabled: typeof params.portfolio_diversity_enabled === "boolean" ? params.portfolio_diversity_enabled : true,
+    });
     toast(`已载入视图：${view.name}`, { kind: "success", description: "已恢复策略与参数，请重新运行选股" });
   };
 
@@ -1924,21 +1998,23 @@ export function ScreenerPage() {
 
   return (
     <Scroll class="flex-1 min-h-0" contentClass="gap-4 p-4 md:p-6">
-      <PageHeader
-        title="智能选股"
-        description="按策略包对行情+基本面快照做硬过滤、因子评分、风险与组合约束，并保存每次运行。"
-        action={
-          <Button
-            variant="outline"
-            onPress={refreshAll}
-            loading={catalog.state() === "pending" || catalog.state() === "refreshing"}
-            accessibilityLabel="刷新选股数据"
-          >
-            <Icon icon={RefreshCw} size={16} class="text-current" />
-            <Text class="text-sm text-current">刷新</Text>
-          </Button>
-        }
-      />
+      <View class="min-w-0 gap-1">
+        <PageHeader
+          title="智能选股"
+          action={
+            <Button
+              variant="outline"
+              onPress={refreshAll}
+              loading={catalog.state() === "pending" || catalog.state() === "refreshing"}
+              accessibilityLabel="刷新选股数据"
+            >
+              <Icon icon={RefreshCw} size={16} class="text-current" />
+              <Text class="text-sm text-current">刷新</Text>
+            </Button>
+          }
+        />
+        <Text class="w-full text-sm text-muted-foreground">按策略包对行情+基本面快照做硬过滤、因子评分、风险与组合约束，并保存每次运行。</Text>
+      </View>
 
       <If when={catalog.error()}>
         <If when={isServiceUnavailable(catalog.error())}>
@@ -1970,13 +2046,13 @@ export function ScreenerPage() {
           strategyLabel={(name) => strategyName(strategies(), name)}
         />
 
-        <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
+        <Tabs value={tab()} onChange={({ value }) => applyQuery({ ...applied(), tab: value })} class="min-h-0 min-w-0">
           <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border">
             <TabsList variant="line" size="sm" accessibilityLabel="智能选股视图">
               <TabsTrigger value="strategies" selected={tab() === "strategies"}>策略库</TabsTrigger>
               <TabsTrigger value="check" selected={tab() === "check"}>硬过滤检查</TabsTrigger>
               <TabsTrigger value="run" selected={tab() === "run"}>运行选股</TabsTrigger>
-              <TabsTrigger value="history" selected={tab() === "history"}>
+              <TabsTrigger value="history" selected={tab() === "history"} accessibilityLabel="历史记录">
                 <Text class="text-xs">历史记录</Text>
                 <If when={history()}>
                   <Badge variant="secondary">{runs().length}</Badge>
@@ -1999,6 +2075,8 @@ export function ScreenerPage() {
               market={market()}
               onSelect={selectStrategy}
               onMarket={changeMarket}
+              search={applied().search}
+              onSearch={(search) => applyQuery({ ...applied(), search })}
             />
           </TabsContent>
 
@@ -2025,15 +2103,17 @@ export function ScreenerPage() {
               riskEnabled={riskEnabled()}
               portfolioEnabled={portfolioEnabled()}
               onRows={rowsText.set}
-              onMaxResults={maxResults.set}
-              onRisk={riskEnabled.set}
-              onPortfolio={portfolioEnabled.set}
+              onMaxResults={(max_results) => configure({ max_results })}
+              onRisk={(risk_enabled) => configure({ risk_enabled })}
+              onPortfolio={(portfolio_enabled) => configure({ portfolio_enabled })}
               onUseSample={() => rowsText.set(JSON.stringify(SAMPLE_ROWS, null, 2))}
               onMarket={changeMarket}
               onSelect={selectStrategy}
+              runId={selectedRunId()}
+              result={lastResult()}
               onResult={(result) => {
+                applyQuery({ ...applied(), run_id: result?.run_id ?? "" });
                 lastResult.set(result);
-                selectedRunId.set(result.run_id);
               }}
               onHistoryRefresh={refreshHistory}
             />
@@ -2092,11 +2172,7 @@ export function ScreenerPage() {
               <Input
                 value={hotspotProviderInput()}
                 onChange={({ value }) => onHotspotProviderInput(value)}
-                onSubmit={() => {
-                  if (hotspotTimer) clearTimeout(hotspotTimer);
-                  hotspotProvider.set(hotspotProviderInput().trim());
-                  hotspotTick.set(hotspotTick() + 1);
-                }}
+                onSubmit={commitHotspot}
                 placeholder="例如 eastmoney"
                 accessibilityLabel="热点来源"
               />
@@ -2105,7 +2181,7 @@ export function ScreenerPage() {
               <FieldLabel><Text>热点数量</Text></FieldLabel>
               <NumberInput
                 value={hotspotTop()}
-                onChange={({ value }) => hotspotTop.set(value)}
+                onChange={({ value }) => applyQuery({ ...applied(), hotspot_top: value ?? 10 })}
                 min={1}
                 max={50}
                 accessibilityLabel="热点数量"
@@ -2171,7 +2247,7 @@ export function ScreenerPage() {
               loading={history.loading()}
               error={history.error()}
               selectedRunId={selectedRunId()}
-              onSelect={(runId) => selectedRunId.set(runId)}
+              onSelect={(runId) => applyQuery({ ...applied(), run_id: runId })}
               onRefresh={refreshHistory}
               strategies={strategies()}
             />

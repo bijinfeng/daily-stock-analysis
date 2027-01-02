@@ -80,3 +80,94 @@ export function encodeBacktestQuery(values: BacktestQuery): string {
   const clean = backtest({ ...values, window: values.window === null ? "" : String(values.window) });
   return encode({ tab: clean.tab === "evaluation" ? "evaluation" : "", code: clean.code, window: clean.window === null ? "" : String(clean.window), from: clean.from, to: clean.to });
 }
+
+export interface HoldingsQuery {
+  tab: string;
+  account_id: number | null;
+  cost_method: string;
+  as_of: string;
+  page: number;
+}
+
+function positiveInteger(value: string | undefined, max = Number.MAX_SAFE_INTEGER): number | null {
+  if (!value) return null;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 && number <= max && String(number) === value ? number : null;
+}
+function holdings(values: Record<string, string>): HoldingsQuery {
+  return {
+    tab: choice(values.tab, ["positions", "trades", "import"]) || "positions",
+    account_id: positiveInteger(values.account_id),
+    cost_method: choice(values.cost_method, ["fifo", "avg"]) || "fifo",
+    as_of: validFilterDate(values.as_of ?? "") ? values.as_of : "",
+    page: positiveInteger(values.page) ?? 1,
+  };
+}
+export function decodeHoldingsQuery(address: string): HoldingsQuery { return holdings(fields(address)); }
+export function encodeHoldingsQuery(values: HoldingsQuery): string {
+  const clean = holdings({ tab: values.tab, account_id: String(values.account_id ?? ""), cost_method: values.cost_method, as_of: values.as_of, page: String(values.page) });
+  return encode({
+    tab: clean.tab === "positions" ? "" : clean.tab,
+    account_id: clean.account_id === null ? "" : String(clean.account_id),
+    cost_method: clean.cost_method === "fifo" ? "" : clean.cost_method,
+    as_of: clean.as_of,
+    page: clean.page === 1 ? "" : String(clean.page),
+  });
+}
+
+export interface ScreenerQuery {
+  tab: string;
+  market: string;
+  strategy: string;
+  run_id: string;
+  max_results: number | null;
+  risk_enabled: boolean;
+  portfolio_enabled: boolean;
+  hotspot_provider: string;
+  hotspot_top: number;
+  search: string;
+}
+function safeIdentifier(value: string | undefined, max: number): string {
+  return value && value.length <= max && !/[^A-Za-z0-9._:-]/.test(value) ? value : "";
+}
+function screenerSearch(value: string | undefined): string {
+  const search = value ?? "";
+  // Search is text, not an identifier. Keep spaces and punctuation intact;
+  // URI encoding contains delimiters. Reject controls and unpaired UTF-16
+  // surrogates explicitly (the Unicode flag leaves valid pairs intact).
+  return search.length <= 100 && !/[\p{Cc}\uD800-\uDFFF]/u.test(search) ? search : "";
+}
+function screener(values: Record<string, string>): ScreenerQuery {
+  return {
+    tab: choice(values.tab, ["strategies", "check", "run", "history"]) || "strategies",
+    market: choice(values.market, ["cn", "us"]) || "cn",
+    strategy: safeIdentifier(values.strategy, 128),
+    run_id: safeIdentifier(values.run_id, 128),
+    max_results: positiveInteger(values.max_results, 50),
+    risk_enabled: values.risk_enabled !== "false",
+    portfolio_enabled: values.portfolio_enabled !== "false",
+    hotspot_provider: safeIdentifier(values.hotspot_provider, 64),
+    hotspot_top: positiveInteger(values.hotspot_top, 50) ?? 10,
+    search: screenerSearch(values.search),
+  };
+}
+export function decodeScreenerQuery(address: string): ScreenerQuery { return screener(fields(address)); }
+export function encodeScreenerQuery(values: ScreenerQuery): string {
+  const clean = screener({
+    tab: values.tab, market: values.market, strategy: values.strategy, run_id: values.run_id,
+    max_results: String(values.max_results ?? ""),
+    risk_enabled: values.risk_enabled === false ? "false" : "true",
+    portfolio_enabled: values.portfolio_enabled === false ? "false" : "true",
+    hotspot_provider: values.hotspot_provider, hotspot_top: String(values.hotspot_top), search: values.search,
+  });
+  return encode({
+    tab: clean.tab === "strategies" ? "" : clean.tab,
+    market: clean.market === "cn" ? "" : clean.market,
+    strategy: clean.strategy, run_id: clean.run_id,
+    max_results: clean.max_results === null ? "" : String(clean.max_results),
+    risk_enabled: clean.risk_enabled ? "" : "false",
+    portfolio_enabled: clean.portfolio_enabled ? "" : "false",
+    hotspot_provider: clean.hotspot_provider,
+    hotspot_top: clean.hotspot_top === 10 ? "" : String(clean.hotspot_top), search: clean.search,
+  });
+}
