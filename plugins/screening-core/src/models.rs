@@ -504,6 +504,12 @@ pub struct Strategy {
     pub display_name: String,
     pub description: String,
     pub version: String,
+    /// SHA-256 of the canonical parsed definition before service revision assignment.
+    #[serde(default)]
+    pub checksum: String,
+    /// YAML-declared version, distinct from a custom service-controlled revision.
+    #[serde(default)]
+    pub declared_version: Option<String>,
     pub category: String,
     pub tags: Vec<String>,
     pub analysis_skills: Vec<String>,
@@ -517,6 +523,12 @@ pub struct StrategyInfo {
     pub display_name: String,
     pub description: String,
     pub version: String,
+    /// SHA-256 of the canonical parsed definition before service revision assignment.
+    #[serde(default)]
+    pub checksum: String,
+    /// YAML-declared version, distinct from a custom service-controlled revision.
+    #[serde(default)]
+    pub declared_version: Option<String>,
     pub category: String,
     pub tags: Vec<String>,
     pub market_scope: Vec<String>,
@@ -662,6 +674,11 @@ pub struct ScreenResult {
     pub strategy: String,
     pub market: String,
     pub strategy_version: String,
+    #[serde(default)]
+    pub strategy_checksum: String,
+    /// The exact resolved definition executed by this run, never a catalog lookup.
+    #[serde(default)]
+    pub strategy_definition: Option<Strategy>,
     pub strategy_category: String,
     pub analysis_skills: Vec<String>,
     pub effective_factor_weights: Vec<(String, f64)>,
