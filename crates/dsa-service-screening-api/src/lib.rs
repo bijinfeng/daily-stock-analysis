@@ -1,10 +1,12 @@
 //! Screening API adapter over `screening-core`.
 //!
 //! Read paths (strategies, hard-filter check, history) need no market data.
-//! `POST /api/v1/screening/screen` evaluates caller-supplied snapshot rows so
-//! the pipeline stays deterministic until a snapshot provider port is wired.
+//! Screening accepts caller-supplied snapshot rows. Required daily features
+//! come from supplied observations or a host-injected adapter; full hard
+//! conditions are rechecked before either write path persists candidates.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -18,12 +20,56 @@ use dsa_service_config::{
     load_watchlist, save_watchlist, validate_watchlist_code, watchlist_match_key,
 };
 use rusqlite::OptionalExtension;
+use screening_core::daily::{DEFAULT_DAILY_CANDIDATE_LIMIT, DailyFeatureProvider};
 use screening_core::filter::check_hard_filters;
-use screening_core::models::{filters_for_market, Pick};
+use screening_core::models::{Pick, filters_for_market};
 use screening_core::strategy::{default_strategy_for_market, load_builtin_strategies};
 use screening_core::{SavedViewInput, ScreenRequest, ScreeningError, ScreeningService};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+
+/// Host-injected daily-feature adapter. This slice deliberately has no default
+/// live-market provider. Missing required features without an adapter fail closed.
+#[derive(Clone)]
+pub struct DailyEnrichment {
+    pub provider: Arc<dyn DailyFeatureProvider>,
+    pub max_candidates: usize,
+    pub timeout: Duration,
+}
+
+impl DailyEnrichment {
+    pub fn new(provider: Arc<dyn DailyFeatureProvider>) -> Self {
+        Self {
+            provider,
+            max_candidates: DEFAULT_DAILY_CANDIDATE_LIMIT,
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Shared by both write paths: no persistence or completed task can precede
+/// enrichment, its deadline, and the full hard-filter recheck.
+async fn evaluate_screen(
+    state: &ApiState,
+    service: &ScreeningService,
+    request: &ScreenRequest,
+) -> Result<screening_core::models::ScreenResult, ApiError> {
+    let adapter = state.extension::<DailyEnrichment>();
+    let provider = adapter.as_ref().map(|adapter| adapter.provider.as_ref());
+    let limit = adapter
+        .as_ref()
+        .map_or(DEFAULT_DAILY_CANDIDATE_LIMIT, |adapter| {
+            adapter.max_candidates
+        });
+    let timeout = adapter
+        .as_ref()
+        .map_or(Duration::from_secs(10), |adapter| adapter.timeout)
+        .min(Duration::from_secs(30));
+    tokio::time::timeout(timeout, service.screen_with_daily(request, provider, limit))
+        .await
+        .map_err(|_| ApiError::service_unavailable("required daily enrichment timed out"))?
+        .map_err(map_error)
+}
 
 fn service(state: &ApiState) -> Result<ScreeningService, ApiError> {
     let registered = state
@@ -52,6 +98,7 @@ fn map_error(error: ScreeningError) -> ApiError {
             ApiError::not_found_code("screening_not_found", message)
         }
         ScreeningError::Conflict(message) => ApiError::conflict(message),
+        ScreeningError::DailyEnrichment(message) => ApiError::service_unavailable(message),
         ScreeningError::Storage(message) => ApiError::internal_error(message),
     }
 }
@@ -185,7 +232,7 @@ async fn screen(
         risk_enabled: body.risk_enabled.unwrap_or(true),
         portfolio_diversity_enabled: body.portfolio_diversity_enabled.unwrap_or(true),
     };
-    let result = service.screen(&request).map_err(map_error)?;
+    let result = evaluate_screen(&state, &service, &request).await?;
     let run_id = screening_core::persist_run(&service, &result).map_err(map_error)?;
     let mut result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
     if let Some(object) = result_value.as_object_mut() {
@@ -567,7 +614,7 @@ async fn start_screen_task(
         risk_enabled: true,
         portfolio_diversity_enabled: true,
     };
-    let result = service.screen(&request).map_err(map_error)?;
+    let result = evaluate_screen(&state, &service, &request).await?;
     let run_id = screening_core::persist_run(&service, &result).map_err(map_error)?;
     let mut result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
     if let Some(object) = result_value.as_object_mut() {
@@ -1127,6 +1174,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(source_history["runs_analyzed"].as_u64().unwrap() >= 1);
     }
+
+    mod daily_tests;
 
     #[tokio::test]
     async fn saved_views_roundtrip_and_validation() {

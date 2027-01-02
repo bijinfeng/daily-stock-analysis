@@ -686,7 +686,7 @@ fn required_snapshot_fields(filters: &HardFilterConfig) -> Vec<String> {
     deduped
 }
 
-fn required_daily_fields(filters: &HardFilterConfig) -> Vec<String> {
+pub(crate) fn required_daily_fields(filters: &HardFilterConfig) -> Vec<String> {
     let mut fields = Vec::new();
     let checks: [(&str, bool); 15] = [
         (
