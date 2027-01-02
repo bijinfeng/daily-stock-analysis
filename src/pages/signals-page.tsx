@@ -1,4 +1,6 @@
-import { Scroll, Text, View, resource, signal } from "nsh";
+import { Scroll, Text, View, effect, cleanup, resource, signal } from "nsh";
+import { navigateQuery, routeUrl } from "../router";
+import { decodeSignalsQuery, encodeSignalsQuery, type SignalsQuery } from "../route-query";
 import { Icon } from "nsh-icon";
 import {
   Activity,
@@ -242,7 +244,7 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
             手动写入一条决策信号，带 * 的为必填项。
           </DialogDescription>
         </DialogHeader>
-        <View class="gap-3 py-2">
+        <Scroll class="min-h-0 flex-auto" contentClass="gap-3 py-2" accessibilityLabel="新建信号表单">
           <View class="flex-row flex-wrap gap-3">
             <Field class="min-w-[130px] flex-1">
               <FieldLabel><Text>市场</Text></FieldLabel>
@@ -348,7 +350,7 @@ function CreateSignalDialog(props: { onClose: () => void; onCreated: () => void 
           <If when={errorOf("form")().length > 0}>
             <FieldError>{errorOf("form")()}</FieldError>
           </If>
-        </View>
+        </Scroll>
         <DialogFooter>
           <Button variant="outline" onPress={props.onClose} accessibilityLabel="取消新建信号">
             <Text class="text-sm text-current">取消</Text>
@@ -381,6 +383,11 @@ const PHASE_LABEL: Record<string, string> = {
   non_trading: "非交易日",
   unknown: "未知",
 };
+
+const PHASE_ITEMS: SelectItem[] = [
+  { value: "", title: "全部时段" },
+  ...Object.entries(PHASE_LABEL).map(([value, title]) => ({ value, title })),
+];
 
 const PROFILE_LABEL: Record<string, string> = {
   conservative: "稳健",
@@ -1121,27 +1128,56 @@ function TextBlock(props: { label: string; value: string | null | undefined }) {
 export function SignalsPage() {
   const refreshTick = signal(0);
   const page = signal(1);
-  const market = signal("");
-  const action = signal("");
-  const status = signal("");
-  const sourceType = signal("");
-  const stockCodeInput = signal("");
-  const stockCodeQuery = signal("");
+  const applied = signal(decodeSignalsQuery(routeUrl()));
+  const market = () => applied().market;
+  const action = () => applied().action;
+  const status = () => applied().status;
+  const sourceType = () => applied().source_type;
+  const sourceReportId = () => applied().source_report_id;
+  const marketPhase = () => applied().market_phase;
+  const stockCodeQuery = () => applied().stock_code;
+  const stockCodeInput = signal(stockCodeQuery());
   const selected = signal<DecisionSignal | null>(null);
   const createOpen = signal(false);
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelDebounce = () => { if (debounceTimer) clearTimeout(debounceTimer); debounceTimer = undefined; };
+  cleanup(cancelDebounce);
+  let locallyAppliedQuery: string | undefined;
+  const queryText = (address: string) => address.split("#", 1)[0].split("?")[1] ?? "";
+  effect(() => {
+    const address = routeUrl();
+    const next = decodeSignalsQuery(address);
+    // A select applies immediately without discarding a code edit still waiting
+    // for its existing debounce. History/host navigation must replace that draft.
+    const localApply = locallyAppliedQuery !== undefined && queryText(address) === locallyAppliedQuery;
+    locallyAppliedQuery = undefined;
+    if (!localApply || debounceTimer === undefined) {
+      cancelDebounce();
+      stockCodeInput.set(next.stock_code);
+    }
+    applied.set(next);
+    page.set(1);
+    selected.set(null);
+  });
+  const applyQuery = (next: SignalsQuery) => {
+    const query = encodeSignalsQuery(next);
+    locallyAppliedQuery = query !== queryText(routeUrl()) ? query : undefined;
+    navigateQuery(query);
+  };
 
   const query = () => ({
     market: market() || undefined,
     action: action() || undefined,
     status: status() || undefined,
     source_type: sourceType() || undefined,
+    source_report_id: sourceReportId() ? Number(sourceReportId()) : undefined,
+    market_phase: marketPhase() || undefined,
     stock_code: stockCodeQuery() || undefined,
   });
 
   const signals = resource(
     () =>
-      `${page()}|${market()}|${action()}|${status()}|${sourceType()}|${stockCodeQuery()}|${refreshTick()}`,
+      `${page()}|${encodeSignalsQuery(applied())}|${refreshTick()}`,
     async (_key, { signal: abort }) =>
       fetchDecisionSignals({ ...query(), page: page(), page_size: PAGE_SIZE }, abort),
   );
@@ -1159,24 +1195,20 @@ export function SignalsPage() {
     return value === null ? "—" : `${value.toFixed(2)}%`;
   };
 
-  const applyFilter = (setter: (value: string) => void) => (value: string | null) => {
-    setter(value ?? "");
-    page.set(1);
+  const applyFilter = (key: keyof SignalsQuery) => (value: string | null) => {
+    applyQuery({ ...applied(), [key]: value ?? "" });
+  };
+
+  const commitStockCode = () => {
+    cancelDebounce();
+    applyQuery({ ...applied(), stock_code: stockCodeInput().trim() });
+    refreshTick.set(refreshTick() + 1);
   };
 
   const onStockCodeInput = (value: string) => {
     stockCodeInput.set(value);
-    page.set(1);
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
-      stockCodeQuery.set(stockCodeInput().trim());
-    }, 350);
-  };
-
-  const commitStockCode = () => {
-    if (debounceTimer) clearTimeout(debounceTimer);
-    stockCodeQuery.set(stockCodeInput().trim());
-    refreshTick.set(refreshTick() + 1);
+    cancelDebounce();
+    debounceTimer = setTimeout(commitStockCode, 350);
   };
 
   const filterCount = () => {
@@ -1185,19 +1217,15 @@ export function SignalsPage() {
     if (action()) count += 1;
     if (status()) count += 1;
     if (sourceType()) count += 1;
+    if (sourceReportId()) count += 1;
+    if (marketPhase()) count += 1;
     if (stockCodeQuery()) count += 1;
     return count;
   };
 
   const resetFilters = () => {
-    if (debounceTimer) clearTimeout(debounceTimer);
-    market.set("");
-    action.set("");
-    status.set("");
-    sourceType.set("");
-    stockCodeInput.set("");
-    stockCodeQuery.set("");
-    page.set(1);
+    cancelDebounce();
+    applyQuery(decodeSignalsQuery(""));
   };
 
   const refresh = () => refreshTick.set(refreshTick() + 1);
@@ -1275,7 +1303,7 @@ export function SignalsPage() {
           <Select
             items={MARKET_ITEMS}
             value={market()}
-            onChange={({ value }) => applyFilter(market)(value)}
+            onChange={({ value }) => applyFilter("market")(value)}
             accessibilityLabel="按市场筛选"
           />
         </Field>
@@ -1284,7 +1312,7 @@ export function SignalsPage() {
           <Select
             items={ACTION_ITEMS}
             value={action()}
-            onChange={({ value }) => applyFilter(action)(value)}
+            onChange={({ value }) => applyFilter("action")(value)}
             accessibilityLabel="按操作筛选"
           />
         </Field>
@@ -1293,7 +1321,7 @@ export function SignalsPage() {
           <Select
             items={STATUS_ITEMS}
             value={status()}
-            onChange={({ value }) => applyFilter(status)(value)}
+            onChange={({ value }) => applyFilter("status")(value)}
             accessibilityLabel="按状态筛选"
           />
         </Field>
@@ -1302,8 +1330,17 @@ export function SignalsPage() {
           <Select
             items={SOURCE_ITEMS}
             value={sourceType()}
-            onChange={({ value }) => applyFilter(sourceType)(value)}
+            onChange={({ value }) => applyFilter("source_type")(value)}
             accessibilityLabel="按来源筛选"
+          />
+        </Field>
+        <Field class="min-w-[132px] flex-1">
+          <FieldLabel><Text>市场时段</Text></FieldLabel>
+          <Select
+            items={PHASE_ITEMS}
+            value={marketPhase()}
+            onChange={({ value }) => applyFilter("market_phase")(value)}
+            accessibilityLabel="按市场时段筛选"
           />
         </Field>
         <Field class="min-w-[156px] flex-1">
@@ -1327,6 +1364,15 @@ export function SignalsPage() {
           </Button>
         </If>
       </View>
+
+      <If when={sourceReportId() !== ""}>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Text class="text-xs text-muted-foreground">来源报告 #{sourceReportId()}</Text>
+          <Button variant="ghost" size="sm" onPress={() => applyFilter("source_report_id")("")} accessibilityLabel="清除报告筛选">
+            <Text class="text-sm text-current">清除报告筛选</Text>
+          </Button>
+        </View>
+      </If>
 
       <If when={signals.error()}>
         <If when={isServiceUnavailable(signals.error())}>
