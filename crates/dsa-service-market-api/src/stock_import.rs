@@ -161,10 +161,30 @@ fn symbol_field(value: &str) -> bool {
 }
 
 fn list_shaped(cells: &[String]) -> bool {
-    // Preserve ordinary two-column code/name rows unless the second field is
-    // itself a stock code. Three-plus fields are lists regardless of validity.
-    match cells {
+    // Empty trailing columns do not change a code/name pair into a list.
+    let end = cells
+        .iter()
+        .rposition(|cell| !cell.is_empty())
+        .map_or(0, |i| i + 1);
+    match &cells[..end] {
         [_, name] => name.is_empty() || canonical_code(name).is_some(),
+        [_, names @ ..] if names.len() > 1 => {
+            // Token-shaped fields form a list regardless of case or validity.
+            // Nonempty alphanumeric components allow qualified/class symbols,
+            // but not prose punctuation such as a name fragment ending in '.'.
+            names.iter().all(|name| {
+                name.is_empty()
+                    || name.split(['.', '-']).all(|part| {
+                        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+            }) || names
+                .iter()
+                .skip(1)
+                .any(|name| canonical_code(name).is_some())
+                || names
+                    .iter()
+                    .any(|name| symbol_field(name) && *name == name.to_ascii_uppercase())
+        }
         _ => true,
     }
 }
@@ -348,6 +368,20 @@ fn text_rows(text: &str) -> InputResult<Vec<Row>> {
         if let Some(width) = rows.first().map(|r| r.cells.len()) {
             if rows.iter().any(|r| r.cells.len() != width) {
                 return Err(invalid("inconsistent CSV column count"));
+            }
+        }
+    }
+    if !has_header {
+        for row in &mut rows {
+            if !list_shaped(&row.cells) {
+                while row.cells.last().is_some_and(String::is_empty) {
+                    row.cells.pop();
+                }
+                // Rejoin unquoted human-name fragments with their separator;
+                // quoted commas are already contained in a single decoded cell.
+                let name = row.cells[1..].join(&format!("{delimiter} "));
+                row.cells.truncate(1);
+                row.cells.push(name);
             }
         }
     }

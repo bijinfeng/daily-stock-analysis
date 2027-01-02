@@ -75,6 +75,338 @@ async fn final_fix_json(text: &str) -> Response {
         .unwrap()
 }
 
+async fn pr32_import(text: &str, file: bool) -> Value {
+    let response = if file {
+        import_file("names.csv", text.as_bytes()).await
+    } else {
+        final_fix_json(text).await
+    };
+    assert_eq!(response.status(), StatusCode::OK, "{text}");
+    body_json(response).await
+}
+
+fn pr32_assert_name_row(body: &Value, raw: &str, name: &str) {
+    assert_eq!(body["codes"], json!(["AAPL"]), "{raw}: {body}");
+    assert_eq!(
+        body["items"],
+        json!([{
+            "code": "AAPL", "name": name, "confidence": "medium",
+            "source_row": 1, "raw_input": raw, "rejected_reason": null
+        }]),
+        "{raw}: {body}"
+    );
+    assert_eq!(body["raw_text"], Value::Null);
+}
+
+#[tokio::test]
+async fn pr32_literal_unquoted_name_trailing_column_json_is_one_occurrence() {
+    let raw = "AAPL, Apple, Inc.,";
+    pr32_assert_name_row(&pr32_import(raw, false).await, raw, "Apple, Inc.");
+}
+
+#[tokio::test]
+async fn pr32_literal_unquoted_name_trailing_column_file_is_one_occurrence() {
+    let raw = "AAPL, Apple, Inc.,";
+    pr32_assert_name_row(&pr32_import(raw, true).await, raw, "Apple, Inc.");
+}
+
+#[tokio::test]
+async fn pr32_quoted_name_trailing_column_json_is_one_occurrence() {
+    let raw = "AAPL,\"Apple, Inc.\",";
+    pr32_assert_name_row(&pr32_import(raw, false).await, raw, "Apple, Inc.");
+}
+
+#[tokio::test]
+async fn pr32_quoted_name_trailing_column_file_is_one_occurrence() {
+    let raw = "AAPL,\"Apple, Inc.\",";
+    pr32_assert_name_row(&pr32_import(raw, true).await, raw, "Apple, Inc.");
+}
+
+#[tokio::test]
+async fn pr32_name_column_boundaries_preserve_punctuation_and_quotes() {
+    for file in [false, true] {
+        for (raw, name) in [
+            ("AAPL,Apple Inc.", "Apple Inc."),
+            ("AAPL,Apple Inc.,", "Apple Inc."),
+            ("AAPL,Apple Inc.,,,", "Apple Inc."),
+            ("AAPL,Apple Inc.,\"\",\"\"", "Apple Inc."),
+            ("AAPL, Apple, Inc.", "Apple, Inc."),
+            ("AAPL, Apple, Inc.,,,", "Apple, Inc."),
+            ("AAPL,\"Apple, Inc.\"", "Apple, Inc."),
+            ("AAPL,\"Apple, Inc.\",\"\",", "Apple, Inc."),
+            (
+                "AAPL,\"Apple, \"\"Special\"\" Inc.\",,",
+                "Apple, \"Special\" Inc.",
+            ),
+            ("AAPL,APPLEINC,", "APPLEINC"),
+        ] {
+            for ending in ["", "\n", "\r\n"] {
+                let text = format!("{raw}{ending}");
+                pr32_assert_name_row(&pr32_import(&text, file).await, raw, name);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pr32_duplicate_names_and_rejected_row_keep_full_provenance() {
+    for file in [false, true] {
+        for ending in ["\n", "\r\n"] {
+            let rows = [
+                "AAPL,\"Apple, Inc.\",",
+                "AAPL,\"Apple, Inc.\",",
+                "INVALID,Unknown Company,",
+            ];
+            let body = pr32_import(&rows.join(ending), file).await;
+            assert_eq!(body["codes"], json!(["AAPL"]), "{body}");
+            assert_eq!(
+                body["items"],
+                json!([
+                    {"code": "AAPL", "name": "Apple, Inc.", "confidence": "medium", "source_row": 1, "raw_input": rows[0], "rejected_reason": null},
+                    {"code": "AAPL", "name": "Apple, Inc.", "confidence": "medium", "source_row": 2, "raw_input": rows[1], "rejected_reason": null},
+                    {"code": null, "name": "Unknown Company", "confidence": "medium", "source_row": 3, "raw_input": rows[2], "rejected_reason": "unresolved_name"}
+                ]),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pr32_header_name_code_rows_ignore_empty_columns() {
+    for file in [false, true] {
+        for ending in ["\n", "\r\n"] {
+            let raw = "\"Apple, Inc.\",AAPL,,";
+            let text = format!("name,code,,{ending}{raw}");
+            let body = pr32_import(&text, file).await;
+            assert_eq!(body["codes"], json!(["AAPL"]));
+            assert_eq!(
+                body["items"],
+                json!([{
+                    "code": "AAPL", "name": "Apple, Inc.", "confidence": "medium",
+                    "source_row": 2, "raw_input": raw, "rejected_reason": null
+                }])
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pr32_code_lists_keep_invalid_duplicates_and_later_genuine_stocks() {
+    for file in [false, true] {
+        for (text, codes, tokens) in [
+            (
+                "600519,00700",
+                json!(["600519", "00700"]),
+                vec!["600519", "00700"],
+            ),
+            (
+                "600519,00700,AAPL",
+                json!(["600519", "00700", "AAPL"]),
+                vec!["600519", "00700", "AAPL"],
+            ),
+            (
+                "600519,INVALID,00700",
+                json!(["600519", "00700"]),
+                vec!["600519", "INVALID", "00700"],
+            ),
+            (
+                "600519,00700,600519,,",
+                json!(["600519", "00700"]),
+                vec!["600519", "00700", "600519", "", ""],
+            ),
+            (
+                "600519,00700,\"\",\"\"",
+                json!(["600519", "00700"]),
+                vec!["600519", "00700", "", ""],
+            ),
+            (
+                "aapl,invalid,msft",
+                json!(["AAPL", "MSFT"]),
+                vec!["aapl", "invalid", "msft"],
+            ),
+            (
+                "aapl,,msft",
+                json!(["AAPL", "MSFT"]),
+                vec!["aapl", "", "msft"],
+            ),
+            (
+                "AAPL,Apple,MSFT,",
+                json!(["AAPL", "APPLE", "MSFT"]),
+                vec!["AAPL", "Apple", "MSFT", ""],
+            ),
+        ] {
+            let body = pr32_import(text, file).await;
+            assert_eq!(body["codes"], codes, "{text}: {body}");
+            assert_eq!(
+                body["items"].as_array().unwrap().len(),
+                tokens.len(),
+                "{body}"
+            );
+            for (index, token) in tokens.iter().enumerate() {
+                let occurrence = &body["items"][index];
+                assert_eq!(occurrence["raw_input"], *token);
+                assert_eq!(occurrence["source_row"], 1);
+                assert_eq!(occurrence["confidence"], "medium");
+                if ["INVALID", "invalid"].contains(token) {
+                    assert_eq!(occurrence["code"], Value::Null);
+                    assert_eq!(occurrence["rejected_reason"], "unresolved_name");
+                } else if token.is_empty() {
+                    assert_eq!(occurrence["code"], Value::Null);
+                    assert_eq!(occurrence["rejected_reason"], "invalid_code");
+                } else {
+                    assert_eq!(occurrence["rejected_reason"], Value::Null);
+                }
+            }
+        }
+    }
+}
+
+fn pr32_round1_assert_list(body: &Value, tokens: &[(&str, Option<&str>)], text: &str) {
+    let mut codes = Vec::new();
+    let mut items = Vec::new();
+    for &(raw, code) in tokens {
+        if let Some(code) = code {
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        items.push(json!({
+            "code": code,
+            "name": if code.is_none() && !raw.is_empty() { Some(raw) } else { None },
+            "confidence": "medium", "source_row": 1, "raw_input": raw,
+            "rejected_reason": if code.is_some() { None } else if raw.is_empty() {
+                Some("invalid_code")
+            } else { Some("unresolved_name") }
+        }));
+    }
+    assert_eq!(body["codes"], json!(codes), "{text}: {body}");
+    assert_eq!(
+        body["items"].as_array().unwrap().len(),
+        tokens.len(),
+        "{text}: {body}"
+    );
+    assert_eq!(body["items"], json!(items), "{text}: {body}");
+    assert_eq!(body["raw_text"], Value::Null, "{text}: {body}");
+}
+
+async fn pr32_round1_reported_order(file: bool, duplicate: bool) {
+    let second = if duplicate { "aapl" } else { "msft" };
+    let code = if duplicate { "AAPL" } else { "MSFT" };
+    for suffix in ["", ","] {
+        let text = format!("aapl,{second},invalid{suffix}");
+        let mut tokens = vec![
+            ("aapl", Some("AAPL")),
+            (second, Some(code)),
+            ("invalid", None),
+        ];
+        if !suffix.is_empty() {
+            tokens.push(("", None));
+        }
+        pr32_round1_assert_list(&pr32_import(&text, file).await, &tokens, &text);
+    }
+}
+
+#[tokio::test]
+async fn pr32_round1_lowercase_second_stock_json_preserves_rejection() {
+    pr32_round1_reported_order(false, false).await;
+}
+
+#[tokio::test]
+async fn pr32_round1_lowercase_second_stock_file_preserves_rejection() {
+    pr32_round1_reported_order(true, false).await;
+}
+
+#[tokio::test]
+async fn pr32_round1_lowercase_duplicate_json_preserves_rejection() {
+    pr32_round1_reported_order(false, true).await;
+}
+
+#[tokio::test]
+async fn pr32_round1_lowercase_duplicate_file_preserves_rejection() {
+    pr32_round1_reported_order(true, true).await;
+}
+
+#[tokio::test]
+async fn pr32_round1_symbol_invalid_permutations_preserve_every_occurrence() {
+    // Hand-specified identities, never expectations derived from parser helpers.
+    // Three stock pairs (distinct, duplicate, dotted), three case styles, all
+    // six indexed orders, four trailing-empty shapes, and both HTTP entrypoints.
+    let fixtures = [
+        [
+            ("AAPL", Some("AAPL")),
+            ("MSFT", Some("MSFT")),
+            ("INVALID", None),
+        ],
+        [
+            ("aapl", Some("AAPL")),
+            ("msft", Some("MSFT")),
+            ("invalid", None),
+        ],
+        [
+            ("AaPl", Some("AAPL")),
+            ("mSfT", Some("MSFT")),
+            ("InVaLiD", None),
+        ],
+        [
+            ("AAPL", Some("AAPL")),
+            ("AAPL", Some("AAPL")),
+            ("INVALID", None),
+        ],
+        [
+            ("aapl", Some("AAPL")),
+            ("aapl", Some("AAPL")),
+            ("invalid", None),
+        ],
+        [
+            ("AaPl", Some("AAPL")),
+            ("aApL", Some("AAPL")),
+            ("InVaLiD", None),
+        ],
+        [
+            ("BRK.B", Some("BRK.B")),
+            ("AAPL", Some("AAPL")),
+            ("INVALID", None),
+        ],
+        [
+            ("brk.b", Some("BRK.B")),
+            ("aapl", Some("AAPL")),
+            ("invalid", None),
+        ],
+        [
+            ("bRk.B", Some("BRK.B")),
+            ("AaPl", Some("AAPL")),
+            ("InVaLiD", None),
+        ],
+    ];
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut requests = 0;
+    for file in [false, true] {
+        for fixture in fixtures {
+            for order in orders {
+                for (suffix, empties) in [("", 0), (",", 1), (",,", 2), (",\"\"", 1)] {
+                    let mut tokens: Vec<_> = order.iter().map(|&i| fixture[i]).collect();
+                    let text = format!(
+                        "{}{suffix}",
+                        tokens.iter().map(|t| t.0).collect::<Vec<_>>().join(",")
+                    );
+                    tokens.extend(std::iter::repeat_n(("", None), empties));
+                    pr32_round1_assert_list(&pr32_import(&text, file).await, &tokens, &text);
+                    requests += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(requests, 432);
+}
+
 #[tokio::test]
 async fn final_fix_invalid_list_occurrence_does_not_hide_later_stock() {
     let body = body_json(import_file("list.csv", b"600519,INVALID,00700").await).await;
