@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, TimeZone, Utc};
 use dsa_service_api::{ApiError, ApiState};
 use dsa_service_http::HttpClient;
 use dsa_service_llm_api::LlmProbe;
@@ -729,6 +729,34 @@ fn blocks<'a>(xml: &'a str, open: &str, close: &str) -> Vec<&'a str> {
     out
 }
 
+fn normalize_published_at(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let parsed = DateTime::parse_from_rfc3339(value)
+        .map(|date| date.with_timezone(&Utc))
+        .or_else(|_| DateTime::parse_from_rfc2822(value).map(|date| date.with_timezone(&Utc)))
+        .or_else(|_| {
+            NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .ok()
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .map(|date| Utc.from_utc_datetime(&date))
+                .ok_or(())
+        })
+        .ok();
+    let parsed = parsed.or_else(|| {
+        let numeric = value.parse::<i64>().ok()?;
+        let millis = if numeric.unsigned_abs() >= 100_000_000_000 {
+            numeric
+        } else {
+            numeric.checked_mul(1_000)?
+        };
+        Utc.timestamp_millis_opt(millis).single()
+    })?;
+    Some(parsed.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
 fn parse_xml_feed(body: &str) -> Vec<FeedEntry> {
     let mut raw_blocks = blocks(body, "<item", "</item>");
     if raw_blocks.is_empty() {
@@ -745,7 +773,8 @@ fn parse_xml_feed(body: &str) -> Vec<FeedEntry> {
                 return None;
             }
             let summary = tag_text(block, &["description", "summary", "content"]);
-            let published_at = tag_text(block, &["pubDate", "published", "updated"]);
+            let published_at = tag_text(block, &["pubDate", "published", "updated"])
+                .and_then(|value| normalize_published_at(&value));
             let source = tag_text(block, &["source"]);
             Some(FeedEntry {
                 title,
@@ -804,7 +833,8 @@ fn parse_newsnow(body: &str) -> Vec<FeedEntry> {
                     Value::String(text) => Some(text.clone()),
                     Value::Number(number) => Some(number.to_string()),
                     _ => None,
-                });
+                })
+                .and_then(|value| normalize_published_at(&value));
             Some(FeedEntry {
                 title,
                 summary,
@@ -862,7 +892,10 @@ fn feed_entries_from_search(response: search_core::SearchResponse) -> Vec<FeedEn
             summary: (!result.snippet.trim().is_empty()).then_some(result.snippet),
             url: result.url,
             source: (!result.source.trim().is_empty()).then_some(result.source),
-            published_at: result.published_at,
+            published_at: result
+                .published_at
+                .as_deref()
+                .and_then(normalize_published_at),
             provider: provider.clone(),
         })
         .collect()
@@ -2091,6 +2124,99 @@ mod tests {
             .unwrap()
             .iter()
             .any(|item| item["ok"] == false));
+    }
+
+    #[test]
+    fn normalizes_rss_atom_newsnow_and_search_dates() {
+        let xml = "<rss><channel>\
+            <item><title>RFC3339</title><link>https://example.com/1</link>\
+            <pubDate>2026-12-30T08:00:00+08:00</pubDate></item>\
+            <item><title>RFC2822</title><link>https://example.com/2</link>\
+            <pubDate>Wed, 30 Dec 2026 00:00:00 GMT</pubDate></item>\
+            <item><title>Date only</title><link>https://example.com/3</link>\
+            <pubDate>2026-12-30</pubDate></item>\
+            <item><title>Epoch seconds</title><link>https://example.com/4</link>\
+            <pubDate>1798588800</pubDate></item>\
+            </channel></rss>";
+        let entries = parse_xml_feed(xml);
+        let dates: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.published_at.as_deref())
+            .collect();
+        assert_eq!(dates[0], Some("2026-12-30T00:00:00Z"));
+        assert_eq!(dates[1], Some("2026-12-30T00:00:00Z"));
+        assert_eq!(dates[2], Some("2026-12-30T00:00:00Z"));
+        assert_eq!(dates[3], Some("2026-12-30T00:00:00Z"));
+
+        let newsnow = parse_newsnow(
+            r#"[{"title":"NewsNow millis","url":"https://example.com/5","timestamp":1798588800000},
+                {"title":"NewsNow date","url":"https://example.com/6","publishedAt":"2026-12-30"}]"#,
+        );
+        assert_eq!(
+            newsnow[0].published_at.as_deref(),
+            Some("2026-12-30T00:00:00Z")
+        );
+        assert_eq!(
+            newsnow[1].published_at.as_deref(),
+            Some("2026-12-30T00:00:00Z")
+        );
+
+        let response = SearchResponse::ok(
+            "dates",
+            "stub",
+            vec![SearchResult::new(
+                "Search date",
+                "https://example.com/7",
+                "snippet",
+                "source",
+            )
+            .with_published_at(Some("Wed, 30 Dec 2026 00:00:00 GMT".into()))],
+        );
+        let search = feed_entries_from_search(response);
+        assert_eq!(
+            search[0].published_at.as_deref(),
+            Some("2026-12-30T00:00:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_dates_are_not_persisted() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/malformed.xml",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: "<rss><channel><item><title>Malformed date</title>\
+                       <link>https://example.com/malformed-item</link>\
+                       <pubDate>not-a-date</pubDate></item></channel></rss>"
+                    .into(),
+            },
+        );
+        let (status, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Malformed date source",
+                "url": "https://example.com/malformed.xml",
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_i64().unwrap();
+        let (status, fetched) = call(
+            state.clone(),
+            "POST",
+            &format!("/api/v1/intelligence/sources/{id}/fetch"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fetched}");
+        let (status, items) = call(state, "GET", "/api/v1/intelligence/items", None).await;
+        assert_eq!(status, StatusCode::OK, "{items}");
+        assert_eq!(items["items"][0]["published_at"], Value::Null);
     }
 
     #[tokio::test]
