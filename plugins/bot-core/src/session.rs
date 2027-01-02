@@ -1,6 +1,6 @@
 //! SQLite-backed bot session mapping.
 //!
-//! `(platform, chat_id)` maps deterministically to a `conversation_sessions`
+//! `(platform, user_id, chat_id)` maps deterministically to a `conversation_sessions`
 //! row with `kind = 'bot'`; inbound and outbound messages are stored in
 //! `conversation_messages` and inbound `message_id` values are deduplicated
 //! through `metadata_json`.
@@ -9,16 +9,31 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use dsa_service_storage::Database;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
 use crate::{BotError, BotMessage, BotReply};
 
 pub const BOT_SESSION_KIND: &str = "bot";
 
-/// Deterministic conversation session id for a bot chat.
-pub fn bot_session_id(platform: &str, chat_id: &str) -> String {
-    format!("bot:{}:{}", platform.trim(), chat_id.trim())
+/// Deterministic, unambiguous identity for one user's bot conversation.
+///
+/// JSON encodes component boundaries (including delimiters and escapes). The
+/// versioned namespace intentionally does not reuse legacy shared-chat sessions.
+/// Keep IDs exact: trimming components would alias distinct provider identities.
+pub fn bot_session_id(platform: &str, user_id: &str, chat_id: &str) -> String {
+    format!("bot:v2:{}", json!([platform, user_id, chat_id]))
+}
+
+fn validate_identity(platform: &str, user_id: &str, chat_id: &str) -> Result<(), BotError> {
+    // Existing test/custom platforms deliberately allow anonymous messages.
+    // Feishu production events must never fall back to a shared anonymous user.
+    if platform == "feishu_stream" && (user_id.trim().is_empty() || chat_id.trim().is_empty()) {
+        return Err(BotError::InvalidEvent(
+            "feishu message requires user_id and chat_id".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +57,14 @@ impl BotSessionStore {
     }
 
     /// Ensures the `kind='bot'` session row exists and refreshes `updated_at`.
-    pub fn ensure_session(&self, platform: &str, chat_id: &str) -> Result<String, BotError> {
-        let session_id = bot_session_id(platform, chat_id);
+    pub fn ensure_session(
+        &self,
+        platform: &str,
+        user_id: &str,
+        chat_id: &str,
+    ) -> Result<String, BotError> {
+        validate_identity(platform, user_id, chat_id)?;
+        let session_id = bot_session_id(platform, user_id, chat_id);
         let now = Utc::now().to_rfc3339();
         let conn = self.db.connection().map_err(Self::storage)?;
         conn.execute(
@@ -68,9 +89,11 @@ impl BotSessionStore {
     pub fn session_for(
         &self,
         platform: &str,
+        user_id: &str,
         chat_id: &str,
     ) -> Result<Option<String>, BotError> {
-        let session_id = bot_session_id(platform, chat_id);
+        validate_identity(platform, user_id, chat_id)?;
+        let session_id = bot_session_id(platform, user_id, chat_id);
         let conn = self.db.connection().map_err(Self::storage)?;
         let found: Option<String> = conn
             .query_row(
@@ -84,9 +107,10 @@ impl BotSessionStore {
     }
 
     /// Records an inbound user message. Returns `false` when the platform
-    /// message id was already processed for this chat.
+    /// message id was already processed for this user's chat.
     pub fn record_inbound(&self, message: &BotMessage) -> Result<bool, BotError> {
-        let session_id = self.ensure_session(&message.platform, &message.chat_id)?;
+        let session_id =
+            self.ensure_session(&message.platform, &message.user_id, &message.chat_id)?;
         let conn = self.db.connection().map_err(Self::storage)?;
         if !message.message_id.trim().is_empty() {
             let duplicate: Option<i64> = conn
@@ -128,13 +152,15 @@ impl BotSessionStore {
     pub fn record_outbound(
         &self,
         platform: &str,
+        user_id: &str,
         chat_id: &str,
         reply: &BotReply,
     ) -> Result<String, BotError> {
-        let session_id = self.ensure_session(platform, chat_id)?;
+        let session_id = self.ensure_session(platform, user_id, chat_id)?;
         let now = Utc::now().to_rfc3339();
         let metadata = json!({
             "platform": platform,
+            "user_id": user_id,
             "in_reply_to": reply.reply_to,
             "markdown": reply.markdown,
         });
@@ -156,10 +182,12 @@ impl BotSessionStore {
     pub fn history(
         &self,
         platform: &str,
+        user_id: &str,
         chat_id: &str,
         limit: usize,
     ) -> Result<Vec<BotHistoryEntry>, BotError> {
-        let session_id = bot_session_id(platform, chat_id);
+        validate_identity(platform, user_id, chat_id)?;
+        let session_id = bot_session_id(platform, user_id, chat_id);
         let conn = self.db.connection().map_err(Self::storage)?;
         let mut stmt = conn
             .prepare(

@@ -8,11 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bot_core::ws::WebSocketConnection;
+use bot_core::ws::{WebSocketConnection, WebSocketFrame};
+
+mod codec;
 use bot_core::{BotConnection, BotError, BotMessage, BotPlatform, BotReply};
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result as PluginResult};
 use dsa_service_http::HttpClient;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const PLATFORM_ID: &str = "feishu_stream";
 pub const PLATFORM_MANIFEST_ID: &str = "bot.feishu_stream";
@@ -93,9 +95,7 @@ impl FeishuStreamConfig {
     }
 
     pub fn is_configured(&self) -> bool {
-        !self.app_id.trim().is_empty()
-            && !self.app_secret.trim().is_empty()
-            && self.stream_enabled
+        !self.app_id.trim().is_empty() && !self.app_secret.trim().is_empty() && self.stream_enabled
     }
 }
 
@@ -200,6 +200,10 @@ impl FeishuStreamBot {
 
     /// Resolves the long-connection WebSocket URL via `/callback/ws/endpoint`.
     pub fn stream_ws_url(&self) -> Result<String, BotError> {
+        self.stream_endpoint().map(|(url, _)| url)
+    }
+
+    fn stream_endpoint(&self) -> Result<(String, Duration), BotError> {
         let url = format!(
             "{}/callback/ws/endpoint",
             self.config.domain.trim_end_matches('/')
@@ -243,7 +247,14 @@ impl FeishuStreamBot {
             .ok_or_else(|| {
                 BotError::InvalidEvent("feishu ws endpoint response missing URL".into())
             })?;
-        Ok(ws_url.trim().to_owned())
+        let ping_interval = codec::ping_interval(
+            value
+                .get("data")
+                .and_then(|data| data.get("ClientConfig"))
+                .and_then(|config| config.get("PingInterval")),
+        )?
+        .unwrap_or(Duration::from_secs(120));
+        Ok((ws_url.trim().to_owned(), ping_interval))
     }
 
     fn post_message(&self, url: &str, payload: &Value) -> Result<(), BotError> {
@@ -310,11 +321,14 @@ impl BotPlatform for FeishuStreamBot {
         if !self.config.is_configured() {
             return Err(BotError::NotConfigured(PLATFORM_ID.into()));
         }
-        let ws_url = self.stream_ws_url()?;
+        let (ws_url, ping_interval) = self.stream_endpoint()?;
+        let service_id = feishu_service_id(&ws_url)?;
         let ws = WebSocketConnection::connect(&ws_url).await?;
-        Ok(Box::new(FeishuConnection {
-            inner: Box::new(ws),
-        }))
+        Ok(Box::new(FeishuConnection::new(
+            ws,
+            service_id,
+            ping_interval,
+        )))
     }
 
     fn parse_event(&self, event: &Value) -> Result<Option<BotMessage>, BotError> {
@@ -396,8 +410,8 @@ fn parse_feishu_event(event: &Value) -> Result<Option<BotMessage>, BotError> {
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let content: Value = serde_json::from_str(raw_content)
-        .unwrap_or_else(|_| json!({"text": raw_content}));
+    let content: Value =
+        serde_json::from_str(raw_content).unwrap_or_else(|_| json!({"text": raw_content}));
     let mut text = content
         .get("text")
         .and_then(Value::as_str)
@@ -446,39 +460,162 @@ fn parse_feishu_event(event: &Value) -> Result<Option<BotMessage>, BotError> {
     }))
 }
 
-/// Feishu production long connections carry protobuf binary frames; this
-/// build decodes JSON text frames and reports binary frames honestly as
-/// unsupported rather than faking a frame codec.
-struct FeishuConnection {
-    inner: Box<dyn BotConnection>,
+fn feishu_service_id(url: &str) -> Result<u32, BotError> {
+    let mut ids = url
+        .split_once('?')
+        .map(|(_, query)| query.split('#').next().unwrap_or(query))
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(key, _)| *key == "service_id");
+    let value = ids
+        .next()
+        .and_then(|(_, value)| value.parse::<u32>().ok())
+        .filter(|value| *value <= i32::MAX as u32);
+    if ids.next().is_some() {
+        return Err(BotError::InvalidEvent("duplicate feishu service_id".into()));
+    }
+    value.ok_or_else(|| BotError::InvalidEvent("missing or invalid feishu service_id".into()))
 }
 
+/// Production pbbp2 connection. ACK is quick JSON acceptance, not a promise
+/// that the downstream dispatcher has committed a business operation.
+struct FeishuConnection {
+    events: tokio::sync::mpsc::Receiver<Result<Value, BotError>>,
+    commands: tokio::sync::mpsc::Sender<ControlRequest>,
+    task: tokio::task::JoinHandle<()>,
+}
+type ControlRequest = (Value, tokio::sync::oneshot::Sender<Result<(), BotError>>);
+impl FeishuConnection {
+    fn new(inner: WebSocketConnection, service_id: u32, ping_interval: Duration) -> Self {
+        let (events_tx, events) = tokio::sync::mpsc::channel(32);
+        let (commands, commands_rx) = tokio::sync::mpsc::channel(8);
+        let transport = FeishuTransport {
+            inner,
+            codec: codec::Codec::default(),
+            service_id,
+            ping_interval,
+            next_ping: tokio::time::Instant::now(),
+        };
+        let task = tokio::spawn(async move {
+            if let Err(error) = transport.run(&events_tx, commands_rx).await {
+                let _ = events_tx.send(Err(error)).await;
+            }
+        });
+        Self {
+            events,
+            commands,
+            task,
+        }
+    }
+}
+impl Drop for FeishuConnection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 #[async_trait]
 impl BotConnection for FeishuConnection {
     async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
-        match self.inner.next_event().await? {
-            None => Ok(None),
-            Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
-                Ok(value) => Ok(Some(value)),
-                Err(_) => Err(BotError::Unsupported(
-                    "feishu binary/protobuf websocket frames are not decoded by this build"
-                        .into(),
-                )),
-            },
-            Some(value) => Ok(Some(value)),
-        }
+        self.events.recv().await.transpose()
     }
-
     async fn send_event(&mut self, payload: &Value) -> Result<(), BotError> {
-        self.inner.send_event(payload).await
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.commands
+            .send((payload.clone(), tx))
+            .await
+            .map_err(|_| BotError::Transport("feishu connection closed".into()))?;
+        rx.await
+            .map_err(|_| BotError::Transport("feishu connection closed".into()))?
     }
 }
+
+// Own the socket in one task: heartbeats and quick ACKs must keep flowing while
+// the outer runner awaits a business callback. The bounded queue is acceptance,
+// not durable business delivery; overflow closes the socket without ACKing it.
+struct FeishuTransport {
+    inner: WebSocketConnection,
+    codec: codec::Codec,
+    service_id: u32,
+    ping_interval: Duration,
+    next_ping: tokio::time::Instant,
+}
+impl FeishuTransport {
+    async fn run(
+        mut self,
+        events: &tokio::sync::mpsc::Sender<Result<Value, BotError>>,
+        mut commands: tokio::sync::mpsc::Receiver<ControlRequest>,
+    ) -> Result<(), BotError> {
+        loop {
+            // A due heartbeat is sent before reading more input so a busy
+            // event stream cannot starve the protocol heartbeat.
+            if tokio::time::Instant::now() >= self.next_ping {
+                self.inner
+                    .send_frame(WebSocketFrame::Binary(codec::ping(self.service_id)))
+                    .await?;
+                self.next_ping = tokio::time::Instant::now() + self.ping_interval;
+            }
+            let frame = tokio::select! {
+                frame = self.inner.next_frame() => frame?,
+                _ = tokio::time::sleep_until(self.next_ping) => continue,
+                command = commands.recv() => {
+                    match command {
+                        Some((payload, response)) => { let _ = response.send(self.inner.send_event(&payload).await); }
+                        None => return Ok(()),
+                    }
+                    continue;
+                }
+            };
+            match frame {
+                None => return Ok(()),
+                Some(WebSocketFrame::Text(text)) => {
+                    let value = serde_json::from_str(&text)
+                        .map_err(|error| BotError::InvalidEvent(error.to_string()))?;
+                    events.try_send(Ok(value)).map_err(|_| {
+                        BotError::Unavailable(
+                            "feishu accepted-event queue is full or closed".into(),
+                        )
+                    })?;
+                }
+                Some(WebSocketFrame::Binary(bytes)) => {
+                    match self.codec.receive(&bytes, Instant::now())? {
+                        codec::Incoming::Pending => {}
+                        codec::Incoming::Control(interval) => {
+                            if let Some(interval) = interval {
+                                self.ping_interval = interval;
+                                self.next_ping = tokio::time::Instant::now() + interval;
+                            }
+                        }
+                        codec::Incoming::Event { value, ack } => {
+                            let permit = if value.is_some() {
+                                Some(events.try_reserve().map_err(|_| {
+                                    BotError::Unavailable(
+                                        "feishu accepted-event queue is full or closed".into(),
+                                    )
+                                })?)
+                            } else {
+                                None
+                            };
+                            self.inner.send_frame(WebSocketFrame::Binary(ack)).await?;
+                            if let (Some(value), Some(permit)) = (value, permit) {
+                                permit.send(Ok(value));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use dsa_service_http::{FixtureResponse, FixtureTransport};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
 
     fn response(status: u16, body: &str) -> FixtureResponse {
         FixtureResponse {
@@ -501,23 +638,6 @@ mod tests {
             },
             transport,
         )
-    }
-
-    struct ScriptedConnection {
-        inbound: VecDeque<Value>,
-        sent: Arc<Mutex<Vec<Value>>>,
-    }
-
-    #[async_trait]
-    impl BotConnection for ScriptedConnection {
-        async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
-            Ok(self.inbound.pop_front())
-        }
-
-        async fn send_event(&mut self, payload: &Value) -> Result<(), BotError> {
-            self.sent.lock().unwrap().push(payload.clone());
-            Ok(())
-        }
     }
 
     #[test]
@@ -618,7 +738,10 @@ mod tests {
         let transport = Arc::new(FixtureTransport::default());
         transport.add(
             "POST https://open.feishu.test/open-apis/auth/v3/tenant_access_token/internal",
-            response(200, r#"{"code":0,"tenant_access_token":"t-1","expire":7200}"#),
+            response(
+                200,
+                r#"{"code":0,"tenant_access_token":"t-1","expire":7200}"#,
+            ),
         );
         transport.add(
             "POST https://open.feishu.test/open-apis/im/v1/messages?receive_id_type=chat_id",
@@ -629,27 +752,46 @@ mod tests {
         assert!(BotPlatform::send_reply(&bot, &reply).await.is_ok());
     }
 
+    #[test]
+    fn service_id_is_required_unambiguous_and_schema_bounded() {
+        assert_eq!(feishu_service_id("ws://localhost/?service_id=7"), Ok(7));
+        for url in [
+            "ws://localhost/",
+            "ws://localhost/?service_id=",
+            "ws://localhost/?service_id=-1",
+            "ws://localhost/?service_id=2147483648",
+            "ws://localhost/?service_id=7&service_id=8",
+        ] {
+            assert!(feishu_service_id(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn endpoint_ping_interval_is_consumed_in_seconds() {
+        let transport = Arc::new(FixtureTransport::default());
+        transport.add("POST https://open.feishu.test/callback/ws/endpoint", response(200,
+            r#"{"code":0,"data":{"URL":"ws://localhost/?service_id=7","ClientConfig":{"PingInterval":3}}}"#));
+        assert_eq!(
+            configured_bot(transport).stream_endpoint().unwrap().1,
+            Duration::from_secs(3)
+        );
+        let transport = Arc::new(FixtureTransport::default());
+        transport.add("POST https://open.feishu.test/callback/ws/endpoint", response(200,
+            r#"{"code":0,"data":{"URL":"ws://localhost/?service_id=7","ClientConfig":{"PingInterval":0}}}"#));
+        assert!(configured_bot(transport).stream_endpoint().is_err());
+    }
+
     #[tokio::test]
-    async fn resolves_ws_endpoint_and_reports_binary_frames() {
+    async fn resolves_ws_endpoint() {
         let transport = Arc::new(FixtureTransport::default());
         transport.add(
             "POST https://open.feishu.test/callback/ws/endpoint",
-            response(200, r#"{"code":0,"data":{"URL":"wss://ws.feishu.test/conn"}}"#),
+            response(
+                200,
+                r#"{"code":0,"data":{"URL":"wss://ws.feishu.test/conn"}}"#,
+            ),
         );
         let bot = configured_bot(transport);
         assert_eq!(bot.stream_ws_url().unwrap(), "wss://ws.feishu.test/conn");
-
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let inner = ScriptedConnection {
-            inbound: VecDeque::from([Value::String("binary-protobuf".into())]),
-            sent,
-        };
-        let mut connection = FeishuConnection {
-            inner: Box::new(inner),
-        };
-        assert!(matches!(
-            connection.next_event().await,
-            Err(BotError::Unsupported(_))
-        ));
     }
 }
