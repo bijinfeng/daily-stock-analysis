@@ -103,6 +103,19 @@ pub trait HttpClient: Send + Sync {
         self.send(method, url, body)
     }
 
+    /// Opt-in response-preserving request for callers that interpret provider
+    /// error bodies and Retry-After themselves. Existing transports and callers
+    /// retain their send_with_headers behavior unless they opt into this path.
+    fn send_with_response_status(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<FixtureResponse, String> {
+        self.send_with_headers(method, url, headers, body)
+    }
+
     /// Sends a request and forwards the response body incrementally as UTF-8
     /// text chunks. Fixture transports deliver the whole body in one chunk.
     /// Returns the complete response once the stream ends.
@@ -128,6 +141,8 @@ pub trait HttpClient: Send + Sync {
 pub struct LiveHttpClient {
     agent: ureq::Agent,
     policy: HttpPolicy,
+    // Opt-in requests supply one explicit Content-Type (JSON or form).
+    respect_content_type: bool,
     reject_redirects: bool,
 }
 
@@ -146,6 +161,7 @@ impl LiveHttpClient {
         Self {
             agent: config.build().into(),
             policy,
+            respect_content_type: false,
             reject_redirects,
         }
     }
@@ -191,7 +207,12 @@ impl HttpClient for LiveHttpClient {
             }
             "PUT" => match body {
                 Some(payload) => {
-                    let mut request = self.agent.put(url).header("content-type", "application/json");
+                    let mut request = self.agent.put(url);
+                    if !self.respect_content_type
+                        || !extra.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        request = request.header("content-type", "application/json");
+                    }
                     for (name, value) in &extra {
                         request = request.header(name.as_str(), value.as_str());
                     }
@@ -201,7 +222,12 @@ impl HttpClient for LiveHttpClient {
             },
             "POST" => match body {
                 Some(payload) => {
-                    let mut request = self.agent.post(url).header("content-type", "application/json");
+                    let mut request = self.agent.post(url);
+                    if !self.respect_content_type
+                        || !extra.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        request = request.header("content-type", "application/json");
+                    }
                     for (name, value) in &extra {
                         request = request.header(name.as_str(), value.as_str());
                     }
@@ -239,6 +265,30 @@ impl HttpClient for LiveHttpClient {
             .map_err(|error| error.to_string())?;
         let body = Self::decode_body(&bytes, content_type.as_deref());
         Ok(FixtureResponse { status, headers, body })
+    }
+
+    fn send_with_response_status(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<FixtureResponse, String> {
+        // Do not change the shared agent: other domains still receive status
+        // errors as before. Preserve egress/body limits and destination binding.
+        let mut config = ureq::Agent::config_builder()
+            .timeout_global(Some(self.policy.timeout))
+            .http_status_as_error(false);
+        if self.reject_redirects {
+            config = config.max_redirects(0);
+        }
+        let client = Self {
+            agent: config.build().into(),
+            policy: self.policy.clone(),
+            respect_content_type: true,
+            reject_redirects: self.reject_redirects,
+        };
+        client.send_with_headers(method, url, headers, body)
     }
 
     fn send_streaming(
