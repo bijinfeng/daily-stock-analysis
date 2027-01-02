@@ -263,6 +263,10 @@ fn persist_auth_state(
 /// Invalid or absent records leave the startup-provided environment state unchanged.
 pub fn load_persisted_auth(state: &ApiState, db: &Database) -> Result<(), &'static str> {
     if let Some(persisted) = persisted_auth_state(db)? {
+        if let Some(credential) = persisted.credential.as_deref() {
+            dsa_service_security::parse_credential(credential)
+                .map_err(|_| "invalid persisted authentication credential")?;
+        }
         set_runtime_auth_enabled(state, persisted.enabled);
         set_runtime_credential(state, persisted.credential);
     }
@@ -485,7 +489,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-struct AuthMutationLock(std::sync::Mutex<()>);
+pub struct AuthMutationLock(pub std::sync::Mutex<()>);
 
 #[derive(Clone, Copy)]
 struct RuntimeAuthEnabled(bool);
@@ -1304,6 +1308,21 @@ mod tests {
         fail_closed_auth(&state);
         assert!(auth_enabled(&state));
         assert!(effective_credential(&state).is_none());
+    }
+
+    #[test]
+    fn malformed_persisted_auth_credential_is_rejected_at_startup() {
+        let db = Database::in_memory().unwrap();
+        db.migrate().unwrap();
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO dsa_runtime_meta(key, value) VALUES ('auth_state', ?1)",
+                [r#"{"enabled":true,"credential":"malformed"}"#],
+            )
+            .unwrap();
+        let state = test_state();
+        assert!(load_persisted_auth(&state, &db).is_err());
     }
 
     #[tokio::test]

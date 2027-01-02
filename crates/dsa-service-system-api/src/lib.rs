@@ -14,7 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dsa_service_api::{
-    apply_system_config, persist_system_auth_config_tx, validate_system_auth_config, ApiError, ApiState,
+    apply_system_config, persist_system_auth_config_tx, validate_system_auth_config, ApiError,
+    ApiState, AuthMutationLock,
 };
 use dsa_service_config::{
     common_schema, config_version, load_system_config, load_watchlist, now_utc,
@@ -512,6 +513,10 @@ async fn update_config(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<UpdateConfigRequest>,
 ) -> Result<Response, ApiError> {
+    let auth_lock = state.extension::<AuthMutationLock>();
+    let _auth_guard = auth_lock
+        .as_ref()
+        .map(|lock| lock.0.lock().unwrap_or_else(|error| error.into_inner()));
     let db = database(&state)?;
     let mut connection = db.connection().map_err(storage_error)?;
     let tx = connection
@@ -549,9 +554,11 @@ async fn update_config(
     }
     tx.commit().map_err(storage_error)?;
     drop(connection);
-    let restart_required = applied_keys.iter().any(|key| !is_runtime_config_key(key));
+    let reload_requested = request.reload_now.unwrap_or(true);
     let runtime_updated = applied_keys.iter().any(|key| is_runtime_config_key(key));
-    let reloaded = request.reload_now.unwrap_or(true) && runtime_updated;
+    let restart_required = applied_keys.iter().any(|key| !is_runtime_config_key(key))
+        || (runtime_updated && !reload_requested);
+    let reloaded = reload_requested && runtime_updated;
     if reloaded {
         apply_system_config(&state, &values);
         if let Some(scheduler) = state.extension::<Scheduler>() {
@@ -673,6 +680,10 @@ async fn import_config(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<ImportRequest>,
 ) -> Result<Response, ApiError> {
+    let auth_lock = state.extension::<AuthMutationLock>();
+    let _auth_guard = auth_lock
+        .as_ref()
+        .map(|lock| lock.0.lock().unwrap_or_else(|error| error.into_inner()));
     let db = database(&state)?;
     let mut connection = db.connection().map_err(storage_error)?;
     let tx = connection
@@ -723,7 +734,9 @@ async fn import_config(
     }
     tx.commit().map_err(storage_error)?;
     drop(connection);
-    let reloaded = request.reload_now.unwrap_or(true) && runtime_updated;
+    let reload_requested = request.reload_now.unwrap_or(true);
+    restart_required |= runtime_updated && !reload_requested;
+    let reloaded = reload_requested && runtime_updated;
     if reloaded {
         apply_system_config(&state, &values);
         if let Some(scheduler) = state.extension::<Scheduler>() {
@@ -1439,6 +1452,24 @@ mod tests {
         assert_eq!(updated["updated_count"], 1);
         assert_eq!(updated["reloaded"], true);
         assert_eq!(updated["restart_required"], false);
+    }
+
+    #[tokio::test]
+    async fn deferred_runtime_config_reports_not_active_yet() {
+        let state = state();
+        let (status, updated) = call(
+            state,
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({
+                "reload_now": false,
+                "items": [{"key": "scheduler_enabled", "value": true}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["reloaded"], false);
+        assert_eq!(updated["restart_required"], true);
     }
 
     #[tokio::test]
