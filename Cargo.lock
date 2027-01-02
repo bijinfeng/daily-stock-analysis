@@ -1240,6 +1240,7 @@ dependencies = [
  "dsa-plugin-host",
  "dsa-service-api",
  "dsa-service-config",
+ "dsa-service-security",
  "dsa-service-storage",
  "dsa-ui-api",
  "http-body-util",

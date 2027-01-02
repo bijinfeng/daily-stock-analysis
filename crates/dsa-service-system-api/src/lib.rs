@@ -13,15 +13,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use dsa_service_api::{ApiError, ApiState};
+use dsa_service_api::{
+    apply_system_config, persist_system_auth_config_tx, validate_system_auth_config, ApiError, ApiState,
+};
 use dsa_service_config::{
     common_schema, config_version, load_system_config, load_watchlist, now_utc,
-    save_system_config,
 };
 use dsa_service_storage::Database;
 use llm_core::{ChatMessage, ChatRequest, LlmRegistry};
 use notify_core::service::{NotifyService, SendOptions};
 use notify_core::NotificationMessage;
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -213,6 +215,35 @@ fn database(state: &ApiState) -> Result<Arc<Database>, ApiError> {
 
 fn storage_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal_error(format!("storage: {error}"))
+}
+
+fn load_system_config_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<BTreeMap<String, Value>, ApiError> {
+    let raw = tx
+        .query_row(
+            "SELECT value FROM dsa_runtime_meta WHERE key = ?1",
+            [dsa_service_config::SYSTEM_CONFIG_META_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    Ok(raw
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default())
+}
+
+fn save_system_config_tx(
+    tx: &rusqlite::Transaction<'_>,
+    values: &BTreeMap<String, Value>,
+) -> Result<(), ApiError> {
+    let raw = serde_json::to_string(values).map_err(storage_error)?;
+    tx.execute(
+        "INSERT INTO dsa_runtime_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (dsa_service_config::SYSTEM_CONFIG_META_KEY, raw),
+    )
+    .map_err(storage_error)?;
+    Ok(())
 }
 
 fn is_secret_key(key: &str) -> bool {
@@ -419,6 +450,8 @@ struct UpdateConfigRequest {
     items: Vec<ConfigItemInput>,
     mask_token: Option<String>,
     reload_now: Option<bool>,
+    #[serde(alias = "currentPassword")]
+    current_password: Option<String>,
 }
 
 fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
@@ -429,13 +462,21 @@ fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> 
         .map_err(|error| ApiError::bad_request_code("validation_error", format!("invalid JSON body: {error}")))
 }
 
+fn is_runtime_config_key(key: &str) -> bool {
+    matches!(
+        key.trim(),
+        "admin_auth_enabled" | "scheduler_enabled" | "scheduler_interval_minutes"
+    )
+}
+
 fn apply_items(
     values: &mut BTreeMap<String, Value>,
     items: &[ConfigItemInput],
     mask_token: Option<&str>,
-) -> usize {
+) -> (usize, Vec<String>) {
     let mask = mask_token.unwrap_or("***");
     let mut updated = 0;
+    let mut applied_keys = Vec::new();
     for item in items {
         let key = item.key.trim();
         if key.is_empty() {
@@ -449,9 +490,10 @@ fn apply_items(
             continue;
         }
         values.insert(key.to_owned(), item.value.clone());
+        applied_keys.push(key.to_owned());
         updated += 1;
     }
-    updated
+    (updated, applied_keys)
 }
 
 fn conflict_response(current: &str) -> Response {
@@ -471,14 +513,18 @@ async fn update_config(
     Json(request): Json<UpdateConfigRequest>,
 ) -> Result<Response, ApiError> {
     let db = database(&state)?;
-    let mut values = load_system_config(&db);
+    let mut connection = db.connection().map_err(storage_error)?;
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let mut values = load_system_config_tx(&tx)?;
     let current = config_version(&values);
     if let Some(expected) = request.config_version.as_deref() {
         if !expected.is_empty() && expected != current {
             return Ok(conflict_response(&current));
         }
     }
-    let updated = apply_items(&mut values, &request.items, request.mask_token.as_deref());
+    let (updated, applied_keys) = apply_items(&mut values, &request.items, request.mask_token.as_deref());
     let issues = validate_values(&values);
     if !issues.is_empty() {
         return Ok((
@@ -491,15 +537,33 @@ async fn update_config(
         )
             .into_response());
     }
-    save_system_config(&db, &values).map_err(storage_error)?;
-    if let Some(scheduler) = state.extension::<Scheduler>() {
-        scheduler.wake();
+    let auth_toggle_updated = applied_keys.iter().any(|key| key == "admin_auth_enabled");
+    if auth_toggle_updated {
+        validate_system_auth_config(&state, &values, request.current_password.as_deref())?;
+    }
+    save_system_config_tx(&tx, &values)?;
+    if auth_toggle_updated {
+        if let Some(enabled) = values.get("admin_auth_enabled").and_then(Value::as_bool) {
+            persist_system_auth_config_tx(&state, &tx, enabled)?;
+        }
+    }
+    tx.commit().map_err(storage_error)?;
+    drop(connection);
+    let restart_required = applied_keys.iter().any(|key| !is_runtime_config_key(key));
+    let runtime_updated = applied_keys.iter().any(|key| is_runtime_config_key(key));
+    let reloaded = request.reload_now.unwrap_or(true) && runtime_updated;
+    if reloaded {
+        apply_system_config(&state, &values);
+        if let Some(scheduler) = state.extension::<Scheduler>() {
+            scheduler.wake();
+        }
     }
     let next = config_version(&values);
     Ok(Json(json!({
         "config_version": next,
         "updated_count": updated,
-        "reloaded": request.reload_now.unwrap_or(true),
+        "reloaded": reloaded,
+        "restart_required": restart_required,
         "config": {
             "config_version": next,
             "items": config_items(&values),
@@ -540,10 +604,18 @@ fn render_env(values: &BTreeMap<String, Value>) -> String {
     let mut lines = Vec::new();
     for (key, value) in values {
         let key = key.to_ascii_uppercase();
-        let rendered = match value {
-            Value::String(text) => text.clone(),
-            Value::Null => String::new(),
-            other => other.to_string(),
+        let rendered = if is_secret_key(&key) {
+            match value {
+                Value::Null => String::new(),
+                Value::String(text) if text.is_empty() => String::new(),
+                _ => "***".to_owned(),
+            }
+        } else {
+            match value {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            }
         };
         lines.push(format!("{key}={rendered}"));
     }
@@ -566,6 +638,8 @@ struct ImportRequest {
     config_version: Option<String>,
     content: String,
     reload_now: Option<bool>,
+    #[serde(alias = "currentPassword")]
+    current_password: Option<String>,
 }
 
 fn parse_env(content: &str) -> BTreeMap<String, Value> {
@@ -600,7 +674,11 @@ async fn import_config(
     Json(request): Json<ImportRequest>,
 ) -> Result<Response, ApiError> {
     let db = database(&state)?;
-    let mut values = load_system_config(&db);
+    let mut connection = db.connection().map_err(storage_error)?;
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let mut values = load_system_config_tx(&tx)?;
     let current = config_version(&values);
     if let Some(expected) = request.config_version.as_deref() {
         if !expected.is_empty() && expected != current {
@@ -608,9 +686,19 @@ async fn import_config(
         }
     }
     let imported = parse_env(&request.content);
-    let imported_count = imported.len();
+    let mut restart_required = false;
+    let mut runtime_updated = false;
+    let mut auth_toggle_updated = false;
+    let mut imported_count = 0;
     for (key, value) in imported {
+        if is_secret_key(&key) && value.as_str() == Some("***") {
+            continue;
+        }
+        auth_toggle_updated |= key.trim() == "admin_auth_enabled";
+        runtime_updated |= is_runtime_config_key(&key);
+        restart_required |= !is_runtime_config_key(&key);
         values.insert(key, value);
+        imported_count += 1;
     }
     let issues = validate_values(&values);
     if !issues.is_empty() {
@@ -624,14 +712,29 @@ async fn import_config(
         )
             .into_response());
     }
-    save_system_config(&db, &values).map_err(storage_error)?;
-    if let Some(scheduler) = state.extension::<Scheduler>() {
-        scheduler.wake();
+    if auth_toggle_updated {
+        validate_system_auth_config(&state, &values, request.current_password.as_deref())?;
+    }
+    save_system_config_tx(&tx, &values)?;
+    if auth_toggle_updated {
+        if let Some(enabled) = values.get("admin_auth_enabled").and_then(Value::as_bool) {
+            persist_system_auth_config_tx(&state, &tx, enabled)?;
+        }
+    }
+    tx.commit().map_err(storage_error)?;
+    drop(connection);
+    let reloaded = request.reload_now.unwrap_or(true) && runtime_updated;
+    if reloaded {
+        apply_system_config(&state, &values);
+        if let Some(scheduler) = state.extension::<Scheduler>() {
+            scheduler.wake();
+        }
     }
     Ok(Json(json!({
         "config_version": config_version(&values),
         "imported_count": imported_count,
-        "reloaded": request.reload_now.unwrap_or(true),
+        "reloaded": reloaded,
+        "restart_required": restart_required,
     }))
     .into_response())
 }
@@ -1216,6 +1319,21 @@ mod tests {
         Arc::new(state)
     }
 
+    fn state_with_auth_credential() -> Arc<ApiState> {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let mut auth = AuthState::disabled();
+        auth.credential = Some(dsa_service_security::create_credential("fixture-credential").unwrap());
+        let state = ApiState::new(
+            Arc::new(PluginHost::new()),
+            Arc::new(RwLock::new(UiRegistry::default())),
+            Arc::new(auth),
+            Arc::new(DesktopProof::disabled()),
+        );
+        state.extensions.insert_arc(db);
+        Arc::new(state)
+    }
+
     async fn call(
         state: Arc<ApiState>,
         method: &str,
@@ -1259,6 +1377,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["reloaded"], false);
+        assert_eq!(updated["restart_required"], true);
         let next = updated["config_version"].as_str().unwrap().to_owned();
         assert_ne!(next, version);
 
@@ -1285,7 +1405,9 @@ mod tests {
 
         let (status, exported) = call(state.clone(), "GET", "/api/v1/system/config/export", None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(exported["content"].as_str().unwrap().contains("LLM_API_KEY=sk-secret"));
+        let exported_content = exported["content"].as_str().unwrap();
+        assert!(exported_content.contains("LLM_API_KEY=***"));
+        assert!(!exported_content.contains("sk-secret"));
 
         let (status, imported) = call(
             state,
@@ -1296,6 +1418,65 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{imported}");
         assert_eq!(imported["imported_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn masked_items_do_not_block_runtime_config_application() {
+        let state = state();
+        let (status, updated) = call(
+            state,
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({
+                "items": [
+                    {"key": "llm_api_key", "value": "***"},
+                    {"key": "scheduler_enabled", "value": true}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["updated_count"], 1);
+        assert_eq!(updated["reloaded"], true);
+        assert_eq!(updated["restart_required"], false);
+    }
+
+    #[tokio::test]
+    async fn updating_admin_auth_config_applies_to_auth_middleware() {
+        let state = state_with_auth_credential();
+        let (status, rejected) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({"items": [{"key": "admin_auth_enabled", "value": true}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(rejected["error"], "invalid_password");
+
+        let current_value = "fixture-credential";
+        let (status, updated) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({
+                "items": [{"key": "admin_auth_enabled", "value": true}],
+                "currentPassword": current_value
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+
+        let response = router_with(state, routes())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/plugins")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

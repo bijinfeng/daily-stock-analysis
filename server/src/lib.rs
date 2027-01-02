@@ -530,6 +530,7 @@ fn api_state(
     ui: Arc<RwLock<UiRegistry>>,
     auth: AuthState,
     desktop: DesktopProof,
+    canonical_database: Option<Arc<Database>>,
     market: Option<Arc<MarketRegistry>>,
     backtest: Option<backtest_core::service::BacktestService>,
     alerts: Option<alert_core::service::AlertService>,
@@ -544,13 +545,30 @@ fn api_state(
     transport: Option<Arc<dyn HttpClient>>,
 ) -> Arc<ApiState> {
     let state = ApiState::new(host, ui, Arc::new(auth), Arc::new(desktop));
-    let database = portfolio
-        .as_ref()
-        .map(|service| service.db.clone())
-        .or_else(|| alerts.as_ref().map(|service| service.db.clone()))
-        .or_else(|| screening.as_ref().map(|service| service.database.clone()));
+    let database = canonical_database.or_else(|| {
+        backtest
+            .as_ref()
+            .map(|service| service.db.clone())
+            .or_else(|| portfolio.as_ref().map(|service| service.db.clone()))
+            .or_else(|| alerts.as_ref().map(|service| service.db.clone()))
+            .or_else(|| screening.as_ref().map(|service| service.database.clone()))
+            .or_else(|| analysis.as_ref().map(|service| service.database().clone()))
+            .or_else(|| decision_signals.as_ref().map(|service| service.database.clone()))
+    });
     if let Some(database) = database {
         state.extensions.insert_arc(database.clone());
+        let auth_state_loaded = match dsa_service_api::load_persisted_auth(&state, &database) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(%error, "persisted authentication state is invalid; startup is fail-closed");
+                false
+            }
+        };
+        let persisted_config = dsa_service_config::load_system_config(&database);
+        dsa_service_api::apply_system_config(&state, &persisted_config);
+        if !auth_state_loaded {
+            dsa_service_api::fail_closed_auth(&state);
+        }
         match dsa_service_agent_api::recover_agent_runs_once(&database) {
             Ok(recovered) if recovered > 0 => {
                 tracing::info!(recovered, "recovered interrupted agent runs")
@@ -727,6 +745,52 @@ pub fn build_router_full_with_desktop(
         ui,
         auth,
         desktop,
+        None,
+        market,
+        backtest,
+        alerts,
+        portfolio,
+        analysis,
+        decision_signals,
+        notify,
+        screening,
+        llm,
+        usage,
+        search,
+        Some(probe_transport),
+    );
+    router_with(state, domain_routes())
+}
+
+/// Full router constructor for hosts that have a canonical shared database.
+/// The canonical database is used for auth/config state even if optional domain
+/// services are absent or expose their own database handles.
+#[allow(clippy::too_many_arguments)]
+pub fn build_router_full_with_desktop_and_database(
+    host: Arc<PluginHost>,
+    ui: Arc<RwLock<UiRegistry>>,
+    auth: AuthState,
+    desktop: DesktopProof,
+    database: Arc<Database>,
+    market: Option<Arc<MarketRegistry>>,
+    backtest: Option<backtest_core::service::BacktestService>,
+    alerts: Option<alert_core::service::AlertService>,
+    portfolio: Option<portfolio_core::service::PortfolioService>,
+    analysis: Option<analysis_core::service::AnalysisService>,
+    decision_signals: Option<decision_signals_core::DecisionSignals>,
+    notify: Option<notify_core::service::NotifyService>,
+    screening: Option<screening_core::ScreeningService>,
+    llm: Option<llm_core::LlmRegistry>,
+    usage: Option<usage_core::UsageService>,
+    search: Option<search_core::SearchRegistry>,
+) -> Router {
+    let probe_transport: Arc<dyn HttpClient> = Arc::new(LiveHttpClient::new(egress_policy()));
+    let state = api_state(
+        host,
+        ui,
+        auth,
+        desktop,
+        Some(database),
         market,
         backtest,
         alerts,
@@ -821,6 +885,7 @@ pub async fn bind_local_full(
         ui,
         auth,
         desktop,
+        None,
         market,
         backtest,
         alerts,
@@ -886,11 +951,12 @@ where
     let ui = Arc::new(RwLock::new(default_ui_registry()));
     let auth = AuthState::disabled();
     let desktop = DesktopProof::disabled();
-    let app = build_router_full_with_desktop(
+    let app = build_router_full_with_desktop_and_database(
         host.clone(),
         ui,
         auth,
         desktop,
+        builtin.database.clone(),
         Some(builtin.market_registry.clone()),
         builtin.backtest.clone(),
         builtin.alerts.clone(),
@@ -988,6 +1054,78 @@ mod tests {
         assert_eq!(row.0, "failed");
         assert!(row.1.as_deref().unwrap().contains("interrupted"));
         assert!(row.2.is_some());
+    }
+
+    #[tokio::test]
+    async fn persisted_admin_auth_config_applies_during_router_bootstrap() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("admin_auth_enabled".to_owned(), serde_json::json!(true));
+        dsa_service_config::save_system_config(&runtime.database, &values).unwrap();
+
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            Some(runtime.market_registry),
+            runtime.backtest,
+            runtime.alerts,
+            runtime.portfolio,
+            runtime.analysis,
+            runtime.decision_signals,
+            runtime.notify,
+            runtime.screening,
+            None,
+            None,
+            None,
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/plugins")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn backtest_only_composition_loads_persisted_auth_from_backtest_database() {
+        let host = Arc::new(PluginHost::new());
+        let runtime = fixture_runtime_with(&host, Arc::new(FixtureTransport::default()));
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("admin_auth_enabled".to_owned(), serde_json::json!(true));
+        dsa_service_config::save_system_config(&runtime.database, &values).unwrap();
+
+        let app = build_router_full(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            None,
+            runtime.backtest,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/plugins")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]
@@ -1455,6 +1593,7 @@ mod tests {
             Arc::new(RwLock::new(default_ui_registry())),
             AuthState::disabled(),
             DesktopProof::disabled(),
+            None,
             None,
             None,
             None,
