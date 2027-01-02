@@ -200,24 +200,29 @@ impl MarketDataProvider for StooqProvider {
         .await
     }
 
-    fn supports(&self, symbol: &str, _operation: ProviderOperation) -> bool {
+    fn supports(&self, symbol: &str, operation: ProviderOperation) -> bool {
         matches!(
-            market_core::symbol::market_of(symbol),
-            market_core::symbol::Market::Us
+            (market_core::symbol::market_of(symbol), operation),
+            (market_core::symbol::Market::Us, ProviderOperation::History)
         )
     }
 
     fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
         let market = market_core::symbol::market_of(symbol);
+        let availability = match (market, operation) {
+            (market_core::symbol::Market::Us, ProviderOperation::History) => {
+                CapabilityAvailability::Available
+            }
+            (market_core::symbol::Market::Us, ProviderOperation::Quote) => {
+                CapabilityAvailability::Unavailable(CapabilityUnavailable::NotImplemented)
+            }
+            _ => CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket),
+        };
         ProviderCapability {
             provider: self.id().into(),
             market,
             operation,
-            availability: if self.supports(symbol, operation) {
-                CapabilityAvailability::Available
-            } else {
-                CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
-            },
+            availability,
             units: DataUnits {
                 volume: VolumeUnit::Native,
                 amount: AmountUnit::Unavailable,
@@ -315,6 +320,11 @@ mod tests {
                 volume: VolumeUnit::Native,
                 amount: AmountUnit::Unavailable
             }
+        );
+        let quote = provider.capability("AAPL", ProviderOperation::Quote);
+        assert_eq!(
+            quote.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::NotImplemented)
         );
         assert_eq!(
             us.adjustment,

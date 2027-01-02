@@ -138,7 +138,9 @@ impl TencentProvider {
 
 fn volume_unit(symbol: &str) -> VolumeUnit {
     match market_core::symbol::market_of(symbol) {
-        market_core::symbol::Market::Cn => VolumeUnit::Lots,
+        market_core::symbol::Market::Cn
+            if !market_core::symbol::normalize(symbol).starts_with("688") => VolumeUnit::Lots,
+        market_core::symbol::Market::Cn => VolumeUnit::Shares,
         market_core::symbol::Market::Hk => VolumeUnit::Native,
         _ => VolumeUnit::Native,
     }
@@ -379,6 +381,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hk[0].volume, 2.0);
+    }
+
+    #[test]
+    fn star_quote_and_history_volumes_are_already_shares() {
+        let quote_body = "v_sh688001=\"1~华兴源创~688001~10.00~9.00~0~2~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~2026-12-28 15:00:00~1.0~0.1~0~0~0~0~0~0~0~100.0\";";
+        let quote = TencentProvider::parse_quote("688001", quote_body).unwrap();
+        assert_eq!(quote.volume, 2.0);
+
+        let history = TencentProvider::parse_history(
+            "688001",
+            "date,open,close,high,low,volume,amount\n2026-12-28,10,11,12,9,2,20\n",
+        )
+        .unwrap();
+        assert_eq!(history[0].volume, 2.0);
     }
 
     #[test]

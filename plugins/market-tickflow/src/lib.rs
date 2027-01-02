@@ -210,15 +210,18 @@ impl TickflowProvider {
     fn capability_for(&self, raw: &str, operation: ProviderOperation) -> ProviderCapability {
         let market = symbol::market_of(raw);
         let supported = market == symbol::Market::Cn && Self::tickflow_symbol(raw).is_some();
+        let availability = if !supported {
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+        } else if self.key().is_err() {
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::MissingConfiguration)
+        } else {
+            CapabilityAvailability::Available
+        };
         ProviderCapability {
             provider: self.id().into(),
             market,
             operation,
-            availability: if supported {
-                CapabilityAvailability::Available
-            } else {
-                CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
-            },
+            availability,
             units: DataUnits {
                 volume: VolumeUnit::Shares,
                 amount: AmountUnit::Currency,
@@ -296,8 +299,8 @@ impl MarketDataProvider for TickflowProvider {
         .await
     }
 
-    fn supports(&self, symbol: &str, _operation: market_core::ProviderOperation) -> bool {
-        Self::tickflow_symbol(symbol).is_some()
+    fn supports(&self, symbol: &str, operation: market_core::ProviderOperation) -> bool {
+        self.capability(symbol, operation).is_available()
     }
 
     fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
@@ -400,15 +403,38 @@ mod tests {
     }
 
     #[test]
-    fn declares_only_unadjusted_cn_capabilities() {
+    fn missing_api_key_makes_supported_symbols_unavailable() {
         use market_core::{
-            AdjustmentMode, CapabilityAvailability, CapabilityUnavailable, ProviderOperation,
-            VolumeUnit,
+            CapabilityAvailability, CapabilityUnavailable, ProviderOperation,
         };
 
         let provider = TickflowProvider::new(Arc::new(NoopHttpClient), None);
+        let capability = provider.capability("600519", ProviderOperation::History);
+        assert_eq!(
+            capability.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::MissingConfiguration)
+        );
+        assert!(!provider.supports("600519", ProviderOperation::History));
+
+        let blank_provider = TickflowProvider::new(Arc::new(NoopHttpClient), Some("  ".into()));
+        let blank = blank_provider.capability("600519", ProviderOperation::Quote);
+        assert_eq!(
+            blank.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::MissingConfiguration)
+        );
+        assert!(!blank_provider.supports("600519", ProviderOperation::Quote));
+    }
+
+    #[test]
+    fn configured_api_key_keeps_supported_symbols_available() {
+        use market_core::{
+            AdjustmentMode, CapabilityAvailability, ProviderOperation, VolumeUnit,
+        };
+
+        let provider = TickflowProvider::new(Arc::new(NoopHttpClient), Some(" test-key ".into()));
         let cn = provider.capability("600519", ProviderOperation::History);
         assert_eq!(cn.availability, CapabilityAvailability::Available);
+        assert!(provider.supports("600519", ProviderOperation::History));
         assert_eq!(cn.units.volume, VolumeUnit::Shares);
         assert_eq!(cn.adjustment.mode, AdjustmentMode::None);
         assert_eq!(cn.adjustment.factor, None);
@@ -417,9 +443,12 @@ mod tests {
 
         for symbol in ["HK00700", "AAPL"] {
             let capability = provider.capability(symbol, ProviderOperation::Quote);
+            assert!(!provider.supports(symbol, ProviderOperation::Quote));
             assert_eq!(
                 capability.availability,
-                CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+                CapabilityAvailability::Unavailable(
+                    market_core::CapabilityUnavailable::UnsupportedMarket
+                )
             );
         }
     }

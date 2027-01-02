@@ -1,6 +1,5 @@
 //! yfinance adapter. yfinance wraps Yahoo Finance's chart API; the Rust plugin
-//! calls `query1.finance.yahoo.com/v8/finance/chart/{symbol}` directly, plus the
-//! Stooq CSV fallback yfinance uses for US symbols.
+//! calls `query1.finance.yahoo.com/v8/finance/chart/{symbol}` directly.
 
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginError, PluginManifest, Result};
