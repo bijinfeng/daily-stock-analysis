@@ -679,28 +679,25 @@ fn strip_tags(value: &str) -> String {
     decode_entities(&out).trim().to_owned()
 }
 
+fn tag_text_candidates(block: &str, tags: &[&str]) -> Vec<String> {
+    tags.iter()
+        .filter_map(|tag| {
+            let open = format!("<{tag}");
+            let start = block.find(&open)?;
+            let after = &block[start + open.len()..];
+            let gt = after.find('>')?;
+            let rest = &after[gt + 1..];
+            let close = format!("</{tag}>");
+            let end = rest.find(&close)?;
+            let raw = strip_cdata(&rest[..end]);
+            let text = strip_tags(&raw);
+            (!text.is_empty()).then_some(text)
+        })
+        .collect()
+}
+
 fn tag_text(block: &str, tags: &[&str]) -> Option<String> {
-    for tag in tags {
-        let open = format!("<{tag}");
-        let Some(start) = block.find(&open) else {
-            continue;
-        };
-        let after = &block[start + open.len()..];
-        let Some(gt) = after.find('>') else {
-            continue;
-        };
-        let rest = &after[gt + 1..];
-        let close = format!("</{tag}>");
-        let Some(end) = rest.find(&close) else {
-            continue;
-        };
-        let raw = strip_cdata(&rest[..end]);
-        let text = strip_tags(&raw);
-        if !text.is_empty() {
-            return Some(text);
-        }
-    }
-    None
+    tag_text_candidates(block, tags).into_iter().next()
 }
 
 fn atom_link(block: &str) -> Option<String> {
@@ -764,6 +761,15 @@ fn normalize_newsnow_timestamp(value: &Value) -> Option<String> {
         .map(|date| date.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
+fn normalize_newsnow_date(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => normalize_published_at(text)
+            .or_else(|| normalize_newsnow_timestamp(value)),
+        Value::Number(_) => normalize_newsnow_timestamp(value),
+        _ => None,
+    }
+}
+
 fn parse_xml_feed(body: &str) -> Vec<FeedEntry> {
     let mut raw_blocks = blocks(body, "<item", "</item>");
     if raw_blocks.is_empty() {
@@ -780,8 +786,9 @@ fn parse_xml_feed(body: &str) -> Vec<FeedEntry> {
                 return None;
             }
             let summary = tag_text(block, &["description", "summary", "content"]);
-            let published_at = tag_text(block, &["pubDate", "published", "updated"])
-                .and_then(|value| normalize_published_at(&value));
+            let published_at = tag_text_candidates(block, &["pubDate", "published", "updated"])
+                .into_iter()
+                .find_map(|value| normalize_published_at(&value));
             let source = tag_text(block, &["source"]);
             Some(FeedEntry {
                 title,
@@ -835,12 +842,7 @@ fn parse_newsnow(body: &str) -> Vec<FeedEntry> {
                 .map(|text| text.trim().to_owned());
             let published_at = ["publishedAt", "pubDate", "time"]
                 .iter()
-                .find_map(|key| item.get(*key))
-                .and_then(|value| match value {
-                    Value::String(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .and_then(normalize_published_at)
+                .find_map(|key| item.get(*key).and_then(normalize_newsnow_date))
                 .or_else(|| item.get("timestamp").and_then(normalize_newsnow_timestamp));
             Some(FeedEntry {
                 title,
@@ -924,7 +926,7 @@ async fn fetch_search_entries(
     match outcome {
         Ok(response) => Ok(feed_entries_from_search(response)),
         Err(error) => {
-            let message = format!("{error:?}");
+            let message = error.to_string();
             let api_error = map_search_error(&error);
             Err(SourceFetchError {
                 error: api_error,
@@ -1244,6 +1246,13 @@ fn mark_source_success(
     Ok(())
 }
 
+fn append_status_persistence_error(message: String, result: Result<(), ApiError>) -> String {
+    match result {
+        Ok(()) => message,
+        Err(error) => format!("{message}; status persistence failed: {error:?}"),
+    }
+}
+
 async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
     let db = database(&state)?;
     let sources = {
@@ -1277,11 +1286,15 @@ async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>
         };
         match fetched {
             Err(failure) => {
-                let _ = mark_source_failed(&conn, source.id, &failure.message, &now);
+                let fetch_message = failure.message;
+                let message = append_status_persistence_error(
+                    fetch_message.clone(),
+                    mark_source_failed(&conn, source.id, &fetch_message, &now),
+                );
                 results.push(json!({
                     "ok": false,
                     "source_id": source.id,
-                    "error": failure.message,
+                    "error": message,
                 }));
             }
             Ok(entries) => {
@@ -1298,7 +1311,10 @@ async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>
                 match persisted {
                     Err(error) => {
                         let message = format!("{error:?}");
-                        let _ = mark_source_failed(&conn, source.id, &message, &now);
+                        let message = append_status_persistence_error(
+                            message.clone(),
+                            mark_source_failed(&conn, source.id, &message, &now),
+                        );
                         results.push(json!({
                             "ok": false,
                             "source_id": source.id,
@@ -1308,8 +1324,11 @@ async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>
                     Ok((saved, news_saved)) => {
                         saved_total += saved;
                         if let Err(error) = mark_source_success(&conn, source.id, &now) {
-                            let message = format!("{error:?}");
-                            let _ = mark_source_failed(&conn, source.id, &message, &now);
+                            let message = format!("status persistence failed: {error:?}");
+                            let message = append_status_persistence_error(
+                                message.clone(),
+                                mark_source_failed(&conn, source.id, &message, &now),
+                            );
                             results.push(json!({
                                 "ok": false,
                                 "source_id": source.id,
@@ -2171,6 +2190,7 @@ mod tests {
         let failed = results.iter().find(|item| item["source_id"] == search_id).unwrap();
         let succeeded = results.iter().find(|item| item["source_id"] == healthy_id).unwrap();
         assert_eq!(failed["ok"], false);
+        assert_eq!(failed["error"], "upstream error: stub failure");
         assert_eq!(succeeded["ok"], true);
 
         let (state_without_registry, transport) = state();
@@ -2492,6 +2512,8 @@ mod tests {
             <pubDate>2026-12-30</pubDate></item>\
             <item><title>Epoch seconds</title><link>https://example.com/4</link>\
             <pubDate>1798588800</pubDate></item>\
+            <item><title>Fallback published</title><link>https://example.com/5</link>\
+            <published>not-a-date</published><updated>2026-12-30T00:00:00Z</updated></item>\
             </channel></rss>";
         let entries = parse_xml_feed(xml);
         let dates: Vec<_> = entries
@@ -2502,6 +2524,7 @@ mod tests {
         assert_eq!(dates[1], Some("2026-12-30T00:00:00Z"));
         assert_eq!(dates[2], Some("2026-12-30T00:00:00Z"));
         assert_eq!(dates[3], None);
+        assert_eq!(dates[4], Some("2026-12-30T00:00:00Z"));
 
         let atom = "<feed><entry><title>Atom item</title>\
             <link href=\"https://example.com/atom\"/><updated>2026-12-30T08:00:00+08:00</updated>\
@@ -2520,7 +2543,9 @@ mod tests {
                 {"title":"NewsNow upper millis","url":"https://example.com/7","timestamp":100000000000},
                 {"title":"NewsNow negative millis","url":"https://example.com/8","timestamp":-1000},
                 {"title":"NewsNow too large","url":"https://example.com/9","timestamp":9223372036854775807},
-                {"title":"NewsNow date","url":"https://example.com/10","publishedAt":"2026-12-30"}]"#,
+                {"title":"NewsNow numeric pubDate","url":"https://example.com/10","pubDate":1798588800000},
+                {"title":"NewsNow fallback field","url":"https://example.com/11","publishedAt":"not-a-date","pubDate":"2026-12-30"},
+                {"title":"NewsNow date","url":"https://example.com/12","publishedAt":"2026-12-30"}]"#,
         );
         assert_eq!(
             newsnow[0].published_at.as_deref(),
@@ -2541,6 +2566,14 @@ mod tests {
         assert_eq!(newsnow[4].published_at, None);
         assert_eq!(
             newsnow[5].published_at.as_deref(),
+            Some("2026-12-30T00:00:00Z")
+        );
+        assert_eq!(
+            newsnow[6].published_at.as_deref(),
+            Some("2026-12-30T00:00:00Z")
+        );
+        assert_eq!(
+            newsnow[7].published_at.as_deref(),
             Some("2026-12-30T00:00:00Z")
         );
 
@@ -2645,6 +2678,54 @@ mod tests {
         let unknown = rows.iter().find(|item| item["title"] == "Unknown timestamp").unwrap();
         assert_eq!(boundary["published_at"], "1973-03-03T09:46:39Z");
         assert!(unknown["published_at"].is_null());
+    }
+
+    #[tokio::test]
+    async fn fetch_enabled_reports_failure_status_persistence_errors() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/status-failure.xml",
+            FixtureResponse {
+                status: 500,
+                headers: HashMap::new(),
+                body: "upstream failure".into(),
+            },
+        );
+        let (_, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Status failure persistence",
+                "url": "https://example.com/status-failure.xml",
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert!(created["id"].is_number());
+        state
+            .extension::<Database>()
+            .unwrap()
+            .connection()
+            .unwrap()
+            .execute(
+                "CREATE TRIGGER fail_intelligence_source_failure_status BEFORE UPDATE ON intelligence_sources BEGIN SELECT RAISE(ABORT, 'failure status blocked'); END",
+                [],
+            )
+            .unwrap();
+
+        let (status, result) = call(
+            state,
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["results"][0]["ok"], false);
+        let error = result["results"][0]["error"].as_str().unwrap();
+        assert!(error.contains("upstream HTTP 500"));
+        assert!(error.contains("status persistence failed"));
     }
 
     #[tokio::test]
