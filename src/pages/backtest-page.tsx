@@ -1,4 +1,6 @@
-import { Scroll, Text, View, resource, signal } from "nsh";
+import { Scroll, Text, View, effect, resource, signal } from "nsh";
+import { navigateQuery, routeUrl } from "../router";
+import { decodeBacktestQuery, encodeBacktestQuery, validFilterDate } from "../route-query";
 import { Icon } from "nsh-icon";
 import {
   Activity,
@@ -898,7 +900,7 @@ function EvaluationSummary(props: { summary: BacktestSummary }) {
 function ResultDetailCard(props: { item: BacktestResultItem }) {
   const item = () => props.item;
   return (
-    <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
+    <View accessibilityLabel="后验明细" class="gap-3 rounded-(--radius-md) border border-border bg-card p-3">
       <View class="flex-row flex-wrap items-center justify-between gap-2">
         <Text class="text-sm font-semibold text-foreground">
           {item().stock_name ?? item().code} · 后验明细
@@ -908,7 +910,7 @@ function ResultDetailCard(props: { item: BacktestResultItem }) {
           <Badge variant="secondary">{evalStatusText(item().eval_status)}</Badge>
         </View>
       </View>
-      <View class="flex-row flex-wrap gap-3">
+      <View class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCell label="分析时间" value={fmtDateTime(item().analysis_created_at)} />
         <MetricCell label="评估窗口" value={`${item().eval_window_days} 个交易日`} />
         <MetricCell label="评估引擎" value={item().engine_version} />
@@ -926,7 +928,7 @@ function ResultDetailCard(props: { item: BacktestResultItem }) {
         <MetricCell label="止损触发" value={hitText(item().hit_stop_loss)} />
         <MetricCell label="止盈触发" value={hitText(item().hit_take_profit)} />
       </View>
-      <View class="flex-row flex-wrap gap-3">
+      <View class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCell label="模拟入场" value={fmtPrice(item().simulated_entry_price)} />
         <MetricCell label="模拟出场" value={fmtPrice(item().simulated_exit_price)} />
         <MetricCell
@@ -952,14 +954,26 @@ function EvaluationTab() {
   const tick = signal(0);
   const page = signal(1);
 
-  const codeInput = signal("");
-  const windowInput = signal("");
-  const fromInput = signal("");
-  const toInput = signal("");
+  const initial = decodeBacktestQuery(routeUrl());
+  const codeInput = signal(initial.code);
+  const windowInput = signal(initial.window === null ? "" : String(initial.window));
+  const fromInput = signal(initial.from);
+  const toInput = signal(initial.to);
   const filterError = signal("");
-  const applied = signal({ code: "", window: null as number | null, from: "", to: "" });
+  const applied = signal(initial);
 
   const expanded = signal<number | null>(null);
+  effect(() => {
+    const next = decodeBacktestQuery(routeUrl());
+    applied.set(next);
+    codeInput.set(next.code);
+    windowInput.set(next.window === null ? "" : String(next.window));
+    fromInput.set(next.from);
+    toInput.set(next.to);
+    filterError.set("");
+    expanded.set(null);
+    page.set(1);
+  });
 
   const runCode = signal("");
   const runWindow = signal<number | null>(10);
@@ -1041,23 +1055,24 @@ function EvaluationTab() {
       filterError.set("开始日期不能晚于结束日期");
       return;
     }
-    if (from && !/^\d{4}-\d{2}-\d{2}$/.test(from)) {
+    if (from && !validFilterDate(from)) {
       filterError.set("开始日期格式应为 YYYY-MM-DD");
       return;
     }
-    if (to && !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+    if (to && !validFilterDate(to)) {
       filterError.set("结束日期格式应为 YYYY-MM-DD");
       return;
     }
     filterError.set("");
     expanded.set(null);
     page.set(1);
-    applied.set({
+    navigateQuery(encodeBacktestQuery({
+      tab: "evaluation",
       code: codeInput().trim().toUpperCase(),
       window: windowInput() === "" ? null : Number(windowInput()),
       from,
       to,
-    });
+    }));
     tick.set(tick() + 1);
   };
 
@@ -1069,7 +1084,7 @@ function EvaluationTab() {
     filterError.set("");
     expanded.set(null);
     page.set(1);
-    applied.set({ code: "", window: null, from: "", to: "" });
+    navigateQuery(encodeBacktestQuery({ tab: "evaluation", code: "", window: null, from: "", to: "" }));
     tick.set(tick() + 1);
   };
 
@@ -1173,6 +1188,9 @@ function EvaluationTab() {
         </If>
       </View>
 
+      <If when={applied().from !== "" || applied().to !== ""}>
+        <Text class="text-xs text-muted-foreground">日期仅筛选后验结果；整体与个股绩效按评估窗口汇总，不受日期范围限制。</Text>
+      </If>
       <SectionHeading
         title="绩效汇总"
         meta={perf() && !perf.error() ? `窗口 ${perf()!.eval_window_days} 日 · ${perf()!.engine_version}` : "全部已评估建议"}
@@ -1199,7 +1217,7 @@ function EvaluationTab() {
           <ErrorAlert title="无法加载个股绩效" error={stockPerfError()} onRetry={() => stockPerf.refetch()} />
         </If>
         <If when={stockPerf()}>
-          <View class="flex-row flex-wrap items-center gap-3 rounded-(--radius-md) border border-border bg-card px-3 py-2">
+          <View accessibilityLabel="个股绩效汇总" class="grid grid-cols-2 items-center gap-3 rounded-(--radius-md) border border-border bg-card px-3 py-2 sm:grid-cols-3 xl:grid-cols-6">
             <Badge variant="secondary" presentation="dot">个股绩效 {applied().code}</Badge>
             <MetricCell label="样本" value={String(stockPerf()!.total_evaluations)} />
             <MetricCell label="命中率" value={fmtRate(stockPerf()!.direction_accuracy_pct)} />
@@ -1218,6 +1236,7 @@ function EvaluationTab() {
           <Input
             value={codeInput()}
             onChange={({ value }) => codeInput.set(value)}
+            onSubmit={applyFilters}
             placeholder="例如 600519"
             accessibilityLabel="筛选代码"
           />
@@ -1228,7 +1247,7 @@ function EvaluationTab() {
             items={EVAL_WINDOW_ITEMS}
             value={windowInput() || ""}
             onChange={({ value }) => windowInput.set(value ?? "")}
-            accessibilityLabel="评估窗口"
+            accessibilityLabel="后验筛选窗口"
           />
         </Field>
         <Field class="min-w-0">
@@ -1236,6 +1255,7 @@ function EvaluationTab() {
           <Input
             value={fromInput()}
             onChange={({ value }) => fromInput.set(value)}
+            onSubmit={applyFilters}
             placeholder="YYYY-MM-DD"
             accessibilityLabel="后验开始日期"
           />
@@ -1245,6 +1265,7 @@ function EvaluationTab() {
           <Input
             value={toInput()}
             onChange={({ value }) => toInput.set(value)}
+            onSubmit={applyFilters}
             placeholder="YYYY-MM-DD"
             accessibilityLabel="后验结束日期"
           />
@@ -1401,6 +1422,7 @@ function EvaluationRow(props: { item: BacktestResultItem; expanded: boolean; onT
           iconOnly
           size="xs"
           onPress={props.onToggle}
+          accessibilityState={{ expanded: props.expanded }}
           accessibilityLabel={props.expanded ? `收起后验明细 ${item().analysis_history_id}` : `展开后验明细 ${item().analysis_history_id}`}
         >
           <Icon icon={props.expanded ? ChevronUp : ChevronDown} size={14} class="text-current" />
@@ -1422,7 +1444,7 @@ function localizedBacktestWarning(value: string): string {
 }
 
 export function BacktestPage() {
-  const tab = signal("parameterized");
+  const tab = () => decodeBacktestQuery(routeUrl()).tab;
   const strategies = resource(async ({ signal: abort }) => {
     const response = await fetchBacktestStrategies(abort);
     return response.strategies;
@@ -1461,7 +1483,7 @@ export function BacktestPage() {
         <LoadingCard rows={4} label="正在加载回测策略" />
       </If>
       <If when={strategies() && !strategies.error()}>
-        <Tabs value={tab()} onChange={({ value }) => tab.set(value)} class="min-h-0">
+        <Tabs value={tab()} onChange={({ value }) => navigateQuery(encodeBacktestQuery({ ...decodeBacktestQuery(routeUrl()), tab: value }))} class="min-h-0">
           <TabsList variant="line" size="sm" accessibilityLabel="回测视图">
             <TabsTrigger value="parameterized" selected={tab() === "parameterized"}>参数回测</TabsTrigger>
             <TabsTrigger value="evaluation" selected={tab() === "evaluation"}>建议后验</TabsTrigger>
