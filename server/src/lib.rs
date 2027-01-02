@@ -449,12 +449,13 @@ pub fn register_builtin_plugins_with(
         }
         Some(agent)
     };
-    let bot_runtime = bot::register_bot_plugins(
+    let bot_runtime = bot::register_bot_plugins_with_llm(
         host,
         transport.clone(),
         database.clone(),
         Some(registry.clone()),
         Some(analysis_service.clone()),
+        Some(llm_registry.clone()),
         #[cfg(feature = "agent-core")]
         agent_service.clone(),
     );
