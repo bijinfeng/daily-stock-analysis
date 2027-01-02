@@ -94,6 +94,17 @@ fn exact(value: f64) -> Result<f64> {
 /// Events are sorted by date and a fixed same-day order: cash, corporate
 /// actions, then trades. This mirrors upstream `_replay_account`.
 pub fn replay(events: &[LedgerEvent], cost_method: &str) -> Result<ReplayResult> {
+    replay_with_observer(events, cost_method, |_, _, _, _, _| {})
+}
+
+/// Observe successful native trade flows during the same replay. Observers get
+/// values only, never mutable ledger state. Cash/actions retain their existing
+/// ordering and accounting, and failed trades are not reported.
+pub(crate) fn replay_with_observer(
+    events: &[LedgerEvent],
+    cost_method: &str,
+    mut observe_trade: impl FnMut(NaiveDate, &str, f64, f64, f64),
+) -> Result<ReplayResult> {
     let method = match cost_method.trim().to_lowercase().as_str() {
         "fifo" => "fifo",
         "avg" | "average" => "avg",
@@ -167,6 +178,7 @@ pub fn replay(events: &[LedgerEvent], cost_method: &str) -> Result<ReplayResult>
                 let key = (symbol.trim().to_uppercase(), market.trim().to_lowercase(), currency.clone());
                 let gross = quantity * price;
                 let _ = id;
+                let mut realized_increment = 0.0;
                 match side {
                     Side::Buy => {
                         let balance = cash.entry(currency.clone()).or_default();
@@ -206,11 +218,13 @@ pub fn replay(events: &[LedgerEvent], cost_method: &str) -> Result<ReplayResult>
                             }
                             basis
                         };
-                        realized += (gross - fee - tax) - cost_basis;
+                        realized_increment = (gross - fee - tax) - cost_basis;
+                        realized += realized_increment;
                     }
                 }
                 fees += fee;
                 taxes += tax;
+                observe_trade(trade_date, &currency, realized_increment, fee, tax);
             }
             LedgerEvent::CorporateAction {
                 symbol,
@@ -461,6 +475,64 @@ mod tests {
         let result = replay(&events, "fifo").unwrap();
         // Dividend precedes the same-day buy, so no shares are held yet.
         assert_eq!(result.cash.get("CNY").copied().unwrap_or(0.0), -100.0);
+    }
+
+    #[test]
+    fn observer_reports_native_trade_increments_in_ledger_order_without_changing_results() {
+        for (raw_currency, normalized) in [(" usd ", "USD"), ("", "CNY")] {
+            let mut events = vec![
+                trade(3, 3, Side::Sell, 1., 100., 3., 4.),
+                trade(2, 2, Side::Buy, 1., 200., 1., 2.),
+                LedgerEvent::CorporateAction { id: 4, effective_date: date(3),
+                    symbol: "600519".into(), market: "cn".into(), currency: raw_currency.into(),
+                    action_type: "split_adjustment".into(), cash_dividend_per_share: None, split_ratio: Some(2.) },
+                trade(1, 1, Side::Buy, 1., 100., 1., 2.),
+            ];
+            for event in &mut events {
+                if let LedgerEvent::Trade { currency, .. } = event { *currency = raw_currency.into(); }
+            }
+            for (method, expected) in [("fifo", 41.5), ("avg", 16.5)] {
+                let mut observed = Vec::new();
+                let result = replay_with_observer(&events, method, |date, currency, realized, fee, tax| {
+                    observed.push((date, currency.to_owned(), realized, fee, tax));
+                }).unwrap();
+                assert_eq!(result, replay(&events, method).unwrap());
+                assert_eq!(result.realized_pnl, expected);
+                assert_eq!(result.fees, 5.);
+                assert_eq!(result.taxes, 8.);
+                assert_eq!(observed, vec![
+                    (date(1), normalized.into(), 0., 1., 2.),
+                    (date(2), normalized.into(), 0., 1., 2.),
+                    (date(3), normalized.into(), expected, 3., 4.),
+                ]);
+            }
+        }
+    }
+
+    #[test]
+    fn observer_never_reports_a_failed_trade() {
+        let events = vec![trade(1, 1, Side::Buy, 1., 100., 0., 0.), trade(2, 2, Side::Sell, 2., 100., 0., 0.)];
+        for method in ["fifo", "avg"] {
+            let mut calls = 0;
+            assert!(matches!(replay_with_observer(&events, method, |_, _, _, _, _| calls += 1), Err(PortfolioError::Oversell(_))));
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn observer_is_called_once_per_trade_at_scale() {
+        let events: Vec<_> = (0..4000).map(|i| LedgerEvent::Trade {
+            id: i, trade_date: date(1) + chrono::Duration::days(i),
+            symbol: "fixture".into(), market: "us".into(), currency: "USD".into(),
+            side: if i % 2 == 0 { Side::Buy } else { Side::Sell },
+            quantity: 1., price: 100. + (i % 2) as f64, fee: 0., tax: 0.,
+        }).collect();
+        for method in ["fifo", "avg"] {
+            let mut calls = 0;
+            let result = replay_with_observer(&events, method, |_, _, _, _, _| calls += 1).unwrap();
+            assert_eq!(calls, 4000);
+            assert_eq!(result.realized_pnl, 2000.);
+        }
     }
 
     #[test]

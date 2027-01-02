@@ -8,11 +8,9 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ledger::{LedgerEvent, ReplayResult, Side, replay};
+use crate::ledger::{LedgerEvent, Side, replay, replay_with_observer};
 
 pub const VALID_MARKETS: &[&str] = &["cn", "hk", "us", "jp", "kr", "tw", "au"];
-const QUANTITY_EPSILON: f64 = 1e-6;
-
 pub type Result<T> = std::result::Result<T, PortfolioError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -202,7 +200,20 @@ pub struct AccountSnapshot {
     pub fx_stale: bool,
     pub positions: Vec<Position>,
     pub fx_rates: Vec<FxValuation>,
+    /// Recognition inputs are separate from balance valuation inputs.
+    #[serde(default)]
+    pub event_fx_rates: Vec<EventFxValuation>,
+    /// Balance-only quality, independent of historical recognition inputs.
+    #[serde(default)]
+    pub valuation_quality: String,
     pub data_quality: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventFxValuation {
+    pub event_date: String,
+    #[serde(flatten)]
+    pub quote: FxValuation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +230,8 @@ pub struct PortfolioSnapshot {
     pub fee_total: Option<f64>,
     pub tax_total: Option<f64>,
     pub fx_stale: bool,
+    #[serde(default)]
+    pub valuation_quality: String,
     pub data_quality: String,
     pub limitations: Vec<String>,
     pub accounts: Vec<AccountSnapshot>,
@@ -257,6 +270,7 @@ pub struct QuotePrice {
 }
 
 type ValuationInputs = BTreeMap<(String, String), DatedValue>;
+type FxHistory = BTreeMap<(String, String), BTreeMap<NaiveDate, DatedValue>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EquityHistory {
@@ -455,7 +469,29 @@ impl PortfolioService {
     }
 
     pub fn record_trade(&self, input: &TradeInput) -> Result<i64> {
-        let account = self.require_active_account(input.account_id)?;
+        // Serialize validation and insertion across both shared mutex owners and
+        // independently opened SQLite connections. Every error rolls back.
+        let mut conn = self.db.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (account_market, account_base, active): (String, String, bool) = tx
+            .query_row(
+                "SELECT market, base_currency, is_active FROM portfolio_accounts WHERE id=?1",
+                params![input.account_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? != 0)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                PortfolioError::NotFound(format!(
+                    "portfolio account not found: {}",
+                    input.account_id
+                ))
+            })?;
+        if !active {
+            return Err(PortfolioError::NotFound(format!(
+                "portfolio account is inactive: {}",
+                input.account_id
+            )));
+        }
         let side = match input.side.trim().to_lowercase().as_str() {
             "buy" => Side::Buy,
             "sell" => Side::Sell,
@@ -470,34 +506,16 @@ impl PortfolioService {
         if symbol.is_empty() {
             return Err(PortfolioError::Validation("symbol is required".into()));
         }
-        let market = normalize_market(input.market.as_deref().unwrap_or(&account.market))?;
-        let currency =
-            normalize_currency(input.currency.as_deref().unwrap_or(&account.base_currency))?;
-        if side == Side::Sell {
-            self.ensure_not_oversell(&PortfolioTradeInsert {
-                account_id: input.account_id,
-                symbol: &symbol,
-                market: &market,
-                currency: &currency,
-                trade_date: input.trade_date,
-                side,
-                quantity: input.quantity,
-                price: input.price,
-                fee: input.fee,
-                tax: input.tax,
-                _trade_uid: input.trade_uid.as_deref(),
-                _note: input.note.as_deref(),
-            })?;
-        }
+        let market = normalize_market(input.market.as_deref().unwrap_or(&account_market))?;
+        let currency = normalize_currency(input.currency.as_deref().unwrap_or(&account_base))?;
         let now = Utc::now().naive_utc().to_string();
-        let conn = self.db.connection()?;
         if let Some(uid) = input
             .trade_uid
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            let exists: Option<i64> = conn
+            let exists: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM portfolio_trades WHERE account_id=?1 AND trade_uid=?2",
                     params![input.account_id, uid],
@@ -514,7 +532,7 @@ impl PortfolioService {
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            let exists: Option<i64> = conn
+            let exists: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM portfolio_trades WHERE account_id=?1 AND dedup_hash=?2",
                     params![input.account_id, hash],
@@ -525,7 +543,7 @@ impl PortfolioService {
                 return Err(PortfolioError::Conflict("duplicate dedup_hash".into()));
             }
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO portfolio_trades (account_id, trade_uid, symbol, market, currency, trade_date, side, quantity, price, fee, tax, note, created_at, dedup_hash) \
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
@@ -545,7 +563,12 @@ impl PortfolioService {
                 input.dedup_hash.as_deref().map(str::trim).filter(|v| !v.is_empty())
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        if side == Side::Sell {
+            Self::validate_future_position(&tx, input.account_id, &symbol, &market, &currency)?;
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn record_cash(&self, input: &CashInput) -> Result<i64> {
@@ -801,6 +824,18 @@ impl PortfolioService {
         cost_method: &str,
         quotes: &BTreeMap<String, QuotePrice>,
     ) -> Result<PortfolioSnapshot> {
+        let fx_history = self.load_fx_history(as_of)?;
+        self.snapshot_with_fx_history(account_id, as_of, cost_method, quotes, &fx_history)
+    }
+
+    fn snapshot_with_fx_history(
+        &self,
+        account_id: Option<i64>,
+        as_of: NaiveDate,
+        cost_method: &str,
+        quotes: &BTreeMap<String, QuotePrice>,
+        fx_history: &FxHistory,
+    ) -> Result<PortfolioSnapshot> {
         let method = normalize_cost_method(cost_method)?;
         let accounts = if let Some(account_id) = account_id {
             let account = self.require_active_account(account_id)?;
@@ -810,7 +845,7 @@ impl PortfolioService {
         };
         let mut snapshots = Vec::new();
         for account in accounts {
-            snapshots.push(self.account_snapshot(&account, as_of, &method, quotes)?);
+            snapshots.push(self.account_snapshot(&account, as_of, &method, quotes, fx_history)?);
         }
         let bases: std::collections::BTreeSet<_> =
             snapshots.iter().map(|s| s.base_currency.clone()).collect();
@@ -843,9 +878,12 @@ impl PortfolioService {
             realized_pnl: sum(|s| s.realized_pnl), unrealized_pnl: sum(|s| s.unrealized_pnl),
             fee_total: sum(|s| s.fee_total), tax_total: sum(|s| s.tax_total),
             fx_stale: snapshots.iter().any(|s| s.fx_stale),
+            valuation_quality: if mixed || snapshots.iter().any(|s| s.valuation_quality == "incomplete") {
+                "incomplete"
+            } else if snapshots.iter().any(|s| s.valuation_quality == "stale") { "stale" } else { "ok" }.into(),
             data_quality: if incomplete { "incomplete" } else if stale { "stale" } else { "ok" }.into(),
             limitations: vec!["Current active accounts and current account base currencies are replayed; not historical account configuration.".into(),
-                "Missing inputs yield null totals; stale dated inputs retain values and quality flags. Mixed bases have no aggregate.".into()],
+                "Missing inputs yield null totals; stale balance inputs retain values and quality flags. Recognized flows require non-stale event-date FX; no weekend carry or cross-pair policy is inferred. Mixed bases have no aggregate.".into()],
             accounts: snapshots,
         })
     }
@@ -857,12 +895,29 @@ impl PortfolioService {
         as_of: NaiveDate,
         cost_method: &str,
     ) -> Result<EquityHistory> {
+        let fx_history = self.load_fx_history(as_of)?;
+        self.equity_history_with_fx_history(account_id, as_of, cost_method, &fx_history)
+    }
+
+    fn equity_history_with_fx_history(
+        &self,
+        account_id: Option<i64>,
+        as_of: NaiveDate,
+        cost_method: &str,
+        fx_history: &FxHistory,
+    ) -> Result<EquityHistory> {
         let mut points = Vec::with_capacity(180);
         for offset in (0..180).rev() {
             let day = as_of
                 .checked_sub_signed(chrono::Duration::days(offset))
                 .ok_or_else(|| PortfolioError::Validation("date out of range".into()))?;
-            points.push(self.snapshot(account_id, day, cost_method)?);
+            points.push(self.snapshot_with_fx_history(
+                account_id,
+                day,
+                cost_method,
+                &BTreeMap::new(),
+                fx_history,
+            )?);
         }
         Ok(EquityHistory {
             scope: "current_active_accounts_current_base_currency_daily_replay".into(),
@@ -903,7 +958,9 @@ impl PortfolioService {
         stop_loss_near_ratio: f64,
         quotes: &BTreeMap<String, QuotePrice>,
     ) -> Result<RiskReport> {
-        let snapshot = self.snapshot_with_quotes(account_id, as_of, cost_method, quotes)?;
+        let fx_history = self.load_fx_history(as_of)?;
+        let snapshot =
+            self.snapshot_with_fx_history(account_id, as_of, cost_method, quotes, &fx_history)?;
         let mut thresholds = BTreeMap::new();
         thresholds.insert("concentration_alert_pct".into(), concentration_alert_pct);
         thresholds.insert("drawdown_alert_pct".into(), drawdown_alert_pct);
@@ -913,7 +970,7 @@ impl PortfolioService {
 
         let total = snapshot
             .total_market_value
-            .filter(|v| *v > 0.0 && snapshot.data_quality != "incomplete");
+            .filter(|v| *v > 0.0 && snapshot.valuation_quality != "incomplete");
         let mut concentration_items = Vec::new();
         let mut stop_loss_items = Vec::new();
         for account in &snapshot.accounts {
@@ -954,7 +1011,8 @@ impl PortfolioService {
                 .partial_cmp(&a["pct"].as_f64().unwrap_or(0.0))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let history = self.equity_history(account_id, as_of, cost_method)?;
+        let history =
+            self.equity_history_with_fx_history(account_id, as_of, cost_method, &fx_history)?;
         let mut peak = 0.0_f64;
         let mut max_drawdown = 0.0_f64;
         let mut observations = 0;
@@ -962,7 +1020,7 @@ impl PortfolioService {
         for point in &history.points {
             match point
                 .total_equity
-                .filter(|v| v.is_finite() && *v > 0.0 && point.data_quality == "ok")
+                .filter(|v| v.is_finite() && *v > 0.0 && point.valuation_quality == "ok")
             {
                 Some(value) => {
                     observations += 1;
@@ -972,7 +1030,7 @@ impl PortfolioService {
                 None => {
                     // Empty pre-funding dates are not observations. Never bridge a gap once funded.
                     if observations > 0
-                        || point.data_quality != "ok"
+                        || point.valuation_quality != "ok"
                         || point.total_equity.is_some_and(|v| v < 0.0)
                     {
                         invalid = true;
@@ -1020,12 +1078,24 @@ impl PortfolioService {
         as_of: NaiveDate,
         cost_method: &str,
         quotes: &BTreeMap<String, QuotePrice>,
+        fx_history: &FxHistory,
     ) -> Result<AccountSnapshot> {
         let (events, prices) = self.load_events(account.id, as_of)?;
-        let replay_result = replay(&events, cost_method).map_err(|error| match error {
-            PortfolioError::Validation(message) => PortfolioError::Validation(message),
-            other => other,
-        })?;
+        let mut native_flows: BTreeMap<String, BTreeMap<NaiveDate, [f64; 3]>> = BTreeMap::new();
+        let replay_result = replay_with_observer(
+            &events,
+            cost_method,
+            |date, currency, realized, fee, tax| {
+                let flows = native_flows
+                    .entry(currency.to_owned())
+                    .or_default()
+                    .entry(date)
+                    .or_default();
+                for (total, amount) in flows.iter_mut().zip([realized, fee, tax]) {
+                    *total += amount;
+                }
+            },
+        )?;
         let mut positions = Vec::new();
         let mut fx_rates = BTreeMap::new();
         let mut market_values = Vec::new();
@@ -1034,7 +1104,7 @@ impl PortfolioService {
             if amount == 0.0 || currency.eq_ignore_ascii_case(&account.base_currency) {
                 return Some(amount);
             }
-            let fx = fx_valuation(currency, &account.base_currency, &prices, as_of);
+            let fx = fx_valuation(currency, &account.base_currency, &fx_history, as_of);
             let value = fx.rate.map(|rate| amount * rate).filter(|v| v.is_finite());
             fx_rates.insert(currency.to_owned(), fx);
             value
@@ -1111,31 +1181,80 @@ impl PortfolioService {
             .fold(Some(0.0), |total, (currency, amount)| {
                 add_values(total, convert(*amount, currency))
             });
-        // Replay currency partitions with the existing ledger unchanged; never add raw foreign P&L/fees.
-        let mut by_currency: BTreeMap<String, Vec<LedgerEvent>> = BTreeMap::new();
-        for event in events {
-            let currency = match &event {
-                LedgerEvent::Cash { currency, .. }
-                | LedgerEvent::Trade { currency, .. }
-                | LedgerEvent::CorporateAction { currency, .. } => currency.clone(),
-            };
-            by_currency.entry(currency).or_default().push(event);
-        }
+        // Observe native trade increments in one replay; convert before summing
+        // across recognition dates. The same FX index serves balances and flows.
         let mut realized = Some(0.0);
         let mut fees = Some(0.0);
         let mut taxes = Some(0.0);
-        for (currency, events) in by_currency {
-            let partition = replay(&events, cost_method)?;
-            realized = add_values(realized, convert(partition.realized_pnl, &currency));
-            fees = add_values(fees, convert(partition.fees, &currency));
-            taxes = add_values(taxes, convert(partition.taxes, &currency));
+        let mut event_fx_rates = Vec::new();
+        for (currency, dates) in native_flows {
+            for (date, flows) in dates {
+                let needs_fx = !currency.eq_ignore_ascii_case(&account.base_currency)
+                    && flows.iter().any(|amount| *amount != 0.0);
+                let rate = if needs_fx {
+                    let mut quote =
+                        fx_valuation(&currency, &account.base_currency, &fx_history, date);
+                    // No weekend/holiday carry policy is established. Older or
+                    // explicitly stale quotes cannot recognize historical flows.
+                    if quote.stale {
+                        quote.rate = None;
+                    }
+                    let rate = quote.rate;
+                    event_fx_rates.push(EventFxValuation {
+                        event_date: date.to_string(),
+                        quote,
+                    });
+                    rate
+                } else {
+                    Some(1.0)
+                };
+                let converted = flows.map(|amount| {
+                    if amount == 0.0 {
+                        Some(0.0)
+                    } else {
+                        rate.map(|r| amount * r).filter(|v| v.is_finite())
+                    }
+                });
+                realized = add_values(realized, converted[0]);
+                fees = add_values(fees, converted[1]);
+                taxes = add_values(taxes, converted[2]);
+            }
         }
         let market_value = market_values.into_iter().sum::<Option<f64>>();
         let total_cost = costs.into_iter().sum::<Option<f64>>();
         let total_equity = add_values(total_cash, market_value);
+        // Compute balance quality before adding recognition-only pair requirements.
+        // The refresh endpoint discovers requested pairs through fx_rates even
+        // after positions close and foreign cash becomes zero.
+        let balance_fx_stale = fx_rates.values().any(|fx| fx.stale);
+        let valuation_quality = if total_equity.is_none()
+            || fx_rates.values().any(|fx| fx.rate.is_none())
+        {
+            "incomplete"
+        } else if fx_rates.values().any(|fx| fx.stale) || positions.iter().any(|p| p.price_stale) {
+            "stale"
+        } else {
+            "ok"
+        }
+        .to_owned();
+        for fx in &event_fx_rates {
+            fx_rates
+                .entry(fx.quote.from_currency.clone())
+                .or_insert_with(|| {
+                    fx_valuation(
+                        &fx.quote.from_currency,
+                        &account.base_currency,
+                        &fx_history,
+                        as_of,
+                    )
+                });
+        }
         let fx_rates: Vec<_> = fx_rates.into_values().collect();
-        let incomplete = total_equity.is_none() || fx_rates.iter().any(|fx| fx.rate.is_none());
-        let fx_stale = fx_rates.iter().any(|fx| fx.stale);
+        let incomplete = valuation_quality == "incomplete"
+            || realized.is_none()
+            || fees.is_none()
+            || taxes.is_none();
+        let fx_stale = balance_fx_stale || event_fx_rates.iter().any(|fx| fx.quote.stale);
         let stale = fx_stale || positions.iter().any(|p| p.price_stale);
         Ok(AccountSnapshot {
             account_id: account.id,
@@ -1156,6 +1275,8 @@ impl PortfolioService {
             fx_stale,
             positions,
             fx_rates,
+            event_fx_rates,
+            valuation_quality,
             data_quality: if incomplete {
                 "incomplete"
             } else if stale {
@@ -1167,18 +1288,20 @@ impl PortfolioService {
         })
     }
 
-    fn load_events(
-        &self,
+    /// None reads the full future timeline; do not compare ISO text with
+    /// NaiveDate::MAX's signed, six-digit year representation.
+    fn load_ledger_events(
+        conn: &rusqlite::Connection,
         account_id: i64,
-        as_of: NaiveDate,
-    ) -> Result<(Vec<LedgerEvent>, ValuationInputs)> {
-        let conn = self.db.connection()?;
+        as_of: Option<NaiveDate>,
+    ) -> Result<Vec<LedgerEvent>> {
+        let as_of = as_of.map(|date| date.to_string());
         let mut events = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT id, event_date, direction, amount, currency FROM portfolio_cash_ledger WHERE account_id=?1 AND event_date<=?2",
+                "SELECT id, event_date, direction, amount, currency FROM portfolio_cash_ledger WHERE account_id=?1 AND (?2 IS NULL OR event_date<=?2)",
             )?;
-            let rows = stmt.query_map(params![account_id, as_of.to_string()], |row| {
+            let rows = stmt.query_map(params![account_id, as_of], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -1200,9 +1323,9 @@ impl PortfolioService {
         }
         {
             let mut stmt = conn.prepare(
-                "SELECT id, trade_date, symbol, market, currency, side, quantity, price, fee, tax FROM portfolio_trades WHERE account_id=?1 AND trade_date<=?2",
+                "SELECT id, trade_date, symbol, market, currency, side, quantity, price, fee, tax FROM portfolio_trades WHERE account_id=?1 AND (?2 IS NULL OR trade_date<=?2)",
             )?;
-            let rows = stmt.query_map(params![account_id, as_of.to_string()], |row| {
+            let rows = stmt.query_map(params![account_id, as_of], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -1235,9 +1358,9 @@ impl PortfolioService {
         }
         {
             let mut stmt = conn.prepare(
-                "SELECT id, effective_date, symbol, market, currency, action_type, cash_dividend_per_share, split_ratio FROM portfolio_corporate_actions WHERE account_id=?1 AND effective_date<=?2",
+                "SELECT id, effective_date, symbol, market, currency, action_type, cash_dividend_per_share, split_ratio FROM portfolio_corporate_actions WHERE account_id=?1 AND (?2 IS NULL OR effective_date<=?2)",
             )?;
-            let rows = stmt.query_map(params![account_id, as_of.to_string()], |row| {
+            let rows = stmt.query_map(params![account_id, as_of], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -1264,6 +1387,16 @@ impl PortfolioService {
                 });
             }
         }
+        Ok(events)
+    }
+
+    fn load_events(
+        &self,
+        account_id: i64,
+        as_of: NaiveDate,
+    ) -> Result<(Vec<LedgerEvent>, ValuationInputs)> {
+        let conn = self.db.connection()?;
+        let events = Self::load_ledger_events(&conn, account_id, Some(as_of))?;
         let mut prices = ValuationInputs::new();
         {
             let mut stmt = conn.prepare(
@@ -1304,64 +1437,77 @@ impl PortfolioService {
                 }
             }
         }
-        {
-            let mut stmt = conn.prepare(
-                "SELECT from_currency, to_currency, rate_date, rate, source, is_stale, updated_at FROM portfolio_fx_rates WHERE rate_date<=?1 ORDER BY rate_date DESC, id DESC",
-            )?;
-            let rows = stmt.query_map(params![as_of.to_string()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    DatedValue {
-                        date: row.get(2)?,
-                        value: row.get(3)?,
-                        source: row.get(4)?,
-                        stale: row.get::<_, i64>(5)? != 0,
-                        updated_at: row.get(6)?,
-                    },
-                ))
-            })?;
-            for row in rows {
-                let (from, to, rate) = row?;
-                if rate.value.is_finite() && rate.value > 0.0 {
-                    prices
+        Ok((events, prices))
+    }
+
+    /// Read eligible FX once, retaining dates for logarithmic pair/date lookup.
+    /// Descending IDs preserve the existing first-valid observation preference.
+    fn load_fx_history(&self, as_of: NaiveDate) -> Result<FxHistory> {
+        let conn = self.db.connection()?;
+        let mut rates = FxHistory::new();
+        let mut stmt = conn.prepare(
+            "SELECT from_currency, to_currency, rate_date, rate, source, is_stale, updated_at FROM portfolio_fx_rates WHERE rate_date<=?1 ORDER BY rate_date DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![as_of.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                DatedValue {
+                    date: row.get(2)?,
+                    value: row.get(3)?,
+                    source: row.get(4)?,
+                    stale: row.get::<_, i64>(5)? != 0,
+                    updated_at: row.get(6)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (from, to, rate) = row?;
+            if rate.value.is_finite() && rate.value > 0.0 {
+                if let Ok(date) = parse_date(&rate.date) {
+                    rates
                         .entry((from.to_uppercase(), to.to_uppercase()))
+                        .or_default()
+                        .entry(date)
                         .or_insert(rate);
                 }
             }
         }
-        Ok((events, prices))
+        Ok(rates)
     }
 
-    fn ensure_not_oversell(&self, trade: &PortfolioTradeInsert<'_>) -> Result<()> {
-        let (mut existing, _) = self.load_events(trade.account_id, trade.trade_date)?;
-        existing.push(LedgerEvent::Trade {
-            id: i64::MAX,
-            trade_date: trade.trade_date,
-            symbol: trade.symbol.to_owned(),
-            market: trade.market.to_owned(),
-            currency: trade.currency.to_owned(),
-            side: trade.side,
-            quantity: trade.quantity,
-            price: trade.price,
-            fee: trade.fee,
-            tax: trade.tax,
+    fn validate_future_position(
+        conn: &rusqlite::Connection,
+        account_id: i64,
+        symbol: &str,
+        market: &str,
+        currency: &str,
+    ) -> Result<()> {
+        // The candidate is already staged with its actual ID. Validate the
+        // affected position through every future sale, not just the final balance.
+        let mut events = Self::load_ledger_events(conn, account_id, None)?;
+        events.retain(|event| match event {
+            LedgerEvent::Cash { .. } => false,
+            LedgerEvent::Trade {
+                symbol: s,
+                market: m,
+                currency: c,
+                ..
+            }
+            | LedgerEvent::CorporateAction {
+                symbol: s,
+                market: m,
+                currency: c,
+                ..
+            } => {
+                s.trim().to_uppercase() == symbol
+                    && m.trim().to_lowercase() == market
+                    && (if c.trim().is_empty() { "CNY" } else { c.trim() }).to_uppercase()
+                        == currency
+            }
         });
-        let result: ReplayResult = replay(&existing, "fifo")?;
-        let held = result
-            .positions
-            .iter()
-            .find(|position| {
-                position.symbol == trade.symbol
-                    && position.market == trade.market
-                    && position.currency == trade.currency
-            })
-            .map(|position| position.quantity)
-            .unwrap_or(0.0);
-        if held < -QUANTITY_EPSILON {
-            return Err(PortfolioError::Oversell(
-                "position would become negative".into(),
-            ));
+        for method in ["fifo", "avg"] {
+            replay(&events, method)?;
         }
         Ok(())
     }
@@ -1375,21 +1521,6 @@ impl PortfolioService {
         }
         Ok(account)
     }
-}
-
-struct PortfolioTradeInsert<'a> {
-    account_id: i64,
-    symbol: &'a str,
-    market: &'a str,
-    currency: &'a str,
-    trade_date: NaiveDate,
-    side: Side,
-    quantity: f64,
-    price: f64,
-    fee: f64,
-    tax: f64,
-    _trade_uid: Option<&'a str>,
-    _note: Option<&'a str>,
 }
 
 fn map_trade(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trade> {
@@ -1568,14 +1699,14 @@ fn add_values(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     a.zip(b).map(|(a, b)| a + b).filter(|v| v.is_finite())
 }
 
-fn fx_valuation(
-    currency: &str,
-    base: &str,
-    rates: &ValuationInputs,
-    as_of: NaiveDate,
-) -> FxValuation {
-    let direct = rates.get(&(currency.to_uppercase(), base.to_uppercase()));
-    let reverse = rates.get(&(base.to_uppercase(), currency.to_uppercase()));
+fn fx_valuation(currency: &str, base: &str, rates: &FxHistory, as_of: NaiveDate) -> FxValuation {
+    let latest = |from: &str, to: &str| {
+        rates
+            .get(&(from.to_uppercase(), to.to_uppercase()))
+            .and_then(|history| history.range(..=as_of).next_back().map(|(_, value)| value))
+    };
+    let direct = latest(currency, base);
+    let reverse = latest(base, currency);
     let inverse = match (direct, reverse) {
         (Some(direct), Some(reverse)) => {
             (reverse.date.as_str(), !reverse.stale) > (direct.date.as_str(), !direct.stale)
