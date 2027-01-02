@@ -160,7 +160,7 @@ fn source_from_row(row: &Row<'_>) -> rusqlite::Result<Source> {
     })
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct SourceInput {
     name: String,
@@ -481,19 +481,18 @@ struct TemplateOverrides {
     description: Option<String>,
 }
 
-fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
-    if body.is_empty() {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(body)
-        .map_err(|error| validation_error(format!("invalid JSON body: {error}")))
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct SourceManagementRequest {
+    source: Option<SourceInput>,
+    template_id: Option<String>,
+    overrides: TemplateOverrides,
 }
 
-async fn create_from_template(
-    State(state): State<Arc<ApiState>>,
-    Path(template_id): Path<String>,
-    body: Bytes,
-) -> Result<Json<Value>, ApiError> {
+fn source_from_template(
+    template_id: &str,
+    overrides: TemplateOverrides,
+) -> Result<SourceInput, ApiError> {
     let Some(template) = BUILTIN_TEMPLATES
         .iter()
         .find(|template| template.template_id == template_id)
@@ -502,8 +501,7 @@ async fn create_from_template(
             "intelligence source template not found: {template_id}"
         )));
     };
-    let overrides: TemplateOverrides = parse_optional_json(&body)?;
-    let input = SourceInput {
+    Ok(SourceInput {
         name: overrides
             .name
             .unwrap_or_else(|| template.name.to_owned()),
@@ -521,8 +519,41 @@ async fn create_from_template(
         description: overrides
             .description
             .or_else(|| Some(template.description.to_owned())),
-    };
-    let normalized = normalize_source(input)?;
+    })
+}
+
+fn resolve_source_management(
+    request: SourceManagementRequest,
+) -> Result<SourceInput, ApiError> {
+    match (request.source, request.template_id) {
+        (Some(_), Some(_)) => Err(validation_error(
+            "source and template_id cannot be provided together",
+        )),
+        (Some(source), None) => normalize_source(source),
+        (None, Some(template_id)) => {
+            normalize_source(source_from_template(&template_id, request.overrides)?)
+        }
+        (None, None) => Err(validation_error(
+            "source or template_id is required",
+        )),
+    }
+}
+
+fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| validation_error(format!("invalid JSON body: {error}")))
+}
+
+async fn create_from_template(
+    State(state): State<Arc<ApiState>>,
+    Path(template_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let overrides: TemplateOverrides = parse_optional_json(&body)?;
+    let normalized = normalize_source(source_from_template(&template_id, overrides)?)?;
     let db = database(&state)?;
     let conn = db.connection().map_err(storage_error)?;
     let source = insert_source(&conn, &normalized)?;
@@ -923,6 +954,44 @@ async fn test_source(
         "fetched_count": entries.len(),
         "sample_items": sample_items,
     })))
+}
+
+async fn validate_source(
+    Json(request): Json<SourceManagementRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let source = resolve_source_management(request)?;
+    Ok(Json(json!({
+        "valid": true,
+        "source": source,
+    })))
+}
+
+async fn preview_source(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<SourceManagementRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let source = resolve_source_management(request)?;
+    let entries = fetch_entries_for_source(&state, &source.source_type, &source.url, 5)
+        .await
+        .map_err(|failure| failure.error)?;
+    let sample_items: Vec<Value> = entries.iter().map(FeedEntry::to_sample_json).collect();
+    Ok(Json(json!({
+        "ok": true,
+        "source": source,
+        "fetched_count": entries.len(),
+        "sample_items": sample_items,
+    })))
+}
+
+async fn apply_source(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<SourceManagementRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let source = resolve_source_management(request)?;
+    let db = database(&state)?;
+    let conn = db.connection().map_err(storage_error)?;
+    let source = insert_source(&conn, &source)?;
+    Ok(Json(serde_json::to_value(source).unwrap_or(Value::Null)))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1407,6 +1476,18 @@ pub fn routes() -> Router<Arc<ApiState>> {
         )
         .route("/api/v1/intelligence/sources/test", post(test_source))
         .route(
+            "/api/v1/intelligence/sources/validate",
+            post(validate_source),
+        )
+        .route(
+            "/api/v1/intelligence/sources/preview",
+            post(preview_source),
+        )
+        .route(
+            "/api/v1/intelligence/sources/apply",
+            post(apply_source),
+        )
+        .route(
             "/api/v1/intelligence/sources/fetch-enabled",
             post(fetch_enabled),
         )
@@ -1805,5 +1886,146 @@ mod tests {
         assert_eq!(body["count"], 1);
         assert_eq!(body["items"][0]["title"], "Stub headline");
         assert!(body["score"].is_null());
+    }
+
+    #[tokio::test]
+    async fn source_management_validate_preview_apply_new_source() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/manage.xml",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: "<rss><channel><item><title>Managed headline</title>\
+                       <link>https://example.com/managed</link><pubDate>Wed, 31 Dec 2026 00:00:00 GMT</pubDate>\
+                       </item></channel></rss>"
+                    .into(),
+            },
+        );
+        let db = state.extension::<Database>().unwrap();
+        let count = |db: &Database, table: &str| -> i64 {
+            db.connection()
+                .unwrap()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&db, "intelligence_sources"), 0);
+        assert_eq!(count(&db, "intelligence_items"), 0);
+        let draft = json!({
+            "source": {
+                "name": "  Managed source  ",
+                "url": " https://example.com/manage.xml ",
+                "source_type": "RSS",
+                "scope_type": "market",
+                "market": "CN"
+            }
+        });
+
+        let (status, validated) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/validate",
+            Some(draft.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{validated}");
+        assert_eq!(validated["valid"], true);
+        assert_eq!(validated["source"]["name"], "Managed source");
+        assert_eq!(validated["source"]["source_type"], "rss");
+        assert_eq!(count(&db, "intelligence_sources"), 0);
+        assert_eq!(count(&db, "intelligence_items"), 0);
+
+        let (status, preview) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/preview",
+            Some(draft.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["ok"], true);
+        assert_eq!(preview["fetched_count"], 1);
+        assert_eq!(preview["sample_items"][0]["title"], "Managed headline");
+        assert_eq!(count(&db, "intelligence_sources"), 0);
+        assert_eq!(count(&db, "intelligence_items"), 0);
+
+        let (status, applied) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/apply",
+            Some(draft),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert_eq!(applied["name"], "Managed source");
+        assert_eq!(applied["enabled"], true);
+        assert_eq!(count(&db, "intelligence_sources"), 1);
+        assert_eq!(count(&db, "intelligence_items"), 0);
+    }
+
+    #[tokio::test]
+    async fn source_management_template_override_isolated() {
+        let (state, _) = state();
+        let (status, first) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/apply",
+            Some(json!({
+                "template_id": "sec-company-news",
+                "overrides": {
+                    "name": "SEC CN override",
+                    "enabled": false,
+                    "scope_value": "cn-feed",
+                    "market": "cn"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["name"], "SEC CN override");
+        assert_eq!(first["enabled"], false);
+        assert_eq!(first["scope_value"], "cn-feed");
+        assert_eq!(first["market"], "cn");
+
+        let (status, second) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/apply",
+            Some(json!({
+                "template_id": "hkex-news",
+                "overrides": {
+                    "name": "HK override",
+                    "enabled": true,
+                    "scope_value": "hk-feed"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["name"], "HK override");
+        assert_eq!(second["enabled"], true);
+        assert_eq!(second["scope_value"], "hk-feed");
+        assert_eq!(second["market"], "hk");
+
+        let (status, unknown) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/validate",
+            Some(json!({"template_id": "missing-template"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+
+        let (status, malformed) = call(
+            state,
+            "POST",
+            "/api/v1/intelligence/sources/validate",
+            Some(json!({
+                "template_id": "hkex-news",
+                "overrides": {"scope_type": "invalid"}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed}");
     }
 }
