@@ -76,6 +76,8 @@ impl BotBackend for ServerBotBackend {
             if agent_ready { "ready" } else { "unavailable" }
         ));
         parts.push(format!("bot platforms: {}", self.platform_count));
+        parts.push("DingTalk HTTP webhook ingress: unavailable; Discord HTTP interactions ingress/automatic slash registration: unavailable (Gateway only)".into());
+        parts.push("analyze terminal context: WeCom callback req_id <=10min/current connection; Discord interaction token <=14min/current process; restart/expiry delivery unavailable, durable job remains queryable by task_id".into());
         format!("DSA bot online | {}", parts.join(" | "))
     }
 
@@ -458,3 +460,54 @@ pub fn register_bot_plugins_with_llm(
 #[cfg(test)]
 #[path = "bot_analyze_tests.rs"]
 mod analyze_tests;
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn server_exposes_protocol_and_terminal_delivery_limits() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        let backend = Arc::new(ServerBotBackend {
+            market: None,
+            analysis_jobs: None,
+            llm: None,
+            registry: BotRegistry::default(),
+            sessions: BotSessionStore::new(db.clone()),
+            analysis_enabled: Arc::new(AtomicBool::new(false)),
+            llm_enabled: Arc::new(AtomicBool::new(false)),
+            recovery_started: AtomicBool::new(false),
+            deliveries: BotDeliveries::default(),
+            #[cfg(feature = "agent-core")]
+            agent: None,
+            platform_count: 0,
+        });
+        let dispatcher = BotDispatcher::new(db, backend);
+        let status = dispatcher.respond("s", "/status").await;
+        assert!(status.contains("webhook ingress: unavailable"), "{status}");
+        assert!(status.contains("terminal context"), "{status}");
+        for name in [
+            "market",
+            "batch",
+            "ask",
+            "research",
+            "strategies",
+            "history",
+            "watchlist",
+        ] {
+            assert!(
+                dispatcher
+                    .respond("s", &format!("/{name}"))
+                    .await
+                    .contains("capability unavailable")
+            );
+        }
+        assert!(
+            dispatcher
+                .respond("s", "/chat hello")
+                .await
+                .contains("未配置分析助手")
+        );
+    }
+}

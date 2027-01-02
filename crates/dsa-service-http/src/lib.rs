@@ -138,8 +138,7 @@ impl LiveHttpClient {
     }
 
     fn build(policy: HttpPolicy, reject_redirects: bool) -> Self {
-        let mut config = ureq::Agent::config_builder()
-            .timeout_global(Some(policy.timeout));
+        let mut config = ureq::Agent::config_builder().timeout_global(Some(policy.timeout));
         if reject_redirects {
             config = config.max_redirects(0);
         }
@@ -191,7 +190,10 @@ impl HttpClient for LiveHttpClient {
             }
             "PUT" => match body {
                 Some(payload) => {
-                    let mut request = self.agent.put(url).header("content-type", "application/json");
+                    let mut request = self
+                        .agent
+                        .put(url)
+                        .header("content-type", "application/json");
                     for (name, value) in &extra {
                         request = request.header(name.as_str(), value.as_str());
                     }
@@ -199,9 +201,22 @@ impl HttpClient for LiveHttpClient {
                 }
                 None => self.agent.put(url).send(""),
             },
+            "PATCH" => {
+                let mut request = self
+                    .agent
+                    .patch(url)
+                    .header("content-type", "application/json");
+                for (name, value) in &extra {
+                    request = request.header(name.as_str(), value.as_str());
+                }
+                request.send(body.unwrap_or(""))
+            }
             "POST" => match body {
                 Some(payload) => {
-                    let mut request = self.agent.post(url).header("content-type", "application/json");
+                    let mut request = self
+                        .agent
+                        .post(url)
+                        .header("content-type", "application/json");
                     for (name, value) in &extra {
                         request = request.header(name.as_str(), value.as_str());
                     }
@@ -238,7 +253,11 @@ impl HttpClient for LiveHttpClient {
             .read_to_vec()
             .map_err(|error| error.to_string())?;
         let body = Self::decode_body(&bytes, content_type.as_deref());
-        Ok(FixtureResponse { status, headers, body })
+        Ok(FixtureResponse {
+            status,
+            headers,
+            body,
+        })
     }
 
     fn send_streaming(
@@ -267,7 +286,10 @@ impl HttpClient for LiveHttpClient {
             }
             "POST" => {
                 let payload = body.unwrap_or("");
-                let mut request = self.agent.post(url).header("content-type", "application/json");
+                let mut request = self
+                    .agent
+                    .post(url)
+                    .header("content-type", "application/json");
                 for (name, value) in &extra {
                     request = request.header(name.as_str(), value.as_str());
                 }
@@ -301,7 +323,9 @@ impl HttpClient for LiveHttpClient {
         let mut pending: Vec<u8> = Vec::new();
         let mut buffer = [0_u8; 4096];
         loop {
-            let read = reader.read(&mut buffer).map_err(|error| error.to_string())?;
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|error| error.to_string())?;
             if read == 0 {
                 break;
             }
@@ -336,7 +360,11 @@ impl HttpClient for LiveHttpClient {
             on_chunk(&String::from_utf8_lossy(&pending));
         }
         let body = Self::decode_body(&collected, content_type.as_deref());
-        Ok(FixtureResponse { status, headers, body })
+        Ok(FixtureResponse {
+            status,
+            headers,
+            body,
+        })
     }
 }
 
@@ -350,7 +378,11 @@ impl LiveHttpClient {
         }
         let declared = content_type
             .and_then(|value| value.split("charset=").nth(1))
-            .map(|value| value.trim_matches(|c| c == '"' || c == ' ').to_ascii_lowercase());
+            .map(|value| {
+                value
+                    .trim_matches(|c| c == '"' || c == ' ')
+                    .to_ascii_lowercase()
+            });
         if matches!(declared.as_deref(), Some("gbk" | "gb2312" | "gb18030")) {
             let (text, _, _) = encoding_rs::GBK.decode(bytes);
             return text.into_owned();
@@ -382,7 +414,12 @@ impl FixtureTransport {
 }
 
 impl HttpClient for FixtureTransport {
-    fn send(&self, method: &str, url: &str, _body: Option<&str>) -> Result<FixtureResponse, String> {
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        _body: Option<&str>,
+    ) -> Result<FixtureResponse, String> {
         let key = format!("{method} {url}");
         self.responses
             .lock()
@@ -396,6 +433,77 @@ impl HttpClient for FixtureTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn live_patch_reaches_http_server_with_headers_body_and_response() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                if Instant::now() >= deadline {
+                    return String::new();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            loop {
+                let n = stream.read(&mut buffer).unwrap();
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..n]);
+                if bytes.ends_with(b"{\"content\":\"updated\"}") {
+                    break;
+                }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nX-Reply: yes\r\nConnection: close\r\n\r\nupdated").unwrap();
+            String::from_utf8(bytes).unwrap()
+        });
+        let client = LiveHttpClient::new(HttpPolicy {
+            allow_loopback: true,
+            timeout: Duration::from_secs(1),
+            ..Default::default()
+        });
+        let result = client.send_with_headers(
+            "PATCH",
+            &format!("http://{address}/original"),
+            &[("X-Test", "patch"), ("Content-Type", "application/json")],
+            Some(r#"{"content":"updated"}"#),
+        );
+        let request = server.join().unwrap();
+        let response = result.expect("production HTTP transport must support PATCH");
+        assert!(request.starts_with("PATCH /original HTTP/1.1\r\n"));
+        assert!(request.to_ascii_lowercase().contains("x-test: patch\r\n"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("content-type: application/json\r\n")
+        );
+        assert!(request.ends_with(r#"{"content":"updated"}"#));
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.headers.get("x-reply").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(response.body, "updated");
+        assert!(
+            LiveHttpClient::new(HttpPolicy::default())
+                .send("PATCH", &format!("http://{address}/denied"), Some("{}"))
+                .is_err()
+        );
+    }
 
     #[test]
     fn rate_limiter_is_bounded() {
@@ -423,7 +531,12 @@ mod tests {
                 body: "{}".into(),
             },
         );
-        assert_eq!(transport.send("GET", "https://example.test/quote", None).unwrap().status, 200);
+        assert_eq!(
+            transport
+                .send("GET", "https://example.test/quote", None)
+                .unwrap()
+                .status,
+            200
+        );
     }
 }
-

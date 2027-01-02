@@ -4,15 +4,19 @@
 //! 发送 `aibot_subscribe` 订阅帧，接收 `aibot_msg_callback` 消息回调，并通过
 //! `aibot_respond_msg` / `aibot_send_msg` 帧回复或推送消息。
 
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const CORRELATION_TTL: Duration = Duration::from_secs(600);
+const MAX_CORRELATIONS: usize = 1024;
 
 use async_trait::async_trait;
 use bot_core::ws::WebSocketConnection;
 use bot_core::{BotConnection, BotError, BotMessage, BotPlatform, BotReply};
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result as PluginResult};
 use dsa_service_http::HttpClient;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const PLATFORM_ID: &str = "wecom_aibot";
 pub const PLATFORM_MANIFEST_ID: &str = "bot.wecom_aibot";
@@ -51,7 +55,7 @@ impl SharedTransport {
     }
 
     async fn send_event(&self, payload: &Value) -> Result<(), BotError> {
-        use std::future::{poll_fn, Future};
+        use std::future::{Future, poll_fn};
 
         let lock = self.connection.lock();
         tokio::pin!(lock);
@@ -66,6 +70,112 @@ impl SharedTransport {
         })
         .await;
         connection.send_event(payload).await
+    }
+}
+
+/// A dedicated reader accepts ACKs even while BotRuntime awaits a command or
+/// reply. SharedTransport retains PR #33's cancellation-safe write ownership.
+struct AckSession {
+    transport: SharedConnection,
+    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<(), BotError>>>>,
+    serial: tokio::sync::Mutex<()>,
+    alive: std::sync::atomic::AtomicBool,
+    timeout: Duration,
+    closed: tokio::sync::Notify,
+}
+
+impl AckSession {
+    fn close(&self) {
+        self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.closed.notify_one();
+        for (_, waiter) in self.pending.lock().unwrap().drain() {
+            let _ = waiter.send(Err(BotError::Unavailable("wecom connection closed".into())));
+        }
+    }
+
+    async fn exchange(&self, frame: &Value) -> Result<(), BotError> {
+        let _serial = self.serial.lock().await;
+        if !self.alive.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(BotError::Unavailable(
+                "wecom session is not authenticated/active".into(),
+            ));
+        }
+        let req = frame["headers"]["req_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BotError::Unavailable("missing wecom request correlation".into()))?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap().insert(req.to_owned(), sender);
+        let _cleanup = PendingAck {
+            session: self,
+            req: req.to_owned(),
+        };
+        let result = tokio::time::timeout(self.timeout, async {
+            self.transport.send_event(frame).await?;
+            receiver
+                .await
+                .map_err(|_| BotError::Unavailable("wecom ACK channel closed".into()))?
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                // Same callback req_id is reused across chunks. A late ACK must
+                // never acknowledge a subsequent write after an uncertain send.
+                self.close();
+                Err(BotError::Unavailable(
+                    "wecom ACK timeout; delivery uncertain; reconnect required".into(),
+                ))
+            }
+        }
+    }
+}
+
+struct PendingAck<'a> {
+    session: &'a AckSession,
+    req: String,
+}
+impl Drop for PendingAck<'_> {
+    fn drop(&mut self) {
+        let unresolved = self
+            .session
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&self.req)
+            .is_some();
+        if unresolved {
+            self.session.close();
+        }
+    }
+}
+
+struct ProtocolConnection {
+    session: Arc<AckSession>,
+    events: tokio::sync::mpsc::Receiver<Result<Value, BotError>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+impl Drop for ProtocolConnection {
+    fn drop(&mut self) {
+        self.session.close();
+        self.reader.abort();
+    }
+}
+#[async_trait]
+impl BotConnection for ProtocolConnection {
+    async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
+        if !self.session.alive.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let event = self.events.recv().await.transpose();
+        // Closure invalidates buffered callbacks as well as future writes.
+        if !self.session.alive.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        event
+    }
+    async fn send_event(&mut self, frame: &Value) -> Result<(), BotError> {
+        self.session.exchange(frame).await
     }
 }
 
@@ -153,6 +263,8 @@ pub struct WecomAibotBot {
     #[allow(dead_code)]
     transport: Arc<dyn HttpClient>,
     active: Arc<tokio::sync::Mutex<Option<SharedConnection>>>,
+    requests: Arc<Mutex<HashMap<(String, String), (String, Instant)>>>,
+    protocol: Arc<tokio::sync::Mutex<Option<Arc<AckSession>>>>,
 }
 
 impl WecomAibotBot {
@@ -167,6 +279,8 @@ impl WecomAibotBot {
             config,
             transport,
             active: Arc::new(tokio::sync::Mutex::new(None)),
+            requests: Arc::new(Mutex::new(HashMap::new())),
+            protocol: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -194,7 +308,15 @@ impl WecomAibotBot {
     }
 
     pub fn build_reply_payload(&self, reply: &BotReply) -> Value {
-        let req = reply.reply_to.clone().unwrap_or_default();
+        let mut requests = self.requests.lock().unwrap();
+        requests.retain(|_, (_, created)| created.elapsed() < CORRELATION_TTL);
+        let req = requests
+            .get(&(
+                reply.chat_id.clone(),
+                reply.reply_to.clone().unwrap_or_default(),
+            ))
+            .map(|(req, _)| req.clone())
+            .unwrap_or_else(|| reply.reply_to.clone().unwrap_or_default());
         let body = if self.config.reply_stream {
             json!({
                 "msgid": reply.reply_to,
@@ -249,7 +371,83 @@ impl WecomAibotBot {
         self.send_frame(&frame).await
     }
 
+    async fn connect_transport(
+        &self,
+        inner: Box<dyn BotConnection>,
+        timeout: Duration,
+    ) -> Result<Box<dyn BotConnection>, BotError> {
+        if let Some(old) = self.protocol.lock().await.take() {
+            old.close();
+        }
+        *self.active.lock().await = None;
+        self.requests.lock().unwrap().clear();
+        let shared = Arc::new(SharedTransport::new(inner));
+        let session = Arc::new(AckSession {
+            transport: shared.clone(),
+            pending: Mutex::new(HashMap::new()),
+            serial: tokio::sync::Mutex::new(()),
+            alive: std::sync::atomic::AtomicBool::new(true),
+            timeout,
+            closed: tokio::sync::Notify::new(),
+        });
+        let (sender, events) = tokio::sync::mpsc::channel(128);
+        let receiving = session.clone();
+        let reader = tokio::spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = receiving.closed.notified() => break,
+                    event = receiving.transport.next_event() => event,
+                };
+                let frame = match event {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = sender.try_send(Err(error));
+                        break;
+                    }
+                };
+                if let Some(code) = frame["errcode"].as_i64() {
+                    let req = frame["headers"]["req_id"].as_str().unwrap_or_default();
+                    if let Some(waiter) = receiving.pending.lock().unwrap().remove(req) {
+                        // Do not include remote error text: it may echo secrets.
+                        let result = if code == 0 {
+                            Ok(())
+                        } else {
+                            Err(BotError::Upstream(format!(
+                                "wecom ACK rejected: errcode={code}"
+                            )))
+                        };
+                        let _ = waiter.send(result);
+                    }
+                } else if frame["cmd"] == "ping" {
+                    let pong = json!({"cmd":"pong", "headers":frame["headers"]});
+                    if receiving.transport.send_event(&pong).await.is_err() {
+                        break;
+                    }
+                } else if frame["cmd"] == "aibot_msg_callback"
+                    && sender.try_send(Ok(frame)).is_err()
+                {
+                    break; // Bounded ingress; reconnect rather than silently lose commands.
+                }
+            }
+            receiving.close();
+        });
+        let connection = ProtocolConnection {
+            session: session.clone(),
+            events,
+            reader,
+        };
+        session.exchange(&self.subscribe_frame()).await?;
+        *self.active.lock().await = Some(shared);
+        *self.protocol.lock().await = Some(session);
+        Ok(Box::new(connection))
+    }
+
     async fn send_frame(&self, frame: &Value) -> Result<(), BotError> {
+        if let Some(session) = self.protocol.lock().await.clone() {
+            return session.exchange(frame).await;
+        }
         let active = self.active.lock().await.clone();
         let Some(connection) = active else {
             return Err(BotError::Unavailable(
@@ -283,19 +481,71 @@ impl BotPlatform for WecomAibotBot {
             return Err(BotError::NotConfigured(PLATFORM_ID.into()));
         }
         let ws = WebSocketConnection::connect(&self.config.ws_url).await?;
-        let shared: SharedConnection = Arc::new(SharedTransport::new(Box::new(ws)));
-        shared.send_event(&self.subscribe_frame()).await?;
-        *self.active.lock().await = Some(shared.clone());
-        Ok(Box::new(WecomAibotConnection { inner: shared }))
+        self.connect_transport(Box::new(ws), Duration::from_secs(15))
+            .await
     }
 
     fn parse_event(&self, event: &Value) -> Result<Option<BotMessage>, BotError> {
-        parse_wecom_event(event)
+        let Some(message) = parse_wecom_event(event)? else {
+            return Ok(None);
+        };
+        if message.message_id.trim().is_empty()
+            || event["headers"]["req_id"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(BotError::InvalidEvent(
+                "wecom callback missing message/request identity".into(),
+            ));
+        }
+        if let Some(req) = event["headers"]["req_id"]
+            .as_str()
+            .filter(|req| !req.is_empty())
+        {
+            let mut requests = self.requests.lock().unwrap();
+            requests.retain(|_, (_, created)| created.elapsed() < CORRELATION_TTL);
+            let key = (message.chat_id.clone(), message.message_id.clone());
+            if !requests.contains_key(&key) && requests.len() >= MAX_CORRELATIONS {
+                if let Some(oldest) = requests
+                    .iter()
+                    .min_by_key(|(_, (_, created))| *created)
+                    .map(|(key, _)| key.clone())
+                {
+                    requests.remove(&oldest);
+                }
+            }
+            requests.insert(
+                (message.chat_id.clone(), message.message_id.clone()),
+                (req.to_owned(), Instant::now()),
+            );
+        }
+        Ok(Some(message))
     }
 
     async fn send_reply(&self, reply: &BotReply) -> Result<(), BotError> {
-        let frame = self.build_reply_payload(reply);
-        self.send_frame(&frame).await
+        if self.protocol.lock().await.is_some() {
+            let mut requests = self.requests.lock().unwrap();
+            requests.retain(|_, (_, created)| created.elapsed() < CORRELATION_TTL);
+            let key = (
+                reply.chat_id.clone(),
+                reply.reply_to.clone().unwrap_or_default(),
+            );
+            if !requests.contains_key(&key) {
+                return Err(BotError::Unavailable("wecom callback correlation missing/expired; terminal replies after restart are unavailable".into()));
+            }
+        }
+        for chunk in byte_chunks(&reply.text, 4096) {
+            let mut part = reply.clone();
+            part.text = chunk.to_owned();
+            let mut frame = self.build_reply_payload(&part);
+            // The original adapter sends independent finished streams per chunk,
+            // not deltas of a cumulative stream; never reuse an ID across chunks.
+            if self.config.reply_stream {
+                frame["body"]["stream"]["id"] = json!(req_id());
+            }
+            self.send_frame(&frame).await?;
+        }
+        Ok(())
     }
 }
 
@@ -308,6 +558,20 @@ impl Plugin for WecomAibotBot {
     async fn init(&mut self, _ctx: &PluginContext) -> PluginResult<()> {
         Ok(())
     }
+}
+
+fn byte_chunks(mut text: &str, max_bytes: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    while text.len() > max_bytes {
+        let mut end = max_bytes;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(&text[..end]);
+        text = &text[end..];
+    }
+    chunks.push(text);
+    chunks
 }
 
 fn parse_wecom_event(event: &Value) -> Result<Option<BotMessage>, BotError> {
@@ -323,6 +587,23 @@ fn parse_wecom_event(event: &Value) -> Result<Option<BotMessage>, BotError> {
         .get("chatid")
         .or_else(|| object.get("chat_id"))
         .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            if object
+                .get("chattype")
+                .or_else(|| object.get("chat_type"))
+                .and_then(Value::as_str)
+                == Some("group")
+            {
+                None
+            } else {
+                object
+                    .get("from")?
+                    .get("userid")
+                    .or_else(|| object.get("from")?.get("user_id"))?
+                    .as_str()
+            }
+        })
         .unwrap_or_default()
         .trim()
         .to_owned();
@@ -378,10 +659,12 @@ fn parse_wecom_event(event: &Value) -> Result<Option<BotMessage>, BotError> {
 
 /// Wraps the AIBot WebSocket: filters `aibot_msg_callback` frames and answers
 /// server pings.
+#[cfg(test)]
 struct WecomAibotConnection {
     inner: SharedConnection,
 }
 
+#[cfg(test)]
 #[async_trait]
 impl BotConnection for WecomAibotConnection {
     async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
@@ -531,7 +814,7 @@ mod tests {
 
     #[tokio::test]
     async fn sends_keep_fifo_completion_errors_and_cancellation_while_receive_waits() {
-        use std::future::{poll_fn, Future};
+        use std::future::{Future, poll_fn};
         use std::task::Poll;
         use std::time::Duration;
         use tokio::time::timeout;
@@ -692,6 +975,278 @@ mod tests {
         WecomAibotBot::new(config, Arc::new(FixtureTransport::default()))
     }
 
+    struct AckConnection {
+        inbound: tokio::sync::mpsc::Receiver<Value>,
+        inject: tokio::sync::mpsc::Sender<Value>,
+        sent: Arc<Mutex<Vec<Value>>>,
+        auth_error: i64,
+        reply_error: Option<i64>,
+    }
+    #[async_trait]
+    impl BotConnection for AckConnection {
+        async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
+            Ok(self.inbound.recv().await)
+        }
+        async fn send_event(&mut self, frame: &Value) -> Result<(), BotError> {
+            self.sent.lock().unwrap().push(frame.clone());
+            let code = if frame["cmd"] == "aibot_subscribe" {
+                Some(self.auth_error)
+            } else {
+                self.reply_error
+            };
+            if let Some(code) = code {
+                self.inject
+                    .send(json!({"headers":frame["headers"], "errcode":code}))
+                    .await
+                    .unwrap();
+            }
+            Ok(())
+        }
+    }
+    fn ack_transport(
+        auth_error: i64,
+        reply_error: Option<i64>,
+        sent: Arc<Mutex<Vec<Value>>>,
+    ) -> Box<dyn BotConnection> {
+        let (inject, inbound) = tokio::sync::mpsc::channel(16);
+        Box::new(AckConnection {
+            inbound,
+            inject,
+            sent,
+            auth_error,
+            reply_error,
+        })
+    }
+
+    #[tokio::test]
+    async fn protocol_authentication_reply_ack_rejection_timeout_and_stream_chunks() {
+        let budget = Duration::from_millis(50);
+        let bot = make_bot(WecomAibotConfig {
+            reply_stream: true,
+            ..Default::default()
+        });
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        assert!(
+            bot.connect_transport(ack_transport(44001, Some(0), sent.clone()), budget)
+                .await
+                .is_err()
+        );
+        assert!(
+            bot.send_reply(&BotReply::text("chat", "not ready"))
+                .await
+                .is_err()
+        );
+        let connection = bot
+            .connect_transport(ack_transport(0, Some(0), sent.clone()), budget)
+            .await
+            .unwrap();
+        bot.parse_event(&json!({"cmd":"aibot_msg_callback", "headers":{"req_id":"r-1"}, "body":{"msgid":"m-1", "chatid":"chat", "text":{"content":"/status"}}})).unwrap();
+        bot.send_reply(
+            &BotReply::text("chat", "股🦀".repeat(1200)).with_reply_to(Some("m-1".into())),
+        )
+        .await
+        .unwrap();
+        {
+            let frames = sent.lock().unwrap();
+            let replies: Vec<_> = frames
+                .iter()
+                .filter(|f| f["cmd"] == "aibot_respond_msg")
+                .collect();
+            assert!(replies.len() > 1);
+            assert!(
+                replies
+                    .iter()
+                    .all(|f| f["headers"]["req_id"] == "r-1"
+                        && f["body"]["stream"]["finish"] == true)
+            );
+            assert_ne!(
+                replies[0]["body"]["stream"]["id"],
+                replies[1]["body"]["stream"]["id"]
+            );
+            assert_eq!(
+                replies
+                    .iter()
+                    .map(|f| f["body"]["stream"]["content"].as_str().unwrap())
+                    .collect::<String>(),
+                "股🦀".repeat(1200)
+            );
+        }
+        assert!(
+            bot.send_reply(
+                &BotReply::text("wrong-chat", "no correlation").with_reply_to(Some("m-1".into()))
+            )
+            .await
+            .is_err()
+        );
+        drop(connection);
+        assert!(
+            bot.send_reply(&BotReply::text("chat", "closed").with_reply_to(Some("m-1".into())))
+                .await
+                .is_err()
+        );
+        for error in [Some(400), None] {
+            let _connection = bot
+                .connect_transport(ack_transport(0, error, sent.clone()), budget)
+                .await
+                .unwrap();
+            bot.parse_event(&json!({"cmd":"aibot_msg_callback", "headers":{"req_id":"r-2"}, "body":{"msgid":"m-2", "chatid":"chat", "text":{"content":"/status"}}})).unwrap();
+            let reply = BotReply::text("chat", "pong").with_reply_to(Some("m-2".into()));
+            assert!(bot.send_reply(&reply).await.is_err());
+            if error.is_none() {
+                let count = sent.lock().unwrap().len();
+                assert!(bot.send_reply(&reply).await.is_err());
+                assert_eq!(
+                    sent.lock().unwrap().len(),
+                    count,
+                    "ACK timeout invalidates session to prevent late ACK miscorrelation"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_unacknowledged_write_invalidates_protocol_session() {
+        let bot = make_bot(Default::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let _connection = bot
+            .connect_transport(ack_transport(0, None, sent.clone()), Duration::from_secs(1))
+            .await
+            .unwrap();
+        bot.parse_event(&json!({"cmd":"aibot_msg_callback", "headers":{"req_id":"r"}, "body":{"msgid":"m", "chatid":"c", "text":{"content":"/status"}}})).unwrap();
+        let reply = BotReply::text("c", "reply").with_reply_to(Some("m".into()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), bot.send_reply(&reply))
+                .await
+                .is_err()
+        );
+        let count = sent.lock().unwrap().len();
+        let _ = tokio::time::timeout(Duration::from_millis(10), bot.send_reply(&reply)).await;
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            count,
+            "a cancelled send must not leave an ambiguous ACK slot reusable"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_session_discards_queued_callbacks_after_timeout_or_cancel() {
+        for cancel in [false, true] {
+            let bot = make_bot(Default::default());
+            let (inject, inbound) = tokio::sync::mpsc::channel(16);
+            let mut connection = bot
+                .connect_transport(
+                    Box::new(AckConnection {
+                        inbound,
+                        inject: inject.clone(),
+                        sent: Arc::new(Mutex::new(Vec::new())),
+                        auth_error: 0,
+                        reply_error: None,
+                    }),
+                    Duration::from_millis(20),
+                )
+                .await
+                .unwrap();
+            let callback = json!({"cmd":"aibot_msg_callback", "headers":{"req_id":"r"}, "body":{"msgid":"m", "chatid":"c", "text":{"content":"/analyze 600519"}}});
+            inject.send(callback.clone()).await.unwrap();
+            // Receiving A ensures the reader is active; B must remain buffered.
+            connection.next_event().await.unwrap().unwrap();
+            bot.parse_event(&callback).unwrap();
+            let mut queued = callback;
+            queued["headers"]["req_id"] = json!("queued-r");
+            queued["body"]["msgid"] = json!("queued-m");
+            inject.send(queued).await.unwrap();
+            tokio::task::yield_now().await;
+            let reply = BotReply::text("c", "reply").with_reply_to(Some("m".into()));
+            if cancel {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(5), bot.send_reply(&reply))
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert!(bot.send_reply(&reply).await.is_err());
+            }
+            assert!(
+                connection.next_event().await.unwrap().is_none(),
+                "closed session surfaced a queued command for dispatch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_at_capacity_preserves_unrelated_reply_correlation() {
+        let bot = make_bot(Default::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let _connection = bot
+            .connect_transport(
+                ack_transport(0, Some(0), sent.clone()),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        for i in 0..MAX_CORRELATIONS {
+            bot.parse_event(&json!({"cmd":"aibot_msg_callback", "headers":{"req_id":format!("r-{i}")}, "body":{"msgid":format!("m-{i}"), "chatid":"c", "text":{"content":"/status"}}})).unwrap();
+        }
+        bot.parse_event(&json!({"cmd":"aibot_msg_callback", "headers":{"req_id":"retry"}, "body":{"msgid":"m-1", "chatid":"c", "text":{"content":"/status"}}})).unwrap();
+        bot.send_reply(&BotReply::text("c", "completion").with_reply_to(Some("m-0".into())))
+            .await
+            .expect("duplicate evicted an unrelated live reply");
+        assert_eq!(
+            sent.lock().unwrap().last().unwrap()["headers"]["req_id"],
+            "r-0"
+        );
+    }
+
+    #[test]
+    fn callbacks_without_request_or_message_identity_fail_closed() {
+        let bot = make_bot(Default::default());
+        for event in [
+            json!({"cmd":"aibot_msg_callback", "body":{"msgid":"m", "chatid":"c", "text":{"content":"/status"}}}),
+            json!({"cmd":"aibot_msg_callback", "headers":{"req_id":"r"}, "body":{"chatid":"c", "text":{"content":"/status"}}}),
+        ] {
+            assert!(bot.parse_event(&event).is_err());
+        }
+    }
+
+    #[test]
+    fn callback_request_identity_is_not_message_identity() {
+        let bot = make_bot(Default::default());
+        let event = json!({"cmd":"aibot_msg_callback", "headers":{"req_id":"request"}, "body":{"msgid":"message", "chatid":"chat", "from":{"userid":"user"}, "text":{"content":"/status"}}});
+        let message = bot.parse_event(&event).unwrap().unwrap();
+        assert_eq!(message.message_id, "message");
+        let reply = BotReply::text("chat", "pong").with_reply_to(Some("message".into()));
+        assert_eq!(
+            bot.build_reply_payload(&reply)["headers"]["req_id"],
+            "request"
+        );
+        let direct = json!({"cmd":"aibot_msg_callback", "headers":{"req_id":"direct"}, "body":{"msgid":"m2", "chattype":"single", "from":{"userid":"user"}, "text":{"content":"/help"}}});
+        assert_eq!(bot.parse_event(&direct).unwrap().unwrap().chat_id, "user");
+    }
+
+    #[tokio::test]
+    async fn long_unicode_reply_is_split_without_loss() {
+        let bot = make_bot(Default::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        *bot.active.lock().await = Some(Arc::new(SharedTransport::new(Box::new(
+            ScriptedConnection {
+                inbound: VecDeque::new(),
+                sent: sent.clone(),
+            },
+        ))));
+        let text = "股票🦀".repeat(1200);
+        bot.send_reply(&BotReply::text("chat", &text))
+            .await
+            .unwrap();
+        let frames = sent.lock().unwrap();
+        assert!(frames.len() > 1);
+        let chunks: Vec<&str> = frames
+            .iter()
+            .map(|frame| frame["body"]["text"]["content"].as_str().unwrap())
+            .collect();
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 4096));
+        assert_eq!(chunks.concat(), text);
+    }
+
     #[test]
     fn manifest_declares_bot_platform() {
         let bot = make_bot(WecomAibotConfig::default());
@@ -806,9 +1361,10 @@ mod tests {
         let event = connection.next_event().await.unwrap().unwrap();
         assert_eq!(event["cmd"], "aibot_msg_callback");
         let sent = sent.lock().unwrap();
-        assert!(sent
-            .iter()
-            .any(|frame| frame["cmd"] == "pong" && frame["headers"]["req_id"] == "p-1"));
+        assert!(
+            sent.iter()
+                .any(|frame| frame["cmd"] == "pong" && frame["headers"]["req_id"] == "p-1")
+        );
     }
 
     #[tokio::test]
