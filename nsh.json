@@ -25,7 +25,9 @@
     }
   },
   "web": {
-    "history": true
+    "history": true,
+    "base": "/",
+    "host": "web-host.js"
   },
   "tailwind": {
     "ease": {
