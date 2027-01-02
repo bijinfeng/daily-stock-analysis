@@ -71,7 +71,7 @@ fn parse_hhmm(value: &str) -> Option<NaiveTime> {
     NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ChannelAttempt {
     pub channel: String,
     pub success: bool,
@@ -80,6 +80,36 @@ pub struct ChannelAttempt {
     pub retryable: bool,
     pub attempts: u32,
     pub diagnostics: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChannelAttemptFields {
+    channel: String,
+    success: bool,
+    #[serde(default)]
+    receipt: Option<ReceiptStatus>,
+    error_code: Option<String>,
+    retryable: bool,
+    attempts: u32,
+    diagnostics: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ChannelAttempt {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = <ChannelAttemptFields as Deserialize>::deserialize(deserializer)?;
+        Ok(Self {
+            channel: fields.channel,
+            success: fields.success,
+            receipt: crate::receipt_for_legacy(fields.receipt, fields.success),
+            error_code: fields.error_code,
+            retryable: fields.retryable,
+            attempts: fields.attempts,
+            diagnostics: fields.diagnostics,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +327,22 @@ mod tests {
                 Ok(ChannelOutcome::ok(1))
             }
         }
+    }
+
+    #[test]
+    fn legacy_receipt_payloads_deserialize_from_success() {
+        let outcome: ChannelOutcome =
+            serde_json::from_str(r#"{"success":false,"retryable":false}"#).unwrap();
+        assert_eq!(outcome.receipt, ReceiptStatus::Failed);
+
+        let result: DispatchResult = serde_json::from_str(
+            r#"{"delivered":true,"suppressed":null,"attempts":[{"channel":"email","success":true,"error_code":null,"retryable":false,"attempts":1,"diagnostics":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            result.attempts[0].receipt,
+            ReceiptStatus::AcceptedUnconfirmed
+        );
     }
 
     #[tokio::test]

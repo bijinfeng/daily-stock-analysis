@@ -126,9 +126,18 @@ fn post_json(
 
 fn known_business_failure(format: WireFormat, body: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
+        return matches!(
+            format,
+            WireFormat::WecomMarkdown
+                | WireFormat::Wechat
+                | WireFormat::DingtalkMarkdown
+                | WireFormat::Serverchan
+                | WireFormat::Telegram
+                | WireFormat::Pushover
+                | WireFormat::Pushplus
+        );
     };
-    match format {
+    let success = match format {
         WireFormat::WecomMarkdown
         | WireFormat::Wechat
         | WireFormat::DingtalkMarkdown
@@ -137,18 +146,31 @@ fn known_business_failure(format: WireFormat, body: &str) -> bool {
             .or_else(|| value.get("errno"))
             .or_else(|| value.get("code"))
             .and_then(serde_json::Value::as_i64)
-            .is_some_and(|code| code != 0),
+            .is_some_and(|code| code == 0),
         WireFormat::Telegram => value
             .get("ok")
-            .is_some_and(|ok| !ok.as_bool().unwrap_or(false)),
+            .and_then(serde_json::Value::as_bool)
+            .is_some_and(|ok| ok),
         WireFormat::Pushover => value
             .get("status")
-            .is_some_and(|status| status.as_i64() != Some(1)),
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|status| status == 1),
         WireFormat::Pushplus => value
             .get("code")
-            .is_some_and(|code| code.as_i64() != Some(200)),
-        _ => false,
-    }
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|code| code == 200),
+        _ => true,
+    };
+    matches!(
+        format,
+        WireFormat::WecomMarkdown
+            | WireFormat::Wechat
+            | WireFormat::DingtalkMarkdown
+            | WireFormat::Serverchan
+            | WireFormat::Telegram
+            | WireFormat::Pushover
+            | WireFormat::Pushplus
+    ) && !success
 }
 
 fn hmac_sha256_base64(secret: &str, message: &str) -> String {
@@ -530,6 +552,24 @@ mod tests {
         let outcome = channel.send(&message()).await.unwrap();
         assert!(outcome.success);
         assert_eq!(outcome.receipt, ReceiptStatus::AcceptedUnconfirmed);
+    }
+
+    #[test]
+    fn known_provider_responses_require_a_typed_success_field() {
+        for (format, body) in [
+            (WireFormat::WecomMarkdown, "{}"),
+            (WireFormat::Wechat, r#"{"errcode":"0"}"#),
+            (WireFormat::DingtalkMarkdown, r#"{"errcode":null}"#),
+            (WireFormat::Serverchan, r#"{"code":"0"}"#),
+            (WireFormat::Telegram, r#"{"ok":"true"}"#),
+            (WireFormat::Pushover, r#"{"status":0}"#),
+            (WireFormat::Pushplus, r#"{"code":500}"#),
+        ] {
+            assert!(
+                known_business_failure(format, body),
+                "format={format:?} body={body}"
+            );
+        }
     }
 
     #[tokio::test]

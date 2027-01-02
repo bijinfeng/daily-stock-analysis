@@ -1,10 +1,11 @@
 //! SMTP email notification channel plugin for `notify-core`.
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result as PluginResult};
 use lettre::message::{Mailbox, MultiPart, SinglePart, header::ContentType};
+use lettre::transport::smtp::Error as SmtpError;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use notify_core::{ChannelOutcome, NotificationChannel, NotificationMessage, ReceiptStatus};
@@ -14,9 +15,10 @@ pub enum TlsMode {
     None,
     StartTls,
     Implicit,
+    Invalid,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
@@ -26,6 +28,22 @@ pub struct SmtpConfig {
     pub from: String,
     pub to: Vec<String>,
     pub timeout: Duration,
+}
+
+impl fmt::Debug for SmtpConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username.as_ref().map(|_| "<redacted>"))
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl SmtpConfig {
@@ -64,6 +82,9 @@ impl SmtpConfig {
     }
 
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if matches!(self.tls, TlsMode::Invalid) {
+            return Err("tls mode is invalid");
+        }
         if self.host.trim().is_empty() {
             return Err("host is required");
         }
@@ -96,9 +117,15 @@ impl SmtpConfig {
     }
 
     pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let value = |name: &str| {
-            std::env::var(name)
-                .ok()
+            lookup(name)
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
@@ -107,9 +134,14 @@ impl SmtpConfig {
             Some(value) => value.parse().unwrap_or(0),
         };
         let tls = match value("EMAIL_SMTP_TLS").as_deref() {
+            None | Some("starttls") => TlsMode::StartTls,
             Some("none") => TlsMode::None,
             Some("implicit") | Some("tls") | Some("ssl") => TlsMode::Implicit,
-            _ => TlsMode::StartTls,
+            Some(_) => TlsMode::Invalid,
+        };
+        let timeout = match value("EMAIL_SMTP_TIMEOUT_SECONDS") {
+            None => Duration::from_secs(15),
+            Some(value) => Duration::from_secs(value.parse().unwrap_or(0)),
         };
         let to: Vec<String> = value("EMAIL_RECEIVERS")
             .map(|value| {
@@ -127,9 +159,10 @@ impl SmtpConfig {
             tls,
             value("EMAIL_SENDER").unwrap_or_default(),
             to,
-        );
+        )
+        .with_timeout(timeout);
         config.username = value("EMAIL_SMTP_USERNAME");
-        config.password = value("EMAIL_SMTP_PASSWORD");
+        config.password = value("EMAIL_SMTP_PASSWORD").or_else(|| value("EMAIL_PASSWORD"));
         config
     }
 }
@@ -241,6 +274,7 @@ impl EmailChannel {
             }
             TlsMode::Implicit => AsyncSmtpTransport::<Tokio1Executor>::relay(&self.config.host)
                 .map_err(|error| error.to_string())?,
+            TlsMode::Invalid => return Err("tls mode is invalid".into()),
         };
         let mut builder = builder
             .port(self.config.port)
@@ -251,29 +285,33 @@ impl EmailChannel {
         Ok(builder.build())
     }
 
-    fn failure(error: &str) -> ChannelOutcome {
-        let lowered = error.to_ascii_lowercase();
-        let code = if lowered.contains("authentication") || lowered.contains("535") {
-            "smtp_authentication"
-        } else if lowered.contains("timed out") || lowered.contains("timeout") {
+    fn failure(code: &'static str, retryable: bool) -> ChannelOutcome {
+        ChannelOutcome {
+            success: false,
+            receipt: ReceiptStatus::Failed,
+            error_code: Some(code.into()),
+            retryable,
+            diagnostics: None,
+            attempts: 1,
+        }
+    }
+
+    fn smtp_failure(error: &SmtpError) -> ChannelOutcome {
+        let text = error.to_string().to_ascii_lowercase();
+        let code = if error.is_timeout() {
             "smtp_timeout"
-        } else if lowered.contains("connection")
-            || lowered.contains("refused")
-            || lowered.contains("dns")
-            || lowered.contains("resolve")
+        } else if text.contains("authentication") || text.contains("535") {
+            "smtp_authentication"
+        } else if text.contains("connection")
+            || text.contains("refused")
+            || text.contains("dns")
+            || text.contains("resolve")
         {
             "smtp_connection"
         } else {
             "smtp_send"
         };
-        ChannelOutcome {
-            success: false,
-            receipt: ReceiptStatus::Failed,
-            error_code: Some(code.into()),
-            retryable: code != "smtp_authentication" && code != "smtp_validation",
-            diagnostics: None,
-            attempts: 1,
-        }
+        Self::failure(code, !error.is_permanent() && code != "smtp_authentication")
     }
 }
 
@@ -304,16 +342,23 @@ impl NotificationChannel for EmailChannel {
         }
         let mail = match self.build_message(message) {
             Ok(mail) => mail,
-            Err(error) => return Ok(Self::failure(&error)),
+            Err(_) => return Ok(Self::failure("smtp_validation", false)),
         };
         let transport = match self.transport() {
             Ok(transport) => transport,
-            Err(error) => return Ok(Self::failure(&error)),
+            Err(error) => {
+                let code = if error == "tls mode is invalid" {
+                    "smtp_validation"
+                } else {
+                    "smtp_connection"
+                };
+                return Ok(Self::failure(code, code != "smtp_validation"));
+            }
         };
         match tokio::time::timeout(self.config.timeout, transport.send(mail)).await {
-            Err(_) => Ok(Self::failure("operation timed out")),
+            Err(_) => Ok(Self::failure("smtp_timeout", true)),
             Ok(Ok(_)) => Ok(ChannelOutcome::ok(1)),
-            Ok(Err(error)) => Ok(Self::failure(&error.to_string())),
+            Ok(Err(error)) => Ok(Self::smtp_failure(&error)),
         }
     }
 }
@@ -347,10 +392,26 @@ mod tests {
 
     #[test]
     fn authentication_failure_maps_to_stable_redacted_code() {
-        let outcome = EmailChannel::failure("535 authentication failed: secret-value");
+        let outcome = EmailChannel::failure("smtp_authentication", false);
         assert!(!outcome.success);
         assert_eq!(outcome.error_code.as_deref(), Some("smtp_authentication"));
         assert!(!format!("{outcome:?}").contains("secret-value"));
+    }
+
+    #[test]
+    fn smtp_config_debug_redacts_credentials() {
+        let config = SmtpConfig::new(
+            "smtp.example.test",
+            587,
+            TlsMode::StartTls,
+            "sender@example.test",
+            ["recipient@example.test"],
+        )
+        .with_credentials("smtp-user", "secret-value");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("smtp-user"));
+        assert!(!debug.contains("secret-value"));
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]
@@ -371,5 +432,34 @@ mod tests {
         assert!(schema.contains("password"));
         assert!(schema.contains("secret"));
         assert!(!schema.contains("secret-value"));
+    }
+
+    #[test]
+    fn env_aliases_and_timeout_are_applied() {
+        let values = std::collections::HashMap::from([
+            ("EMAIL_SMTP_HOST", "smtp.example.test"),
+            ("EMAIL_SMTP_PORT", "2525"),
+            ("EMAIL_SMTP_TLS", "none"),
+            ("EMAIL_SMTP_USERNAME", "user"),
+            ("EMAIL_PASSWORD", "legacy-secret"),
+            ("EMAIL_SENDER", "sender@example.test"),
+            ("EMAIL_RECEIVERS", "one@example.test, two@example.test"),
+            ("EMAIL_SMTP_TIMEOUT_SECONDS", "3"),
+        ]);
+        let config =
+            SmtpConfig::from_lookup(|key| values.get(key).map(|value| (*value).to_owned()));
+        assert_eq!(config.port, 2525);
+        assert_eq!(config.tls, TlsMode::None);
+        assert_eq!(config.password.as_deref(), Some("legacy-secret"));
+        assert_eq!(config.to, ["one@example.test", "two@example.test"]);
+        assert_eq!(config.timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn unknown_tls_mode_is_invalid_configuration() {
+        let values = std::collections::HashMap::from([("EMAIL_SMTP_TLS", "imlic")]);
+        let config =
+            SmtpConfig::from_lookup(|key| values.get(key).map(|value| (*value).to_owned()));
+        assert_eq!(config.validate(), Err("tls mode is invalid"));
     }
 }
