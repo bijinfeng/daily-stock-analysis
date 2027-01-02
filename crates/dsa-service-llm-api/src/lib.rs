@@ -11,9 +11,9 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use dsa_service_api::{ApiError, ApiState};
-use llm_core::{ChatMessage, ChatRequest, LlmError, LlmRegistry, LlmProtocol, ProviderConfig};
+use llm_core::{ChatMessage, ChatRequest, LlmError, LlmProtocol, LlmRegistry, ProviderConfig};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn registry(state: &ApiState) -> Result<LlmRegistry, ApiError> {
     let registered = state
@@ -41,9 +41,7 @@ fn map_error(error: &LlmError) -> ApiError {
         LlmError::Unauthorized(message) => {
             ApiError::bad_request_code("llm_unauthorized", message.clone())
         }
-        LlmError::RateLimited(message) => {
-            ApiError::bad_gateway(format!("rate limited: {message}"))
-        }
+        LlmError::RateLimited(message) => ApiError::bad_gateway(format!("rate limited: {message}")),
         LlmError::InvalidRequest(message) => {
             ApiError::bad_request_code("llm_invalid_request", message.clone())
         }
@@ -125,138 +123,8 @@ async fn status(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiEr
     })))
 }
 
-fn protocol_from_str(raw: &str) -> LlmProtocol {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => LlmProtocol::Anthropic,
-        "gemini" | "google" => LlmProtocol::Gemini,
-        "vertex" | "vertex_ai" => LlmProtocol::Vertex,
-        "azure" | "azure_ai" => LlmProtocol::Azure,
-        "bedrock" => LlmProtocol::Bedrock,
-        "ollama" => LlmProtocol::Ollama,
-        "local_cli" | "local-cli" => LlmProtocol::LocalCli,
-        _ => LlmProtocol::OpenAi,
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct TestChannelRequest {
-    #[serde(default)]
-    name: String,
-    #[serde(default = "default_protocol")]
-    protocol: String,
-    #[serde(default)]
-    base_url: String,
-    #[serde(default)]
-    api_key: String,
-    #[serde(default)]
-    api_keys: Vec<String>,
-    #[serde(default)]
-    models: Vec<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    timeout_seconds: Option<f64>,
-}
-
-fn default_protocol() -> String {
-    "openai".into()
-}
-
-fn probe_config(request: &TestChannelRequest) -> ProviderConfig {
-    let protocol = protocol_from_str(&request.protocol);
-    let mut keys: Vec<String> = Vec::new();
-    if !request.api_key.trim().is_empty() {
-        keys.push(request.api_key.trim().to_owned());
-    }
-    for key in &request.api_keys {
-        let key = key.trim();
-        if !key.is_empty() && !keys.iter().any(|existing| existing == key) {
-            keys.push(key.to_owned());
-        }
-    }
-    let models: Vec<String> = request
-        .models
-        .iter()
-        .map(|model| model.trim().to_owned())
-        .filter(|model| !model.is_empty())
-        .collect();
-    let default_model = request
-        .model
-        .clone()
-        .or_else(|| models.first().cloned())
-        .unwrap_or_default();
-    let label = if request.name.trim().is_empty() {
-        "probe".to_owned()
-    } else {
-        request.name.trim().to_owned()
-    };
-    let _ = request.timeout_seconds;
-    ProviderConfig::new(label.clone(), label, protocol)
-        .with_base_url(request.base_url.trim())
-        .with_keys(keys)
-        .with_models(models, default_model)
-}
-
-async fn test_channel(
-    State(state): State<Arc<ApiState>>,
-    Json(request): Json<TestChannelRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let _ = registry(&state)?;
-    let config = probe_config(&request);
-    if !config.is_configured() {
-        return Ok(Json(json!({
-            "success": false,
-            "message": "channel is not fully configured",
-            "error": "missing base_url, model or api key",
-            "error_code": "not_configured",
-            "stage": "validate",
-            "retryable": false,
-            "details": {},
-            "resolved_protocol": config.protocol.as_str(),
-            "resolved_model": config.default_model,
-            "latency_ms": null,
-            "capability_results": {},
-        })));
-    }
-    let provider = llm_core::GenericProvider::new(config.clone(), probe_transport(&state)?, None);
-    use llm_core::LlmProvider;
-    let started = std::time::Instant::now();
-    match provider.chat(&ChatRequest {
-        model: config.default_model.clone(),
-        messages: vec![ChatMessage::user("ping")],
-        temperature: Some(0.0),
-        max_tokens: Some(8),
-        call_type: Some("probe".into()),
-        ..Default::default()
-    }) {
-        Ok(response) => Ok(Json(json!({
-            "success": true,
-            "message": "connected",
-            "error": null,
-            "error_code": null,
-            "stage": "request",
-            "retryable": false,
-            "details": {},
-            "resolved_protocol": config.protocol.as_str(),
-            "resolved_model": response.model,
-            "latency_ms": started.elapsed().as_millis() as u64,
-            "capability_results": {},
-        }))),
-        Err(error) => Ok(Json(json!({
-            "success": false,
-            "message": error.to_string(),
-            "error": error.to_string(),
-            "error_code": error.code(),
-            "stage": "request",
-            "retryable": error.provider_retryable(),
-            "details": {},
-            "resolved_protocol": config.protocol.as_str(),
-            "resolved_model": config.default_model,
-            "latency_ms": started.elapsed().as_millis() as u64,
-            "capability_results": {},
-        }))),
-    }
-}
+mod probes;
+pub use probes::ShapeCheckedTransport;
 
 /// Probe transport injected by the server composition layer. Reusing the
 /// server's `HttpClient` keeps egress policy, fixtures and rate limiting in
@@ -268,7 +136,7 @@ pub struct LlmProbe {
 
 impl LlmProbe {
     pub fn new(transport: Arc<dyn dsa_service_http::HttpClient>) -> Self {
-        Self { transport }
+        Self { transport: transport.without_redirects().unwrap_or(transport) }
     }
 }
 
@@ -279,94 +147,211 @@ fn probe_transport(state: &ApiState) -> Result<Arc<dyn dsa_service_http::HttpCli
         .ok_or_else(|| ApiError::service_unavailable("llm probe transport is not attached"))
 }
 
-#[derive(Debug, Deserialize)]
-struct DiscoverModelsRequest {
-    #[serde(default)]
-    name: String,
-    #[serde(default = "default_protocol")]
-    protocol: String,
-    #[serde(default)]
-    base_url: String,
-    #[serde(default)]
-    api_key: String,
-    #[serde(default)]
-    api_keys: Vec<String>,
-    #[serde(default)]
-    models: Vec<String>,
-}
-
-async fn discover_models(
-    State(state): State<Arc<ApiState>>,
-    Json(request): Json<DiscoverModelsRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let _ = registry(&state)?;
-    let config = probe_config(&TestChannelRequest {
-        name: request.name,
-        protocol: request.protocol,
-        base_url: request.base_url,
-        api_key: request.api_key,
-        api_keys: request.api_keys,
-        models: request.models,
-        model: None,
-        timeout_seconds: None,
-    });
-    if !config.is_configured() {
-        return Ok(Json(json!({
-            "success": false,
-            "message": "channel is not fully configured",
-            "error": "missing base_url or api key",
-            "error_code": "not_configured",
-            "stage": "validate",
-            "retryable": false,
-            "details": {},
-            "resolved_protocol": config.protocol.as_str(),
-            "models": [],
-            "latency_ms": null,
-        })));
-    }
-    let provider = llm_core::GenericProvider::new(config.clone(), probe_transport(&state)?, None);
-    use llm_core::LlmProvider;
-    let started = std::time::Instant::now();
-    match provider.discover_models() {
-        Ok(models) => Ok(Json(json!({
-            "success": true,
-            "message": "ok",
-            "error": null,
-            "error_code": null,
-            "stage": "discover",
-            "retryable": false,
-            "details": {},
-            "resolved_protocol": config.protocol.as_str(),
-            "models": models.into_iter().map(|model| model.id).collect::<Vec<_>>(),
-            "latency_ms": started.elapsed().as_millis() as u64,
-        }))),
-        Err(error) => Ok(Json(json!({
-            "success": false,
-            "message": error.to_string(),
-            "error": error.to_string(),
-            "error_code": error.code(),
-            "stage": "discover",
-            "retryable": error.provider_retryable(),
-            "details": {},
-            "resolved_protocol": config.protocol.as_str(),
-            "models": config.models,
-            "latency_ms": started.elapsed().as_millis() as u64,
-        }))),
-    }
-}
-
 pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
         .route("/api/v1/agent/models", get(models))
         .route("/api/v1/agent/status", get(status))
         .route(
             "/api/v1/system/config/llm/test-channel",
-            axum::routing::post(test_channel),
+            axum::routing::post(probes::test_channel),
         )
         .route(
             "/api/v1/system/config/llm/discover-models",
-            axum::routing::post(discover_models),
+            axum::routing::post(probes::discover_models),
         )
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use dsa_plugin_host::PluginHost;
+    use dsa_service_api::{AuthState, DesktopProof, router_with};
+    use dsa_service_http::{FixtureResponse, HttpClient};
+    use dsa_ui_api::UiRegistry;
+    use http_body_util::BodyExt;
+    use std::sync::{Mutex, RwLock};
+    use tower::ServiceExt;
+
+    struct DiscoveryStub(Mutex<Vec<String>>);
+    impl HttpClient for DiscoveryStub {
+        fn send(&self, _: &str, _: &str, _: Option<&str>) -> Result<FixtureResponse, String> {
+            panic!("headers required")
+        }
+        fn send_with_headers(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            _: Option<&str>,
+        ) -> Result<FixtureResponse, String> {
+            assert_eq!(method, "GET");
+            assert_eq!(url, "http://localhost/models");
+            let authorization = headers
+                .iter()
+                .find(|(name, _)| *name == "Authorization")
+                .unwrap()
+                .1
+                .to_owned();
+            self.0.lock().unwrap().push(authorization.clone());
+            let correct_header = headers
+                .iter()
+                .any(|(name, value)| *name == "X-Fixture" && *value == "header-value");
+            Ok(FixtureResponse {
+                status: if authorization == "Bearer fixture-good" && correct_header {
+                    200
+                } else {
+                    401
+                },
+                headers: Default::default(),
+                body: if authorization == "Bearer fixture-good" && correct_header {
+                    r#"{"data":[{"id":"discovered-model"}]}"#
+                } else {
+                    r#"{"error":"fixture-bad secret echoed"}"#
+                }
+                .into(),
+            })
+        }
+    }
+    fn state(transport: Arc<dyn HttpClient>) -> Arc<ApiState> {
+        let host = Arc::new(PluginHost::new());
+        host.register(Box::new(llm_core::LlmCore::new())).unwrap();
+        let state = ApiState::new(
+            host,
+            Arc::new(RwLock::new(UiRegistry::default())),
+            Arc::new(AuthState::disabled()),
+            Arc::new(DesktopProof::disabled()),
+        );
+        state.extensions.insert(LlmRegistry::default());
+        state.extensions.insert(LlmProbe::new(transport));
+        Arc::new(state)
+    }
+    async fn call(state: Arc<ApiState>, uri: &str, body: Value) -> (StatusCode, Value) {
+        let response = router_with(state, routes())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        (
+            status,
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap(),
+        )
+    }
+    async fn shaped_probe(protocol: &str, discovery: bool, response: Value) -> Value {
+        let fixture = Arc::new(dsa_service_http::FixtureTransport::default());
+        let (method, path) = match (protocol, discovery) {
+            ("ollama", true) => ("GET", "/api/tags"),
+            (_, true) => ("GET", "/models"),
+            ("anthropic", false) => ("POST", "/messages"),
+            ("ollama", false) => ("POST", "/api/chat"),
+            (_, false) => ("POST", "/chat/completions"),
+        };
+        fixture.add(format!("{method} http://localhost{path}"), FixtureResponse { status: 200, headers: Default::default(), body: response.to_string() });
+        let (_, output) = call(state(fixture), if discovery { "/api/v1/system/config/llm/discover-models" } else { "/api/v1/system/config/llm/test-channel" },
+            json!({"protocol":protocol,"base_url":"http://localhost","api_key":"fixture-key","model":"fixture-model"})).await;
+        output
+    }
+    #[tokio::test]
+    async fn correctness_anthropic_probe_rejects_unrelated_json() {
+        for response in [json!({"error":"not a provider response"}), json!({"content":"wrong type"}), json!({"content":[{}]})] {
+            let output = shaped_probe("anthropic", false, response).await;
+            assert_eq!(output["success"], false, "{output}");
+            assert_eq!(output["error_code"], "invalid_response", "{output}");
+            assert_ne!(output["capability_results"]["chat"]["status"], "passed");
+        }
+    }
+    #[tokio::test]
+    async fn correctness_ollama_probe_rejects_unrelated_json() {
+        for response in [json!({"error":"not a provider response"}), json!({"message":{}}), json!({"message":{"content":7}})] {
+            let output = shaped_probe("ollama", false, response).await;
+            assert_eq!(output["success"], false, "{output}");
+            assert_eq!(output["error_code"], "invalid_response", "{output}");
+            assert_ne!(output["capability_results"]["chat"]["status"], "passed");
+        }
+    }
+    #[tokio::test]
+    async fn correctness_model_discovery_requires_protocol_list_shape() {
+        for protocol in ["openai", "anthropic", "ollama"] {
+            for response in [json!({"error":"not a provider response"}), json!({"data":{},"models":{}}), json!({"data":[{}],"models":[{}]})] {
+                let output = shaped_probe(protocol, true, response).await;
+                assert_eq!(output["success"], false, "{protocol}: {output}");
+                assert_eq!(output["error_code"], "invalid_response", "{output}");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn correctness_protocol_shaped_probe_responses_still_pass() {
+        for (protocol, response) in [
+            ("openai", json!({"choices":[{"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]})),
+            ("anthropic", json!({"type":"message","role":"assistant","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn"})),
+            ("ollama", json!({"message":{"role":"assistant","content":"pong"},"done":true})),
+        ] {
+            let output = shaped_probe(protocol, false, response).await;
+            assert_eq!(output["success"], true, "{protocol}: {output}");
+            assert_eq!(output["capability_results"]["chat"]["status"], "passed");
+        }
+        for (protocol, response, expected) in [
+            ("openai", json!({"data":[{"id":"remote-model"}]}), json!(["remote-model"])),
+            ("anthropic", json!({"data":[]}), json!([])),
+            ("ollama", json!({"models":[{"name":"remote-model"}]}), json!(["remote-model"])),
+        ] {
+            let output = shaped_probe(protocol, true, response).await;
+            assert_eq!(output["success"], true, "{protocol}: {output}");
+            assert_eq!(output["models"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_without_a_model_uses_headers_and_retries_keys() {
+        let stub = Arc::new(DiscoveryStub(Mutex::new(Vec::new())));
+        let (_,output)=call(state(stub.clone()),"/api/v1/system/config/llm/discover-models", json!({"protocol":"openai","base_url":"http://localhost","api_keys":["fixture-bad","fixture-good"],"extra_headers":{"X-Fixture":"header-value"}})).await;
+        assert_eq!(output["success"], true, "{output}");
+        assert_eq!(output["models"], json!(["discovered-model"]));
+        assert_eq!(
+            *stub.0.lock().unwrap(),
+            vec!["Bearer fixture-bad", "Bearer fixture-good"]
+        );
+    }
+    #[tokio::test]
+    async fn unknown_protocol_and_unsupported_probe_options_do_not_make_requests() {
+        let stub = Arc::new(DiscoveryStub(Mutex::new(Vec::new())));
+        let state = state(stub.clone());
+        let (status, _) = call(
+            state.clone(),
+            "/api/v1/system/config/llm/test-channel",
+            json!({"protocol":"typo"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for options in [
+            json!({"timeout_seconds":0.01}),
+            json!({"surface":"responses"}),
+            json!({"capabilities":["vision"]}),
+        ] {
+            let mut body = json!({"protocol":"openai","base_url":"http://localhost","api_key":"fixture-key","model":"fixture-model"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            let (_, output) = call(
+                state.clone(),
+                "/api/v1/system/config/llm/test-channel",
+                body,
+            )
+            .await;
+            assert_eq!(output["success"], false, "{output}");
+            assert_eq!(output["error_code"], "unsupported", "{output}");
+        }
+        assert!(stub.0.lock().unwrap().is_empty());
+    }
 }
 
 #[allow(dead_code)]

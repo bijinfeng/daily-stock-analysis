@@ -155,6 +155,7 @@ impl BotRuntime {
     /// Signals every loop to stop and waits briefly for clean exits.
     pub async fn shutdown(&mut self) {
         let _ = self.shutdown.send(true);
+        self.dispatcher.shutdown().await;
         for task in self.tasks.drain(..) {
             let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         }

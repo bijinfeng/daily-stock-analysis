@@ -44,8 +44,15 @@ pub fn help_text() -> &'static str {
      /help - 查看命令说明\n\
      /status - 查看服务状态\n\
      /quote <代码> - 查询实时行情，例如 /quote 600519\n\
-     /analyze <代码> - 查看最近一次分析报告，例如 /analyze 600519\n\
+     /analyze <代码> - 提交新分析任务，完成后自动回复，例如 /analyze 600519\n\
      直接发送消息即可与策略分析助手对话（需配置 LLM）。"
+}
+
+/// Transport-independent acknowledgement of durable analysis admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotAnalysisSubmission {
+    pub task_id: String,
+    pub duplicate: bool,
 }
 
 /// Service bridge implemented by the server composition root so `bot-core`
@@ -61,7 +68,23 @@ pub trait BotBackend: Send + Sync {
     }
 
     async fn quote(&self, symbol: &str) -> Result<String, BotError>;
+    // Retained for source compatibility with existing integrations. Commands
+    // deliberately never call this legacy report-reading method.
     async fn analyze(&self, symbol: &str) -> Result<String, BotError>;
+
+    async fn submit_analysis(
+        &self,
+        symbol: &str,
+        source: &BotMessage,
+    ) -> Result<BotAnalysisSubmission, BotError> {
+        let _ = (symbol, source);
+        Err(BotError::Unavailable(
+            "analysis submission is not available".into(),
+        ))
+    }
+
+    /// Stop owned background delivery work before Bot runtime shutdown returns.
+    async fn shutdown(&self) {}
 
     async fn chat(&self, session_id: &str, text: &str) -> Result<String, BotError> {
         let _ = (session_id, text);
@@ -87,6 +110,10 @@ impl BotDispatcher {
         &self.sessions
     }
 
+    pub async fn shutdown(&self) {
+        self.backend.shutdown().await;
+    }
+
     /// Handles one inbound message: dedupe, persist, route, persist reply.
     pub async fn dispatch(&self, message: BotMessage) -> Result<Option<BotReply>, BotError> {
         if message.text.trim().is_empty() {
@@ -96,7 +123,9 @@ impl BotDispatcher {
             return Ok(None);
         }
         let session_id = bot_session_id(&message.platform, &message.user_id, &message.chat_id);
-        let text = self.respond(&session_id, &message.text).await;
+        let text = self
+            .respond_with_source(&session_id, &message.text, Some(&message))
+            .await;
         let reply = BotReply {
             chat_id: message.chat_id.clone(),
             text,
@@ -114,6 +143,15 @@ impl BotDispatcher {
 
     /// Produces reply text for a command or free-text message.
     pub async fn respond(&self, session_id: &str, text: &str) -> String {
+        self.respond_with_source(session_id, text, None).await
+    }
+
+    async fn respond_with_source(
+        &self,
+        session_id: &str,
+        text: &str,
+        source: Option<&BotMessage>,
+    ) -> String {
         let text = text.trim();
         if text.is_empty() {
             return help_text().to_owned();
@@ -137,9 +175,19 @@ impl BotDispatcher {
                 if symbol.is_empty() {
                     "用法：/analyze <代码>，例如 /analyze 600519".to_owned()
                 } else {
-                    match self.backend.analyze(symbol).await {
-                        Ok(reply) => reply,
-                        Err(error) => format!("分析查询失败：{error}"),
+                    let Some(source) = source else {
+                        return "分析任务提交失败：缺少 Bot 来源，请从原会话重新提交。".into();
+                    };
+                    match self.backend.submit_analysis(symbol, source).await {
+                        Ok(receipt) if receipt.duplicate => format!(
+                            "duplicate (409)：分析任务已存在，task_id: {}；不会重复执行。",
+                            receipt.task_id
+                        ),
+                        Ok(receipt) => format!(
+                            "accepted：分析任务已提交，task_id: {}。完成后将自动回复到本会话。",
+                            receipt.task_id
+                        ),
+                        Err(error) => format!("分析任务提交失败：{error}"),
                     }
                 }
             }
@@ -236,9 +284,11 @@ mod tests {
             dispatcher.respond("s", "/quote 600519").await,
             "quote 600519"
         );
-        assert_eq!(
-            dispatcher.respond("s", "/analyze 600519").await,
-            "analyze 600519"
+        assert!(
+            dispatcher
+                .respond("s", "/analyze 600519")
+                .await
+                .contains("缺少 Bot 来源")
         );
         assert_eq!(
             dispatcher.respond("s", "今天大盘怎么样").await,
@@ -246,6 +296,80 @@ mod tests {
         );
         assert!(dispatcher.respond("s", "/quote").await.contains("用法"));
         assert!(dispatcher.respond("s", "/nope").await.contains("未知命令"));
+    }
+
+    struct SubmissionBackend;
+    #[async_trait]
+    impl BotBackend for SubmissionBackend {
+        async fn quote(&self, _: &str) -> Result<String, BotError> {
+            unreachable!()
+        }
+        async fn analyze(&self, _: &str) -> Result<String, BotError> {
+            panic!("legacy report reader called")
+        }
+        async fn submit_analysis(
+            &self,
+            symbol: &str,
+            source: &BotMessage,
+        ) -> Result<BotAnalysisSubmission, BotError> {
+            assert_eq!(symbol, "600519");
+            assert_eq!(
+                (
+                    source.platform.as_str(),
+                    source.user_id.as_str(),
+                    source.chat_id.as_str(),
+                    source.message_id.as_str()
+                ),
+                ("test", "user", "group", "message")
+            );
+            assert_eq!(source.chat_type, "group");
+            Ok(BotAnalysisSubmission {
+                task_id: "new-task".into(),
+                duplicate: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn analyze_submission_preserves_complete_source_and_returns_task_identity() {
+        let dispatcher = BotDispatcher::new(database(), Arc::new(SubmissionBackend));
+        let reply = dispatcher
+            .dispatch(
+                BotMessage::new("test", "group", "/analyze 600519")
+                    .with_user("user")
+                    .with_chat_type("group")
+                    .with_message_id("message"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.text.contains("accepted"));
+        assert!(reply.text.contains("task_id: new-task"));
+        assert_eq!(reply.chat_id, "group");
+        assert_eq!(reply.reply_to.as_deref(), Some("message"));
+    }
+
+    #[tokio::test]
+    async fn analyze_never_falls_back_to_legacy_report_reader() {
+        let dispatcher = BotDispatcher::new(database(), Arc::new(FakeBackend { chat: false }));
+        let reply = dispatcher
+            .dispatch(
+                BotMessage::new("test", "chat", "/analyze 600519")
+                    .with_user("user")
+                    .with_message_id("analyze-legacy"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reply.text.contains("提交失败"),
+            "legacy-only backend must fail closed: {}",
+            reply.text
+        );
+        assert_ne!(
+            reply.text, "analyze 600519",
+            "never return a cached report as a new analysis"
+        );
     }
 
     #[tokio::test]

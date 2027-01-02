@@ -97,7 +97,11 @@ impl Stub {
                 }
                 let raw =
                     String::from_utf8(bytes[header_end..header_end + length].to_vec()).unwrap();
-                let body = serde_json::from_str(&raw).unwrap_or_else(|_| form_body(&raw));
+                let body = if raw.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&raw).unwrap_or_else(|_| form_body(&raw))
+                };
                 captured.lock().unwrap().push(Request {
                     body,
                     raw,
@@ -157,6 +161,81 @@ impl Drop for Stub {
             }
         }
     }
+}
+
+#[test]
+fn destination_bound_client_never_follows_redirects_on_any_request_path() {
+    for path in ["legacy", "streaming", "response_status"] {
+        let stub = Stub::new(vec![Reply {
+            status: 302,
+            headers: "Location: /redirected\r\n",
+            body: "redirect",
+        }]);
+        let client = LiveHttpClient::new(HttpPolicy {
+            allow_loopback: true,
+            timeout: Duration::from_secs(3),
+            ..Default::default()
+        })
+        .without_redirects()
+        .unwrap();
+        let mut chunks = String::new();
+        let result = match path {
+            "legacy" => client.send_with_headers("POST", &stub.url, &[], Some("{}")),
+            "streaming" => {
+                client.send_streaming("POST", &stub.url, &[], Some("{}"), &mut |chunk| {
+                    chunks.push_str(chunk)
+                })
+            }
+            _ => client.send_with_response_status("POST", &stub.url, &[], Some("{}")),
+        };
+        assert!(result.is_err(), "{path} followed a forbidden redirect");
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "{path} contacted redirect destination"
+        );
+        assert!(chunks.is_empty(), "{path} emitted redirected content");
+    }
+}
+
+#[test]
+fn destination_bound_opt_in_preserves_error_response_and_form_content_type() {
+    let stub = Stub::new(vec![Reply {
+        status: 429,
+        headers: "Retry-After: 7\r\n",
+        body: r#"{"ok":false}"#,
+    }]);
+    let client = LiveHttpClient::new(HttpPolicy {
+        allow_loopback: true,
+        timeout: Duration::from_secs(3),
+        ..Default::default()
+    })
+    .without_redirects()
+    .unwrap();
+    let response = client
+        .send_with_response_status(
+            "POST",
+            &stub.url,
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            Some("message=test%26value"),
+        )
+        .unwrap();
+    assert_eq!(response.status, 429);
+    assert_eq!(response.body, r#"{"ok":false}"#);
+    assert_eq!(
+        response.headers.get("retry-after").map(String::as_str),
+        Some("7")
+    );
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["message"], "test&value");
+    let types: Vec<_> = requests[0]
+        .headers
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().starts_with("content-type:"))
+        .collect();
+    assert_eq!(types.len(), 1);
+    assert!(types[0].contains("application/x-www-form-urlencoded"));
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@
 //! their own transport and tests inject fixtures. This keeps egress policy and timeouts centralized.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,13 @@ pub struct FixtureResponse {
 }
 
 pub trait HttpClient: Send + Sync {
+    /// Return a destination-bound variant when this transport follows redirects.
+    /// Non-network transports (such as fixtures) can keep the default. Network
+    /// adapters used with credentials must disable redirects in this variant.
+    fn without_redirects(&self) -> Option<Arc<dyn HttpClient>> {
+        None
+    }
+
     fn send(&self, method: &str, url: &str, body: Option<&str>) -> Result<FixtureResponse, String>;
 
     /// Sends with explicit request headers (e.g. `Referer` for Sina/Tencent quotes).
@@ -136,24 +143,36 @@ pub struct LiveHttpClient {
     policy: HttpPolicy,
     // Opt-in requests supply one explicit Content-Type (JSON or form).
     respect_content_type: bool,
+    reject_redirects: bool,
 }
 
 #[cfg(feature = "live")]
 impl LiveHttpClient {
     pub fn new(policy: HttpPolicy) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(policy.timeout))
-            .build();
+        Self::build(policy, false)
+    }
+
+    fn build(policy: HttpPolicy, reject_redirects: bool) -> Self {
+        let mut config = ureq::Agent::config_builder()
+            .timeout_global(Some(policy.timeout));
+        if reject_redirects {
+            config = config.max_redirects(0);
+        }
         Self {
-            agent: config.into(),
+            agent: config.build().into(),
             policy,
             respect_content_type: false,
+            reject_redirects,
         }
     }
 }
 
 #[cfg(feature = "live")]
 impl HttpClient for LiveHttpClient {
+    fn without_redirects(&self) -> Option<Arc<dyn HttpClient>> {
+        Some(Arc::new(Self::build(self.policy.clone(), true)))
+    }
+
     fn send(&self, method: &str, url: &str, body: Option<&str>) -> Result<FixtureResponse, String> {
         self.send_with_headers(method, url, &[], body)
     }
@@ -220,6 +239,9 @@ impl HttpClient for LiveHttpClient {
         }
         .map_err(|error| error.to_string())?;
         let status = response.status().as_u16();
+        if self.reject_redirects && (300..400).contains(&status) {
+            return Err("redirects are forbidden for credential-bearing requests".into());
+        }
         let headers = response
             .headers()
             .iter()
@@ -253,15 +275,18 @@ impl HttpClient for LiveHttpClient {
         body: Option<&str>,
     ) -> Result<FixtureResponse, String> {
         // Do not change the shared agent: other domains still receive status
-        // errors as before. This opt-in agent uses the same egress/body limits.
-        let config = ureq::Agent::config_builder()
+        // errors as before. Preserve egress/body limits and destination binding.
+        let mut config = ureq::Agent::config_builder()
             .timeout_global(Some(self.policy.timeout))
-            .http_status_as_error(false)
-            .build();
+            .http_status_as_error(false);
+        if self.reject_redirects {
+            config = config.max_redirects(0);
+        }
         let client = Self {
-            agent: config.into(),
+            agent: config.build().into(),
             policy: self.policy.clone(),
             respect_content_type: true,
+            reject_redirects: self.reject_redirects,
         };
         client.send_with_headers(method, url, headers, body)
     }
@@ -302,6 +327,9 @@ impl HttpClient for LiveHttpClient {
         }
         .map_err(|error| error.to_string())?;
         let status = response.status().as_u16();
+        if self.reject_redirects && (300..400).contains(&status) {
+            return Err("redirects are forbidden for credential-bearing requests".into());
+        }
         let headers = response
             .headers()
             .iter()

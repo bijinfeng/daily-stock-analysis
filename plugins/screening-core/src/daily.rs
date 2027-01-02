@@ -56,7 +56,7 @@ impl ScreeningService {
         normalize_post_analyzers(&request.post_analyzers).map_err(ScreeningError::Validation)?;
         let filters = filters_for_market(&strategy.screening.hard_filters, &market);
         if !requires_daily_features(&filters) {
-            return self.screen(request);
+            return self.screen_resolved(request, &strategy, market);
         }
         if candidate_limit == 0 {
             return Err(ScreeningError::Validation(
@@ -131,7 +131,9 @@ impl ScreeningService {
         enriched_request.rows = rows;
         // This shared final gate checks ALL conditions before any L2 score or
         // truncation. Complete caller-supplied daily features take it as well.
-        let mut result = self.screen(&enriched_request)?;
+        // Keep the pre-await registry revision: updates during enrichment affect
+        // only later runs, never this run's eligibility, scoring or provenance.
+        let mut result = self.screen_resolved(&enriched_request, &strategy, market)?;
         result.snapshot_count = request.rows.len();
         result.daily_enriched = attempted;
         result.daily_enrich_count = success_count as i64;

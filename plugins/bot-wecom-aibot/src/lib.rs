@@ -18,7 +18,56 @@ pub const PLATFORM_ID: &str = "wecom_aibot";
 pub const PLATFORM_MANIFEST_ID: &str = "bot.wecom_aibot";
 pub const DEFAULT_WS_URL: &str = "wss://openws.work.weixin.qq.com";
 
-type SharedConnection = Arc<tokio::sync::Mutex<Box<dyn BotConnection>>>;
+type SharedConnection = Arc<SharedTransport>;
+
+/// Keeps writes serialized without letting an idle receive monopolize the socket.
+/// The production WebSocket receive can be cancelled and retried: unread frames
+/// and any pending control-frame writes remain owned by the connection.
+struct SharedTransport {
+    connection: tokio::sync::Mutex<Box<dyn BotConnection>>,
+    send_requested: tokio::sync::Notify,
+}
+
+impl SharedTransport {
+    fn new(connection: Box<dyn BotConnection>) -> Self {
+        Self {
+            connection: tokio::sync::Mutex::new(connection),
+            send_requested: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn next_event(&self) -> Result<Option<Value>, BotError> {
+        loop {
+            let requested = self.send_requested.notified();
+            let mut connection = self.connection.lock().await;
+            tokio::select! {
+                biased;
+                _ = requested => {},
+                event = connection.next_event() => return event,
+            }
+            // Drop the receive future and lock before retrying. A notified
+            // sender is already in the fair mutex queue and gets the socket.
+        }
+    }
+
+    async fn send_event(&self, payload: &Value) -> Result<(), BotError> {
+        use std::future::{poll_fn, Future};
+
+        let lock = self.connection.lock();
+        tokio::pin!(lock);
+        let mut connection = poll_fn(|cx| {
+            let result = lock.as_mut().poll(cx);
+            if result.is_pending() {
+                // Register the lock waiter BEFORE waking receive; otherwise
+                // receive could reacquire the lock and lose this wakeup.
+                self.send_requested.notify_one();
+            }
+            result
+        })
+        .await;
+        connection.send_event(payload).await
+    }
+}
 
 /// 企业微信智能机器人配置。
 #[derive(Debug, Clone)]
@@ -207,7 +256,7 @@ impl WecomAibotBot {
                 "wecom aibot long connection is not active".into(),
             ));
         };
-        connection.lock().await.send_event(frame).await
+        connection.send_event(frame).await
     }
 }
 
@@ -234,12 +283,8 @@ impl BotPlatform for WecomAibotBot {
             return Err(BotError::NotConfigured(PLATFORM_ID.into()));
         }
         let ws = WebSocketConnection::connect(&self.config.ws_url).await?;
-        let shared: SharedConnection = Arc::new(tokio::sync::Mutex::new(Box::new(ws)));
-        shared
-            .lock()
-            .await
-            .send_event(&self.subscribe_frame())
-            .await?;
+        let shared: SharedConnection = Arc::new(SharedTransport::new(Box::new(ws)));
+        shared.send_event(&self.subscribe_frame()).await?;
         *self.active.lock().await = Some(shared.clone());
         Ok(Box::new(WecomAibotConnection { inner: shared }))
     }
@@ -341,10 +386,7 @@ struct WecomAibotConnection {
 impl BotConnection for WecomAibotConnection {
     async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
         loop {
-            let frame = {
-                let mut guard = self.inner.lock().await;
-                guard.next_event().await?
-            };
+            let frame = self.inner.next_event().await?;
             let Some(frame) = frame else {
                 return Ok(None);
             };
@@ -358,7 +400,7 @@ impl BotConnection for WecomAibotConnection {
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     let pong = json!({"cmd": "pong", "headers": {"req_id": req}});
-                    self.inner.lock().await.send_event(&pong).await?;
+                    self.inner.send_event(&pong).await?;
                 }
                 _ => {}
             }
@@ -366,7 +408,7 @@ impl BotConnection for WecomAibotConnection {
     }
 
     async fn send_event(&mut self, payload: &Value) -> Result<(), BotError> {
-        self.inner.lock().await.send_event(payload).await
+        self.inner.send_event(payload).await
     }
 }
 
@@ -392,6 +434,258 @@ mod tests {
             self.sent.lock().unwrap().push(payload.clone());
             Ok(())
         }
+    }
+
+    struct WaitingConnection {
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        inbound: tokio::sync::mpsc::Receiver<Value>,
+        sent: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl BotConnection for WaitingConnection {
+        async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            Ok(self.inbound.recv().await)
+        }
+
+        async fn send_event(&mut self, payload: &Value) -> Result<(), BotError> {
+            self.sent.lock().unwrap().push(payload.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_reply_progresses_while_receive_waits_without_an_inbound_frame() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let bot = make_bot(WecomAibotConfig::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(1);
+        let shared: SharedConnection =
+            Arc::new(SharedTransport::new(Box::new(WaitingConnection {
+                entered: Some(entered_tx),
+                inbound: inbound_rx,
+                sent: sent.clone(),
+            })));
+        *bot.active.lock().await = Some(shared.clone());
+        let mut receiver = WecomAibotConnection { inner: shared };
+        let receiving = tokio::spawn(async move { receiver.next_event().await });
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("receive was never polled")
+            .unwrap();
+
+        let reply = BotReply::text("c-1", "analysis completed").with_reply_to(Some("m-1".into()));
+        let sending = timeout(
+            Duration::from_secs(1),
+            BotPlatform::send_reply(&bot, &reply),
+        )
+        .await;
+        let sent_without_inbound = sent.lock().unwrap().clone();
+        let callback = json!({
+            "cmd": "aibot_msg_callback",
+            "body": {"msgid": "m-2", "chatid": "c-1", "text": {"content": "next"}}
+        });
+        // Release and join receive before asserting, including on the expected RED timeout.
+        inbound_tx.send(callback.clone()).await.unwrap();
+        let received = timeout(Duration::from_secs(1), receiving).await;
+
+        assert!(
+            sending.is_ok(),
+            "send_reply waited for the next inbound frame while receive held the transport lock"
+        );
+        sending.unwrap().unwrap();
+        assert_eq!(
+            sent_without_inbound,
+            vec![json!({
+                "cmd": "aibot_respond_msg",
+                "headers": {"req_id": "m-1"},
+                "body": {"msgid": "m-1", "msgtype": "text", "text": {"content": "analysis completed"}}
+            })]
+        );
+        assert_eq!(received.unwrap().unwrap().unwrap(), Some(callback));
+    }
+
+    struct ControlledSendConnection {
+        receiving: WaitingConnection,
+        started: tokio::sync::mpsc::Sender<Value>,
+        completions: tokio::sync::mpsc::Receiver<Result<(), BotError>>,
+    }
+
+    #[async_trait]
+    impl BotConnection for ControlledSendConnection {
+        async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
+            self.receiving.next_event().await
+        }
+
+        async fn send_event(&mut self, payload: &Value) -> Result<(), BotError> {
+            self.started.send(payload.clone()).await.unwrap();
+            self.completions.recv().await.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_keep_fifo_completion_errors_and_cancellation_while_receive_waits() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        timeout(Duration::from_secs(2), async {
+            let bot = make_bot(WecomAibotConfig::default());
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(1);
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::channel(4);
+            let (complete_tx, complete_rx) = tokio::sync::mpsc::channel(4);
+            let shared = Arc::new(SharedTransport::new(Box::new(ControlledSendConnection {
+                receiving: WaitingConnection {
+                    entered: Some(entered_tx),
+                    inbound: inbound_rx,
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                started: started_tx,
+                completions: complete_rx,
+            })));
+            *bot.active.lock().await = Some(shared.clone());
+            let mut receiver = WecomAibotConnection { inner: shared.clone() };
+            let mut receive = Box::pin(receiver.next_event());
+            // Poll in this task so a failure drops all pending futures, not detached tasks.
+            tokio::select! {
+                event = &mut receive => panic!("unexpected receive: {event:?}"),
+                entered = entered_rx => entered.unwrap(),
+            }
+
+            let first_reply = BotReply::text("chat", "first").with_reply_to(Some("m-1".into()));
+            let mut first = Box::pin(bot.send_reply(&first_reply));
+            let first_frame = tokio::select! {
+                event = &mut receive => panic!("unexpected receive: {event:?}"),
+                result = &mut first => panic!("acknowledged before transport completion: {result:?}"),
+                frame = started_rx.recv() => frame.unwrap(),
+            };
+            assert_eq!(first_frame["body"]["text"]["content"], "first");
+
+            let cancelled_reply = BotReply::text("chat", "cancelled");
+            let mut cancelled = Box::pin(bot.send_reply(&cancelled_reply));
+            poll_fn(|cx| {
+                assert!(cancelled.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            drop(cancelled);
+
+            let second_reply = BotReply::text("chat", "second").with_reply_to(Some("m-2".into()));
+            let mut second = Box::pin(bot.send_reply(&second_reply));
+            poll_fn(|cx| {
+                assert!(second.as_mut().poll(cx).is_pending());
+                assert!(first.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert!(started_rx.try_recv().is_err(), "concurrent writes bypassed serialization");
+            complete_tx.send(Ok(())).await.unwrap();
+            first.await.unwrap();
+            let second_frame = tokio::select! {
+                event = &mut receive => panic!("unexpected receive: {event:?}"),
+                result = &mut second => panic!("acknowledged before transport completion: {result:?}"),
+                frame = started_rx.recv() => frame.unwrap(),
+            };
+            assert_eq!(second_frame["headers"]["req_id"], "m-2");
+            assert_eq!(second_frame["body"]["text"]["content"], "second");
+            complete_tx.send(Err(BotError::Transport("local write failure".into()))).await.unwrap();
+            assert!(matches!(second.await, Err(BotError::Transport(message)) if message == "local write failure"));
+            assert!(started_rx.try_recv().is_err(), "cancelled send was executed");
+
+            // Cancelling the receive also releases the transport; no helper task owns it.
+            drop(receive);
+            let push = json!({"cmd": "aibot_send_msg", "body": {"text": {"content": "after cancellation"}}});
+            let mut send = Box::pin(receiver.send_event(&push));
+            tokio::select! {
+                result = &mut send => panic!("acknowledged before transport completion: {result:?}"),
+                frame = started_rx.recv() => assert_eq!(frame.unwrap(), push),
+            }
+            complete_tx.send(Ok(())).await.unwrap();
+            send.await.unwrap();
+            drop(inbound_tx);
+            assert!(receiver.next_event().await.unwrap().is_none());
+        }).await.expect("transport serialization or cancellation stalled");
+    }
+
+    #[tokio::test]
+    async fn receive_retries_preserve_ping_callbacks_and_connection_replacement() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        timeout(Duration::from_secs(2), async {
+            let bot = make_bot(WecomAibotConfig {
+                push_enabled: true,
+                push_chat_id: Some("push-chat".into()),
+                ..Default::default()
+            });
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(4);
+            let shared = Arc::new(SharedTransport::new(Box::new(WaitingConnection {
+                entered: Some(entered_tx),
+                inbound: inbound_rx,
+                sent: sent.clone(),
+            })));
+            *bot.active.lock().await = Some(shared.clone());
+            let mut receiver = WecomAibotConnection { inner: shared };
+            let mut receive = Box::pin(receiver.next_event());
+            tokio::select! {
+                event = &mut receive => panic!("unexpected receive: {event:?}"),
+                entered = entered_rx => entered.unwrap(),
+            }
+            let mut push = Box::pin(bot.push("terminal push"));
+            tokio::select! {
+                event = &mut receive => panic!("unexpected receive: {event:?}"),
+                result = &mut push => result.unwrap(),
+            }
+            assert_eq!(sent.lock().unwrap()[0]["cmd"], "aibot_send_msg");
+            assert_eq!(sent.lock().unwrap()[0]["body"]["chatid"], "push-chat");
+            inbound_tx
+                .send(json!({"cmd": "ping", "headers": {"req_id": "heartbeat"}}))
+                .await
+                .unwrap();
+            let first = json!({"cmd": "aibot_msg_callback", "body": {"msgid": "first"}});
+            let second = json!({"cmd": "aibot_msg_callback", "body": {"msgid": "second"}});
+            inbound_tx.send(first.clone()).await.unwrap();
+            inbound_tx.send(second.clone()).await.unwrap();
+            assert_eq!(receive.await.unwrap(), Some(first));
+            assert_eq!(receiver.next_event().await.unwrap(), Some(second));
+            assert_eq!(
+                sent.lock().unwrap()[1],
+                json!({"cmd": "pong", "headers": {"req_id": "heartbeat"}})
+            );
+            drop(inbound_tx);
+            assert!(receiver.next_event().await.unwrap().is_none());
+
+            let replacement_sent = Arc::new(Mutex::new(Vec::new()));
+            *bot.active.lock().await = Some(Arc::new(SharedTransport::new(Box::new(
+                ScriptedConnection {
+                    inbound: VecDeque::new(),
+                    sent: replacement_sent.clone(),
+                },
+            ))));
+            bot.send_reply(&BotReply::text("chat", "new connection"))
+                .await
+                .unwrap();
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                2,
+                "sent to the stale connection"
+            );
+            assert_eq!(
+                replacement_sent.lock().unwrap().len(),
+                1,
+                "replayed old sends after replacement"
+            );
+        })
+        .await
+        .expect("receive retry or connection replacement stalled");
     }
 
     fn make_bot(config: WecomAibotConfig) -> WecomAibotBot {
@@ -450,9 +744,11 @@ mod tests {
         assert_eq!(message.text, "/status");
         assert_eq!(message.message_id, "m-1");
         assert!(message.mentioned);
-        assert!(parse_wecom_event(&json!({"cmd": "aibot_subscribe", "body": {}}))
-            .unwrap()
-            .is_none());
+        assert!(
+            parse_wecom_event(&json!({"cmd": "aibot_subscribe", "body": {}}))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -493,8 +789,8 @@ mod tests {
     #[tokio::test]
     async fn connection_filters_callbacks_and_answers_ping() {
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let shared: SharedConnection = Arc::new(tokio::sync::Mutex::new(Box::new(
-            ScriptedConnection {
+        let shared: SharedConnection =
+            Arc::new(SharedTransport::new(Box::new(ScriptedConnection {
                 inbound: VecDeque::from([
                     json!({"cmd": "aibot_subscribe", "headers": {"req_id": "s"}}),
                     json!({"cmd": "ping", "headers": {"req_id": "p-1"}}),
@@ -505,8 +801,7 @@ mod tests {
                     }),
                 ]),
                 sent: sent.clone(),
-            },
-        )));
+            })));
         let mut connection = WecomAibotConnection { inner: shared };
         let event = connection.next_event().await.unwrap().unwrap();
         assert_eq!(event["cmd"], "aibot_msg_callback");
@@ -530,12 +825,11 @@ mod tests {
         ));
 
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let shared: SharedConnection = Arc::new(tokio::sync::Mutex::new(Box::new(
-            ScriptedConnection {
+        let shared: SharedConnection =
+            Arc::new(SharedTransport::new(Box::new(ScriptedConnection {
                 inbound: VecDeque::new(),
                 sent: sent.clone(),
-            },
-        )));
+            })));
         *bot.active.lock().await = Some(shared);
         BotPlatform::send_reply(&bot, &reply).await.unwrap();
         let sent = sent.lock().unwrap();

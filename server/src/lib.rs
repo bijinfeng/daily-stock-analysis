@@ -436,25 +436,29 @@ pub fn register_builtin_plugins_with(
         }
     }
     let usage_sink: Arc<dyn llm_core::UsageSink> = Arc::new(usage_service.clone());
-    let llm_registry =
-        llm::register_llm_plugins(host, transport.clone(), Some(usage_sink.clone()));
+    let llm_registry = llm::register_llm_plugins(host, transport.clone(), Some(usage_sink.clone()));
+    let saved_llm = dsa_service_config::load_system_config(&database);
+    let saved_builder =
+        llm::settings_builder(&llm_registry, transport.clone(), Some(usage_sink.clone()));
+    llm::apply_saved_settings(host, &llm_registry, &saved_llm, &saved_builder);
     let llm_registry_for_runtime = llm_registry.clone();
     let search_registry = search::register_search_plugins(host, transport.clone());
     #[cfg(feature = "agent-core")]
     let agent_service = {
-        let agent = agent_core::AgentService::new(database.clone())
-            .with_usage_sink(usage_sink.clone());
+        let agent =
+            agent_core::AgentService::new(database.clone()).with_usage_sink(usage_sink.clone());
         if let Err(error) = host.register(Box::new(agent.clone())) {
             tracing::warn!(%error, "failed to register agent-core");
         }
         Some(agent)
     };
-    let bot_runtime = bot::register_bot_plugins(
+    let bot_runtime = bot::register_bot_plugins_with_llm(
         host,
         transport.clone(),
         database.clone(),
         Some(registry.clone()),
         Some(analysis_service.clone()),
+        Some(llm_registry.clone()),
         #[cfg(feature = "agent-core")]
         agent_service.clone(),
     );
@@ -553,11 +557,16 @@ fn api_state(
             .or_else(|| alerts.as_ref().map(|service| service.db.clone()))
             .or_else(|| screening.as_ref().map(|service| service.database.clone()))
             .or_else(|| analysis.as_ref().map(|service| service.database().clone()))
-            .or_else(|| decision_signals.as_ref().map(|service| service.database.clone()))
+            .or_else(|| {
+                decision_signals
+                    .as_ref()
+                    .map(|service| service.database.clone())
+            })
     });
+    let mut auth_state_loaded = true;
     if let Some(database) = database {
         state.extensions.insert_arc(database.clone());
-        let auth_state_loaded = match dsa_service_api::load_persisted_auth(&state, &database) {
+        auth_state_loaded = match dsa_service_api::load_persisted_auth(&state, &database) {
             Ok(()) => true,
             Err(error) => {
                 tracing::error!(%error, "persisted authentication state is invalid; startup is fail-closed");
@@ -613,10 +622,12 @@ fn api_state(
         state.extensions.insert(service);
     }
     if let Some(service) = analysis {
-        let queue = state.extension::<dsa_service_jobs::JobQueue>()
+        let queue = state
+            .extension::<dsa_service_jobs::JobQueue>()
             .expect("job queue attached before domain services");
         match dsa_service_analysis_api::portfolio_jobs::PortfolioAnalysisJobs::new(
-            service.clone(), (*queue).clone(),
+            service.clone(),
+            (*queue).clone(),
         ) {
             Ok(runtime) => state.extensions.insert(runtime),
             Err(error) => tracing::error!(?error, "portfolio analysis executor unavailable"),
@@ -633,7 +644,27 @@ fn api_state(
         state.extensions.insert(service);
     }
     if let Some(registry) = llm {
+        if let Some(transport) = transport.as_ref() {
+            let sink = usage
+                .as_ref()
+                .map(|service| Arc::new(service.clone()) as Arc<dyn llm_core::UsageSink>);
+            state
+                .extensions
+                .insert(llm::settings_builder(&registry, transport.clone(), sink));
+        }
         state.extensions.insert(registry);
+    }
+    state
+        .extensions
+        .insert(dsa_service_system_api::EffectiveConfig::default());
+    if let Some(db) = state.extension::<Database>() {
+        let values = dsa_service_config::load_system_config(&db);
+        // A persisted toggle is not authority to undo fail-closed recovery of
+        // malformed authentication state. Other settings can still be applied.
+        let keys = values.keys()
+            .filter(|key| auth_state_loaded || key.as_str() != "admin_auth_enabled")
+            .cloned().collect::<Vec<_>>();
+        dsa_service_system_api::apply_effective_config(&state, &values, &keys, true);
     }
     if let Some(registry) = search {
         state.extensions.insert(registry);
@@ -987,6 +1018,11 @@ where
 mod ecb_fx_tests;
 
 #[cfg(test)]
+mod llm_security_tests;
+#[cfg(test)]
+mod llm_correctness_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
@@ -1011,6 +1047,25 @@ mod tests {
         let db = Arc::new(Database::in_memory().unwrap());
         db.migrate().unwrap();
         register_builtin_plugins_with(host, "test", transport, db)
+    }
+
+    #[tokio::test]
+    async fn security_corrupt_auth_stays_closed_after_effective_config_startup() {
+        for saved_disabled in [false, true] {
+            let db = Arc::new(Database::in_memory().unwrap());
+            db.migrate().unwrap();
+            db.connection().unwrap().execute("INSERT INTO dsa_runtime_meta(key,value) VALUES ('auth_state','{broken')", []).unwrap();
+            if saved_disabled {
+                dsa_service_config::save_system_config(&db, &std::collections::BTreeMap::from([("admin_auth_enabled".into(), serde_json::json!(false))])).unwrap();
+            }
+            let app = build_router_full_with_desktop_and_database(
+                Arc::new(PluginHost::new()), Arc::new(RwLock::new(default_ui_registry())),
+                AuthState::disabled(), DesktopProof::disabled(), db,
+                None, None, None, None, None, None, None, None, None, None, None,
+            );
+            let response = app.oneshot(Request::builder().uri("/api/v1/system/config").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "saved_disabled={saved_disabled}");
+        }
     }
 
     #[test]
@@ -1491,6 +1546,317 @@ mod tests {
         assert!(runtime.market_registry.is_enabled("market.tencent"));
         assert!(runtime.market_registry.provider("market.tencent").is_some());
         assert!(host.is_enabled("market.tencent"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_or_invalid_deferred_provider_is_not_promised_a_restart() {
+        let host=Arc::new(PluginHost::new());
+        let transport=Arc::new(FixtureTransport::default());
+        let runtime=fixture_runtime_with(&host,transport.clone());
+        let state=api_state(host,Arc::new(RwLock::new(default_ui_registry())),AuthState::disabled(),DesktopProof::disabled(),Some(runtime.database.clone()),None,None,None,None,None,None,None,None,Some(runtime.llm.clone()),None,None,Some(transport));
+        let app=router_with(state,domain_routes());
+        for (provider,supported) in [("local-cli",false),("openai",true)] {
+            let response=app.clone().oneshot(Request::builder().method("PUT").uri("/api/v1/system/config").header("content-type","application/json").body(Body::from(serde_json::json!({"reload_now":false,"items":[{"key":"llm_provider","value":provider},{"key":"llm_api_keys","value":[]}]}).to_string())).unwrap()).await.unwrap();
+            let output:serde_json::Value=serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(output["restart_required"],false,"{output}");
+            let field=output["effective"]["fields"].as_array().unwrap().iter().find(|f|f["key"]=="llm_provider").unwrap();
+            assert_eq!(field["status"],"failed");
+            assert_eq!(field["supported"],supported);
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_llm_settings_are_consumed_at_startup_reload_and_isolated_smoke() {
+        let host = Arc::new(PluginHost::new());
+        let transport = Arc::new(FixtureTransport::default());
+        for model in ["startup", "reloaded", "draft"] {
+            transport.add(
+                format!("POST http://localhost/{model}/chat/completions"),
+                response(format!(
+                    r#"{{"choices":[{{"message":{{"content":"{model}"}}}}]}}"#
+                )),
+            );
+        }
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        dsa_service_config::save_system_config(
+            &db,
+            &std::collections::BTreeMap::from([
+                ("llm_provider".into(), serde_json::json!("openai")),
+                ("llm_model".into(), serde_json::json!("fixture-model")),
+                (
+                    "llm_base_url".into(),
+                    serde_json::json!("http://localhost/startup"),
+                ),
+                (
+                    "llm_api_keys".into(),
+                    serde_json::json!(["fixture-startup"]),
+                ),
+            ]),
+        )
+        .unwrap();
+        let runtime = register_builtin_plugins_with(&host, "test", transport.clone(), db.clone());
+        let startup = runtime
+            .llm
+            .chat(
+                Some("openai"),
+                &llm_core::ChatRequest {
+                    messages: vec![llm_core::ChatMessage::user("ping")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(startup.content, "startup");
+        let state = api_state(
+            host.clone(),
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            DesktopProof::disabled(),
+            Some(db.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(runtime.llm.clone()),
+            None,
+            None,
+            Some(transport),
+        );
+        let request = |uri: &str, method: &str, body: serde_json::Value| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let app = router_with(state, domain_routes());
+        let saved = app.clone().oneshot(request("/api/v1/system/config", "PUT", serde_json::json!({"items":[
+            {"key":"llm_base_url","value":"http://localhost/reloaded"},{"key":"llm_api_keys","value":["fixture-reloaded"]}
+        ]}))).await.unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&saved.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(saved["reloaded"], true, "{saved}");
+        assert_eq!(
+            runtime.llm.get("openai").unwrap().descriptor().base_url,
+            "http://localhost/reloaded"
+        );
+        let before = dsa_service_config::load_system_config(&db);
+        let smoke = app.clone().oneshot(request("/api/v1/system/config/generation-backends/smoke-test", "POST", serde_json::json!({"items":[
+            {"key":"llm_base_url","value":"http://localhost/draft"},{"key":"llm_api_keys","value":["fixture-draft"]}
+        ]}))).await.unwrap();
+        let smoke: serde_json::Value =
+            serde_json::from_slice(&smoke.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(smoke["success"], true, "{smoke}");
+        assert_eq!(dsa_service_config::load_system_config(&db), before);
+        let live = runtime
+            .llm
+            .chat(
+                Some("openai"),
+                &llm_core::ChatRequest {
+                    messages: vec![llm_core::ChatMessage::user("ping")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(live.content, "reloaded");
+    }
+
+    #[test]
+    fn saved_multi_key_configuration_rotates_then_uses_real_registry_fallback() {
+        struct KeyAware(std::sync::Mutex<Vec<String>>);
+        impl HttpClient for KeyAware {
+            fn send(&self, _: &str, _: &str, _: Option<&str>) -> Result<FixtureResponse, String> {
+                panic!("headers required")
+            }
+            fn send_with_headers(
+                &self,
+                _: &str,
+                url: &str,
+                headers: &[(&str, &str)],
+                _: Option<&str>,
+            ) -> Result<FixtureResponse, String> {
+                let key = headers
+                    .iter()
+                    .find(|(name, _)| *name == "Authorization")
+                    .unwrap()
+                    .1;
+                self.0.lock().unwrap().push(key.into());
+                Ok(FixtureResponse {
+                    status: if url == "http://localhost/backup/chat/completions" {
+                        200
+                    } else {
+                        401
+                    },
+                    headers: Default::default(),
+                    body: if url == "http://localhost/backup/chat/completions" {
+                        r#"{"choices":[{"message":{"content":"fallback"}}]}"#
+                    } else {
+                        r#"{"error":"bad key"}"#
+                    }
+                    .into(),
+                })
+            }
+        }
+        let host = PluginHost::new();
+        let transport = Arc::new(KeyAware(std::sync::Mutex::new(Vec::new())));
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        dsa_service_config::save_system_config(
+            &db,
+            &std::collections::BTreeMap::from([
+                ("llm_provider".into(), serde_json::json!("openai")),
+                ("llm_model".into(), serde_json::json!("fixture-model")),
+                (
+                    "llm_base_url".into(),
+                    serde_json::json!("http://localhost/primary"),
+                ),
+                (
+                    "llm_api_keys".into(),
+                    serde_json::json!(["fixture-one", "fixture-two"]),
+                ),
+                (
+                    "llm_fallback_providers".into(),
+                    serde_json::json!(["deepseek"]),
+                ),
+            ]),
+        )
+        .unwrap();
+        let runtime = register_builtin_plugins_with(&host, "test", transport.clone(), db);
+        runtime
+            .llm
+            .register(Arc::new(llm_core::GenericProvider::new(
+                llm_core::ProviderConfig::new("deepseek", "Backup", llm_core::LlmProtocol::OpenAi)
+                    .with_base_url("http://localhost/backup")
+                    .with_models(["m"], "m")
+                    .with_keys(["fixture-backup"]),
+                transport.clone(),
+                None,
+            )));
+        let result = runtime
+            .llm
+            .chat(
+                None,
+                &llm_core::ChatRequest {
+                    messages: vec![llm_core::ChatMessage::user("ping")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.provider, "deepseek");
+        assert_eq!(result.content, "fallback");
+        assert_eq!(
+            *transport.0.lock().unwrap(),
+            [
+                "Bearer fixture-one",
+                "Bearer fixture-two",
+                "Bearer fixture-backup"
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_provider_disable_remains_a_gate_with_plugin_enable() {
+        let host = PluginHost::new();
+        let transport = Arc::new(FixtureTransport::default());
+        let db = Arc::new(Database::in_memory().unwrap());
+        db.migrate().unwrap();
+        dsa_service_config::save_system_config(
+            &db,
+            &std::collections::BTreeMap::from([
+                ("llm_provider".into(), serde_json::json!("openai")),
+                ("llm_enabled".into(), serde_json::json!(false)),
+                (
+                    "plugin_enabled".into(),
+                    serde_json::json!({"llm.openai":true}),
+                ),
+            ]),
+        )
+        .unwrap();
+        let runtime = register_builtin_plugins_with(&host, "test", transport, db);
+        assert!(host.is_enabled("llm.openai"));
+        assert!(!runtime.llm.is_enabled("openai"));
+    }
+
+    #[tokio::test]
+    async fn provider_disable_cannot_be_overridden_by_plugin_gate_and_failures_survive_readback() {
+        let host = Arc::new(PluginHost::new());
+        let transport = Arc::new(FixtureTransport::default());
+        let runtime = fixture_runtime_with(&host, transport.clone());
+        let state = api_state(
+            host,
+            Arc::new(RwLock::new(default_ui_registry())),
+            AuthState::disabled(),
+            DesktopProof::disabled(),
+            Some(runtime.database.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(runtime.llm.clone()),
+            None,
+            None,
+            Some(transport),
+        );
+        let app = router_with(state, domain_routes());
+        let put = |items: serde_json::Value| {
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/system/config")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"items":items}).to_string()))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(put(serde_json::json!([
+            {"key":"llm_provider","value":"openai"},{"key":"llm_base_url","value":"http://localhost/fixture"},{"key":"llm_model","value":"m"},{"key":"llm_api_keys","value":["fixture-one","fixture-two"]},{"key":"llm_enabled","value":false}
+        ]))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!runtime.llm.is_enabled("openai"));
+        let _ = app
+            .clone()
+            .oneshot(put(
+                serde_json::json!([{ "key":"plugin_enabled","value":{"llm.openai":true}}]),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            !runtime.llm.is_enabled("openai"),
+            "provider disable must remain a routing gate"
+        );
+        let response=app.clone().oneshot(put(serde_json::json!([{ "key":"llm_enabled","value":true},{"key":"llm_extra_headers","value":{"Host":"forbidden"}}]))).await.unwrap();
+        let failed: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(failed["reloaded"], false, "{failed}");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let header = after["effective"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "llm_extra_headers")
+            .unwrap();
+        assert_eq!(header["status"], "failed");
+        assert!(!after.to_string().contains("fixture-one"));
+        assert!(!runtime.llm.is_enabled("openai"));
     }
 
     #[test]

@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use dsa_plugin_api::{validate_config, ConfigField, ConfigSchema, PluginError};
+use dsa_plugin_api::{ConfigField, ConfigSchema, PluginError, validate_config};
 use dsa_service_storage::{Database, StorageError};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,16 +40,18 @@ impl AppConfig {
     pub fn overlay_env(&mut self, vars: impl IntoIterator<Item = (String, String)>) {
         for (key, value) in vars {
             if let Some(stripped) = key.strip_prefix("DSA_") {
-                self.values.insert(stripped.to_ascii_lowercase(), Value::String(value));
+                self.values
+                    .insert(stripped.to_ascii_lowercase(), Value::String(value));
             }
         }
     }
 
     pub fn validate_plugin(&self, plugin: &str, schema: &ConfigSchema) -> Result<(), PluginError> {
-        let object = serde_json::to_value(&self.values).map_err(|e| PluginError::InvalidConfig {
-            plugin: plugin.into(),
-            message: e.to_string(),
-        })?;
+        let object =
+            serde_json::to_value(&self.values).map_err(|e| PluginError::InvalidConfig {
+                plugin: plugin.into(),
+                message: e.to_string(),
+            })?;
         validate_config(schema, &object)
     }
 
@@ -64,14 +66,79 @@ impl AppConfig {
     }
 }
 
+/// Conservative shared detection for structured credentials and authentication headers.
+pub fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase().replace('-', "_");
+    lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("credential")
+        || lower.ends_with("_key")
+        || lower.ends_with("_keys")
+        || lower.contains("authorization")
+        || lower.ends_with("_auth")
+        || lower == "auth"
+        || lower == "extra_headers"
+        || lower == "llm_extra_headers"
+        || lower == "headers"
+}
+
+/// Redacts recursively, retaining the shape of API-key arrays for masked editing.
+pub fn redact_config_value(key: &str, value: &Value) -> (Value, bool) {
+    if is_secret_key(key) {
+        return match value {
+            Value::Null => (Value::Null, false),
+            Value::String(text) if text.is_empty() => (value.clone(), false),
+            Value::Array(items) => (
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|item| match item {
+                            Value::Null => Value::Null,
+                            Value::String(text) if text.is_empty() => item.clone(),
+                            _ => Value::String("***".into()),
+                        })
+                        .collect(),
+                ),
+                !items.is_empty(),
+            ),
+            _ => (Value::String("***".into()), true),
+        };
+    }
+    match value {
+        Value::Object(map) => {
+            let mut masked = false;
+            let out = map
+                .iter()
+                .map(|(key, value)| {
+                    let (value, secret) = redact_config_value(key, value);
+                    masked |= secret;
+                    (key.clone(), value)
+                })
+                .collect();
+            (Value::Object(out), masked)
+        }
+        Value::Array(items) => {
+            let mut masked = false;
+            let out = items
+                .iter()
+                .map(|item| {
+                    let (value, secret) = redact_config_value("", item);
+                    masked |= secret;
+                    value
+                })
+                .collect();
+            (Value::Array(out), masked)
+        }
+        _ => (value.clone(), false),
+    }
+}
+
 fn redact_value(value: &mut Value, secrets: &std::collections::BTreeSet<String>) {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                if secrets.contains(&key.to_ascii_lowercase())
-                    || key.to_ascii_lowercase().contains("token")
-                    || key.to_ascii_lowercase().contains("password")
-                {
+                if secrets.contains(&key.to_ascii_lowercase()) || is_secret_key(key) {
                     *child = Value::String("***".into());
                 } else {
                     redact_value(child, secrets);
@@ -251,6 +318,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn security_arbitrary_llm_headers_are_secret_in_every_redactor() {
+        let headers = serde_json::json!({"Cookie":"fixture-cookie", "X-Arbitrary":"fixture-header", "nested":{"anything":"fixture-nested"}});
+        let cfg = AppConfig { values: BTreeMap::from([("llm_extra_headers".into(), headers.clone())]) };
+        for output in [cfg.redacted(Vec::<String>::new()), redact_config_value("llm_extra_headers", &headers).0] {
+            for secret in ["fixture-cookie", "fixture-header", "fixture-nested"] {
+                assert!(!output.to_string().contains(secret), "plaintext header leaked: {output}");
+            }
+        }
+        assert!(redact_config_value("llm_extra_headers", &headers).1);
+    }
+
+    #[test]
+    fn recursive_redaction_covers_key_arrays_credentials_and_auth_headers() {
+        let mut cfg = AppConfig::default();
+        cfg.values.insert("providers".into(), serde_json::json!([{
+            "api_keys": ["fixture-key-one", "fixture-key-two"],
+            "credentials": {"username": "fixture-user", "value": "fixture-credential"},
+            "extra_headers": {"Authorization": "Bearer fixture-header", "X-Custom-Auth": "fixture-auth", "X-Region": "test"},
+            "model": "test-model"
+        }]));
+        let redacted = cfg.redacted(Vec::<String>::new());
+        let raw = redacted.to_string();
+        for secret in [
+            "fixture-key-one",
+            "fixture-key-two",
+            "fixture-user",
+            "fixture-credential",
+            "fixture-header",
+            "fixture-auth",
+        ] {
+            assert!(!raw.contains(secret), "secret leaked: {redacted}");
+        }
+        assert_eq!(redacted["providers"][0]["model"], "test-model");
+    }
+
+    #[test]
     fn env_overlay_and_redaction() {
         let mut cfg = AppConfig::default();
         cfg.overlay_env([("DSA_API_TOKEN".into(), "secret".into())]);
@@ -259,4 +362,3 @@ mod tests {
         assert_eq!(redacted["api_token"], "***");
     }
 }
-

@@ -17,7 +17,7 @@ export const items = [
   { key: "llm_api_key", value: "***", is_masked: true, raw_value_exists: true },
   { key: "fixture_enum", value: "existing" },
 ];
-export async function start(section = "系统配置", overrides: Record<string, StubResponse | ((request: { body: string }) => StubResponse)> = {}, colorScheme: "light" | "dark" = "light", viewport = { width: 1280, height: 1000 }) {
+export async function start(section = "系统配置", overrides: Record<string, StubResponse | ((request: { body: string }) => StubResponse | Promise<StubResponse>)> = {}, colorScheme: "light" | "dark" = "light", viewport = { width: 1280, height: 1000 }) {
   const auth = { authEnabled: false, loggedIn: false, passwordSet: false, passwordChangeable: false, setupState: "disabled" };
   const app = await open("./App.tsx", {
     platform: "macos", ...viewport, colorScheme,
@@ -38,7 +38,11 @@ export async function start(section = "系统配置", overrides: Record<string, 
       ...overrides,
     },
   });
+  if (viewport.width < 1024) await app.press("label:打开导航");
   await app.press("label:系统设置");
-  await app.press(`role:tab[${section}]`);
+  if (viewport.width < 1100) {
+    await app.press("label:设置分组");
+    await app.press(`role:option[${section}]`);
+  } else await app.press(`role:tab[${section}]`);
   return app;
 }
