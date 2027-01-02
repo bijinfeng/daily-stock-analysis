@@ -1132,6 +1132,7 @@ dependencies = [
  "dsa-service-config",
  "dsa-service-storage",
  "dsa-ui-api",
+ "encoding_rs",
  "http-body-util",
  "market-core",
  "rusqlite",
@@ -1139,6 +1140,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "xml-rs",
+ "zip",
 ]
 
 [[package]]

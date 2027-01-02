@@ -1,6 +1,8 @@
 //! Domain kernel for market data. It knows finance DTOs and provider contracts, never the host.
 
+pub mod stock_input;
 pub mod symbol;
+pub mod vision;
 
 use async_trait::async_trait;
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, PluginState, Result};
