@@ -285,7 +285,6 @@ async fn no_provider_and_stage_four_routes_fail_explicitly_and_disabled_plugin_i
     assert!(body["message"].as_str().unwrap().contains("disabled"));
 }
 
-
 async fn call_raw(
     app: &axum::Router,
     method: &str,
@@ -306,7 +305,18 @@ async fn call_raw(
         .unwrap();
     let status = response.status();
     let headers = response.headers().clone();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = if uri.ends_with("/tasks/stream") {
+        response
+            .into_body()
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+    } else {
+        response.into_body().collect().await.unwrap().to_bytes()
+    };
     (status, headers, String::from_utf8_lossy(&bytes).to_string())
 }
 
@@ -382,10 +392,7 @@ async fn analyze_persists_report_and_task_endpoints_expose_it() {
     let (status, headers, stream_body) =
         call_raw(&app, "GET", "/api/v1/analysis/tasks/stream", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        headers.get("content-type").unwrap(),
-        "text/event-stream"
-    );
+    assert_eq!(headers.get("content-type").unwrap(), "text/event-stream");
     assert!(stream_body.contains("\"type\":\"tasks\""));
     assert!(stream_body.contains(&task_id));
 
@@ -443,12 +450,26 @@ async fn market_review_builds_and_persists_report_and_sentiment_task_lookup() {
         Some(json!({"region": "cn", "trade_date": "2026-12-31"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["status"], "completed");
-    assert_eq!(body["meta"]["report_type"], "market_review");
-    assert_eq!(body["meta"]["stock_code"], "MARKET");
-    assert!(body["summary"]["analysis_summary"].as_str().unwrap().contains("上涨"));
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "accepted");
     let task_id = body["task_id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let (_, task) = call(
+                &app,
+                "GET",
+                &format!("/api/v1/analysis/status/{task_id}"),
+                None,
+            )
+            .await;
+            if task["status"] == "completed" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let (status, task) = call(
         &app,
         "GET",
@@ -459,11 +480,22 @@ async fn market_review_builds_and_persists_report_and_sentiment_task_lookup() {
     assert_eq!(status, StatusCode::OK, "{task}");
     assert_eq!(task["status"], "completed");
     assert_eq!(task["task_type"], "market_review");
+    assert_eq!(
+        task["result"]["report"]["meta"]["report_type"],
+        "market_review"
+    );
+    assert_eq!(task["result"]["report"]["meta"]["stock_code"], "MARKET");
+    assert!(
+        task["result"]["report"]["summary"]["analysis_summary"]
+            .as_str()
+            .unwrap()
+            .contains("上涨")
+    );
 
-    // Empty body defaults to cn region.
+    // Empty body defaults to cn region and accepts another run after terminal.
     let (status, _, body) = call_raw(&app, "POST", "/api/v1/analysis/market-review", None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("market_review"));
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body.contains("\"region\":\"cn\""));
 }
 
 #[tokio::test]
@@ -473,36 +505,46 @@ async fn share_image_and_export_render_report_or_404() {
     let (status, headers, html) =
         call_raw(&app, "GET", "/api/v1/history/1/share-image-html", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .starts_with("text/html"));
+    assert!(
+        headers
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("贵州茅台"));
 
-    let (status, headers, svg) =
-        call_raw(&app, "GET", "/api/v1/history/1/share-image", None).await;
+    let (status, headers, svg) = call_raw(&app, "GET", "/api/v1/history/1/share-image", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .starts_with("image/svg+xml"));
+    assert!(
+        headers
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("image/svg+xml")
+    );
     assert!(svg.starts_with("<svg"));
     assert!(svg.contains("600519"));
 
-    let (status, headers, markdown) =
-        call_raw(&app, "GET", "/api/v1/history/1/export?format=markdown", None).await;
+    let (status, headers, markdown) = call_raw(
+        &app,
+        "GET",
+        "/api/v1/history/1/export?format=markdown",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers
-        .get("content-disposition")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .contains("attachment"));
+    assert!(
+        headers
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("attachment")
+    );
     assert!(markdown.starts_with("# 📊"));
     let (status, _, json_body) =
         call_raw(&app, "GET", "/api/v1/history/1/export?format=json", None).await;
@@ -608,7 +650,6 @@ async fn narrative_falls_back_to_deterministic_summary_without_llm() {
     );
 }
 
-
 #[tokio::test]
 async fn history_delete_by_ids_and_by_code_removes_rows() {
     let (app, db, _) = app();
@@ -657,22 +698,10 @@ async fn history_delete_by_ids_and_by_code_removes_rows() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-    let (status, body) = call(
-        &app,
-        "DELETE",
-        "/api/v1/history/by-code/000001",
-        None,
-    )
-    .await;
+    let (status, body) = call(&app, "DELETE", "/api/v1/history/by-code/000001", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["deleted"], 1);
-    let (status, body) = call(
-        &app,
-        "DELETE",
-        "/api/v1/history/by-code/999999",
-        None,
-    )
-    .await;
+    let (status, body) = call(&app, "DELETE", "/api/v1/history/by-code/999999", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["deleted"], 0);
 }

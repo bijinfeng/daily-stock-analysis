@@ -5,7 +5,13 @@
 
 use super::*;
 use dsa_service_jobs::{BoxFuture, JobError};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+// Shared with SSE terminal-watermark retention; this is notifications, not jobs.
+pub(super) const TASK_EVENT_CAPACITY: usize = 256;
 
 type AnalysisOutput = (Vec<Value>, Vec<Value>);
 type Executor = Arc<
@@ -38,6 +44,8 @@ pub struct ScreeningAnalysisRequest {
 struct AnalysisJobOwner {
     queue: JobQueue,
     pending_writes: Arc<Mutex<BTreeMap<String, (String, Value)>>>,
+    events: tokio::sync::broadcast::Sender<(u64, String, Value)>,
+    event_sequence: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -47,6 +55,8 @@ pub struct PortfolioAnalysisJobs {
     timeout: Duration,
     executor: Executor,
     pending_writes: Arc<Mutex<BTreeMap<String, (String, Value)>>>,
+    events: tokio::sync::broadcast::Sender<(u64, String, Value)>,
+    event_sequence: Arc<AtomicU64>,
 }
 
 impl PortfolioAnalysisJobs {
@@ -65,6 +75,8 @@ impl PortfolioAnalysisJobs {
             Ok::<_, ApiError>(AnalysisJobOwner {
                 queue,
                 pending_writes: Arc::new(Mutex::new(BTreeMap::new())),
+                events: tokio::sync::broadcast::channel(TASK_EVENT_CAPACITY).0,
+                event_sequence: Arc::new(AtomicU64::new(0)),
             })
         })?;
         Ok(Self {
@@ -72,10 +84,159 @@ impl PortfolioAnalysisJobs {
             queue: owner.queue.clone(),
             timeout: Duration::from_secs(30),
             pending_writes: owner.pending_writes.clone(),
+            events: owner.events.clone(),
+            event_sequence: owner.event_sequence.clone(),
             executor: Arc::new(|service, registry, request| {
                 Box::pin(execute_analysis(service, registry, request))
             }),
         })
+    }
+
+    // This bounded channel carries notifications only, never runnable jobs.
+    // Subscribers own their receiver; dropping the HTTP body unsubscribes.
+    pub(super) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<(u64, String, Value)> {
+        self.events.subscribe()
+    }
+
+    fn publish(&self, event: &str, payload: Value) {
+        // Only a process-local snapshot fence, never a durable delivery cursor.
+        // Creation precedes finalization; terminal publication and snapshot fences
+        // share the pending-writes barrier. A creation newer than a fence cannot
+        // belong to a task that was already terminal in that snapshot.
+        let sequence = self.event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.events.send((sequence, event.to_owned(), payload));
+    }
+
+    /// Transactionally admit each stock using the existing persistent jobs and
+    /// supervisor. The same DB owner serializes simultaneous HTTP adapters.
+    pub(super) fn submit_analysis(
+        &self,
+        request: AnalyzeRequest,
+        registry: Option<LlmRegistry>,
+    ) -> Result<(StatusCode, Value), ApiError> {
+        let mut pending = self
+            .pending_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in pending.keys().cloned().collect::<Vec<_>>() {
+            self.reconcile_locked(&mut pending, &id)?;
+        }
+        let mut created = Vec::new();
+        let mut accepted = Vec::new();
+        let mut duplicates = Vec::new();
+        let persisted = (|| {
+            let mut conn = self
+                .service
+                .database()
+                .connection()
+                .map_err(storage_error)?;
+            let tx = conn.transaction().map_err(storage_error)?;
+            for code in &request.codes {
+                let existing: Option<String> = tx.query_row(
+                    "SELECT id FROM dsa_jobs WHERE kind = 'analysis' AND state IN ('pending', 'running') AND (json_extract(payload, '$.stock_code') = ?1 OR EXISTS (SELECT 1 FROM json_each(dsa_jobs.payload, '$.stock_codes') WHERE value = ?1)) LIMIT 1",
+                    [code], |row| row.get(0)).optional().map_err(storage_error)?;
+                if let Some(id) = existing {
+                    duplicates.push(json!({"stock_code":code,"existing_task_id":id,"message":"analysis already active"}));
+                    continue;
+                }
+                let mut payload = json!({"task_type":"analysis", "stock_code":code,"stock_codes":[code],
+                    "report_type":request.report_type,"language":request.language,"status":"pending","progress":0,"flow":[],"message":"analysis accepted"});
+                let id = self.queue.enqueue("analysis", payload.clone());
+                payload["task_id"] = json!(id);
+                payload["trace_id"] = json!(id);
+                created.push((id.clone(), payload.clone()));
+                let now = chrono::Utc::now().timestamp();
+                let changed = tx.execute("INSERT INTO dsa_jobs(id,kind,state,attempts,payload,created_at,updated_at) VALUES (?1,'analysis','pending',0,?2,?3,?3)", rusqlite::params![id,payload.to_string(),now]).map_err(storage_error)?;
+                if changed != 1 {
+                    return Err(storage_error("job insert did not persist a row"));
+                }
+                accepted.push(json!({"task_id":id,"trace_id":id,"stock_code":code,"status":"pending","message":"analysis accepted"}));
+            }
+            tx.commit().map_err(storage_error)
+        })();
+        if let Err(error) = persisted {
+            for (id, _) in created {
+                let _ = self.queue.cancel(&id);
+            }
+            return Err(error);
+        }
+        // Publish created before a runner can publish started, under the same
+        // admission barrier so concurrent duplicates cannot emit phantom events.
+        for (_, payload) in &created {
+            self.publish("task_created", payload.clone());
+        }
+        drop(pending);
+        for (id, payload) in created {
+            let runtime = self.clone();
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                runtime.run(id, payload, registry).await;
+            });
+        }
+        if request.codes.len() == 1 && request.rejected.is_empty() {
+            if let Some(duplicate) = duplicates.first() {
+                let mut response = duplicate.clone();
+                response["error"] = json!("duplicate_task");
+                return Ok((StatusCode::CONFLICT, response));
+            }
+            return Ok((StatusCode::ACCEPTED, accepted.remove(0)));
+        }
+        Ok((
+            StatusCode::ACCEPTED,
+            json!({"accepted":accepted,"duplicates":duplicates,"rejected":request.rejected,"message":"batch admission completed"}),
+        ))
+    }
+
+    pub(super) fn submit_background<F>(
+        &self,
+        kind: &str,
+        mut payload: Value,
+        executor: F,
+    ) -> Result<Value, ApiError>
+    where
+        F: Fn() -> BoxFuture<Result<Value, String>> + Send + Sync + 'static,
+    {
+        let mut pending = self
+            .pending_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in pending.keys().cloned().collect::<Vec<_>>() {
+            self.reconcile_locked(&mut pending, &id)?;
+        }
+        let mut conn = self
+            .service
+            .database()
+            .connection()
+            .map_err(storage_error)?;
+        let tx = conn.transaction().map_err(storage_error)?;
+        let active: Option<String> = tx.query_row("SELECT id FROM dsa_jobs WHERE kind = ?1 AND state IN ('pending','running') LIMIT 1", [kind], |row| row.get(0)).optional().map_err(storage_error)?;
+        if let Some(id) = active {
+            return Err(ApiError::conflict_code_with_details(
+                "duplicate_market_review",
+                "market review is already active",
+                json!({"existing_task_id":id}),
+            ));
+        }
+        let id = self.queue.enqueue(kind, payload.clone());
+        payload["task_id"] = json!(id);
+        payload["trace_id"] = json!(id);
+        let now = chrono::Utc::now().timestamp();
+        let persisted = tx.execute("INSERT INTO dsa_jobs(id,kind,state,attempts,payload,created_at,updated_at) VALUES (?1,?2,'pending',0,?3,?4,?4)", rusqlite::params![id,kind,payload.to_string(),now]).and_then(|changed| {
+            if changed == 1 { tx.commit() } else { Err(rusqlite::Error::QueryReturnedNoRows) }
+        });
+        if let Err(error) = persisted {
+            let _ = self.queue.cancel(&id);
+            return Err(storage_error(error));
+        }
+        drop(conn);
+        self.publish("task_created", payload.clone());
+        drop(pending);
+        let response = json!({"task_id":id,"trace_id":id,"status":"accepted","region":payload["region"],"message":"market review accepted"});
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _ = runtime.run_task(id, payload, executor).await;
+        });
+        Ok(response)
     }
 
     fn retained_outcome(
@@ -147,6 +308,12 @@ impl PortfolioAnalysisJobs {
                     "analysis state could not be persisted; retry status query",
                 )
             })?;
+            let event = match state.as_str() {
+                "completed" => "task_completed",
+                "cancelled" => "task_cancelled",
+                _ => "task_failed",
+            };
+            self.publish(event, payload.clone());
             pending.remove(id);
         }
         Ok(())
@@ -195,7 +362,25 @@ impl PortfolioAnalysisJobs {
     }
 
     pub(super) fn read_tasks(&self, limit: i64) -> Result<Vec<Value>, ApiError> {
+        self.read_tasks_with_fence(limit).map(|(rows, _)| rows)
+    }
+
+    fn snapshot_with_fence<T>(
+        &self,
+        load: impl FnOnce() -> Result<(T, Vec<String>), ApiError>,
+    ) -> Result<(T, u64), ApiError> {
         self.snapshot(|| {
+            // Not every admission path holds pending_writes. Capture the fence
+            // before loading so creations absent from the snapshot stay newer
+            // than it, even if their task completes before live delivery.
+            let fence = self.event_sequence.load(Ordering::SeqCst);
+            let (result, active_ids) = load()?;
+            Ok(((result, fence), active_ids))
+        })
+    }
+
+    pub(super) fn read_tasks_with_fence(&self, limit: i64) -> Result<(Vec<Value>, u64), ApiError> {
+        self.snapshot_with_fence(|| {
             let rows = list_task_rows(self.service.database(), limit)?;
             let active = rows
                 .iter()
@@ -204,6 +389,21 @@ impl PortfolioAnalysisJobs {
                 .collect();
             Ok((rows, active))
         })
+    }
+
+    /// Bound compatibility history without hiding active tasks older than it.
+    /// Both queries share the reconciliation barrier used by all other readers.
+    pub(super) fn read_stream_initial(&self) -> Result<(Vec<Value>, Vec<Value>, u64), ApiError> {
+        self.snapshot_with_fence(|| {
+            let history = list_task_rows(self.service.database(), 100)?;
+            let active = list_task_rows_filtered(self.service.database(), i64::MAX, true)?;
+            let active_ids = active
+                .iter()
+                .filter_map(|task| task["task_id"].as_str().map(str::to_owned))
+                .collect();
+            Ok(((history, active), active_ids))
+        })
+        .map(|((history, active), fence)| (history, active, fence))
     }
 
     pub(super) fn reconcile_pending(&self) -> Result<(), ApiError> {
@@ -299,6 +499,7 @@ impl PortfolioAnalysisJobs {
         }
         drop(conn);
         let response = acknowledgement(&payload, false);
+        self.publish("task_created", payload.clone());
         let runtime = self.clone();
         tokio::spawn(async move {
             runtime.run(id, payload, registry).await;
@@ -409,6 +610,7 @@ impl PortfolioAnalysisJobs {
         };
         drop(pending);
         for (id, payload) in created {
+            self.publish("task_created", payload.clone());
             let runtime = self.clone();
             let registry = registry.clone();
             tokio::spawn(async move { runtime.run(id, payload, registry).await });
@@ -430,7 +632,8 @@ impl PortfolioAnalysisJobs {
                 .as_str()
                 .unwrap_or("detailed")
                 .to_owned(),
-            language: "zh".into(),
+            language: payload["language"].as_str().unwrap_or("zh").into(),
+            ..Default::default()
         };
         let task_type = payload["task_type"]
             .as_str()
@@ -464,10 +667,12 @@ impl PortfolioAnalysisJobs {
         self.reconcile_pending()?;
         let id = self.queue.enqueue(kind, payload.clone());
         payload["task_id"] = json!(id);
+        payload["trace_id"] = json!(id);
         if let Err(error) = insert_job(self.service.database(), &id, kind, "pending", &payload) {
             let _ = self.queue.cancel(&id);
             return Err(error);
         }
+        self.publish("task_created", payload.clone());
         let runtime = self.clone();
         tokio::spawn(async move { runtime.run_task(id, payload, executor).await })
             .await
@@ -517,6 +722,8 @@ impl PortfolioAnalysisJobs {
                 "cannot persist running analysis state",
             ));
         }
+        self.publish("task_started", payload.clone());
+        self.publish("task_progress", payload.clone());
         let output = Arc::new(Mutex::new(None));
         let queue = self.queue.clone();
         let task_id = id.clone();

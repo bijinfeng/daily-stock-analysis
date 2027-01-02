@@ -966,16 +966,25 @@ fn rfc3339(timestamp: i64) -> String {
 }
 
 fn list_task_rows(db: &dsa_service_storage::Database, limit: i64) -> Result<Vec<Value>, ApiError> {
+    list_task_rows_filtered(db, limit, false)
+}
+
+fn list_task_rows_filtered(
+    db: &dsa_service_storage::Database,
+    limit: i64,
+    active_only: bool,
+) -> Result<Vec<Value>, ApiError> {
     let conn = db.connection().map_err(storage_error)?;
     let mut stmt = conn
         .prepare(
             "SELECT id, kind, state, payload, created_at, updated_at FROM dsa_jobs \
              WHERE kind IN ('analysis', 'market_review') \
+             AND (?2 = 0 OR state IN ('pending', 'running')) \
              ORDER BY created_at DESC, updated_at DESC LIMIT ?1",
         )
         .map_err(storage_error)?;
     let rows = stmt
-        .query_map([limit], |row| {
+        .query_map(rusqlite::params![limit, active_only], |row| {
             let id: String = row.get(0)?;
             let kind: String = row.get(1)?;
             let state: String = row.get(2)?;
@@ -1026,6 +1035,135 @@ struct AnalyzeRequest {
     codes: Vec<String>,
     report_type: String,
     language: String,
+    async_mode: bool,
+    rejected: Vec<Value>,
+}
+
+// Match code syntax, not names: name lookup needs a provider and must not turn
+// malformed tokens into apparently successful deterministic reports.
+fn normalize_analysis_symbol(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let mut code = raw.to_ascii_uppercase();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    // Explicit exchange indices keep a different identity from a bare stock.
+    // Frozen upstream manifest identities/aliases; no online name resolution.
+    let index_key = code.replace("SH.", "SH").replace("SZ.", "SZ");
+    const INDICES: &[&str] = &[
+        "sh000001",
+        "sh000009",
+        "sh000010",
+        "sh000015",
+        "sh000016",
+        "sh000300",
+        "sh000688",
+        "sh000852",
+        "sh000905",
+        "sh000906",
+        "sh000922",
+        "sh000941",
+        "sz399001",
+        "sz399005",
+        "sz399006",
+        "sz399296",
+        "sz399303",
+        "sz399324",
+        "sz399330",
+        "sz399365",
+        "sz399967",
+        "sz399975",
+        "sz399986",
+        "sz399989",
+        "sz399997",
+        "sz980092",
+        "csi930606",
+        "csi930955",
+        "csi931052",
+        "csi931446",
+        "csi931643",
+        "csi932365",
+        "csi932366",
+    ];
+    for canonical in INDICES {
+        let upper = canonical.to_ascii_uppercase();
+        let (exchange, number) = if upper.starts_with("CSI") {
+            upper.split_at(3)
+        } else {
+            upper.split_at(2)
+        };
+        if index_key == upper || code == format!("{number}.{exchange}") {
+            return Some((*canonical).to_owned());
+        }
+    }
+    match code.as_str() {
+        "SZ399300" | "000300.CSI" => return Some("sh000300".into()),
+        "SZ399905" | "000905.CSI" => return Some("sh000905".into()),
+        "SZ399922" | "000922.CSI" => return Some("sh000922".into()),
+        "SPX" | "GSPC" | "^GSPC" => return Some("^GSPC".into()),
+        "DJI" | "DJIA" | "^DJI" => return Some("^DJI".into()),
+        "IXIC" | "NASDAQ" | "^IXIC" => return Some("^IXIC".into()),
+        "NDX" | "^NDX" => return Some("^NDX".into()),
+        "VIX" | "^VIX" => return Some("^VIX".into()),
+        "RUT" | "^RUT" => return Some("^RUT".into()),
+        _ => {}
+    }
+    if code.starts_with("US") && (!raw.bytes().all(|c| c.is_ascii_uppercase()) || code.len() > 5) {
+        code = code[2..].trim_start_matches('.').to_owned();
+    }
+    if let Some(base) = code.strip_suffix(".US") {
+        code = base.to_owned();
+    }
+    if let Some((base, class)) = code.split_once('-') {
+        if class.len() == 1 {
+            code = format!("{base}.{class}");
+        }
+    }
+    for prefix in ["SH.", "SZ.", "SS.", "BJ.", "SH", "SZ", "SS", "BJ"] {
+        if let Some(base) = code.strip_prefix(prefix) {
+            if digits(base) && base.len() == 6 {
+                return Some(base.into());
+            }
+        }
+    }
+    if let Some(base) = code.strip_prefix("HK.").or_else(|| code.strip_prefix("HK")) {
+        if digits(base) && base.len() <= 5 {
+            return Some(format!("HK{base:0>5}"));
+        }
+    }
+    if digits(&code) {
+        return match code.len() {
+            6 => Some(code),
+            4..=5 => Some(format!("HK{code:0>5}")),
+            _ => None,
+        };
+    }
+    if let Some((base, suffix)) = code.rsplit_once('.') {
+        if digits(base) {
+            return match suffix {
+                "SH" | "SZ" | "SS" | "BJ" if base.len() == 6 => Some(base.into()),
+                "HK" if base.len() <= 5 => Some(format!("HK{base:0>5}")),
+                "T" if (4..=5).contains(&base.len()) => Some(code),
+                "KS" | "KQ" if base.len() == 6 => Some(code),
+                "TW" | "TWO" if (4..=6).contains(&base.len()) => Some(code),
+                _ => None,
+            };
+        }
+        if suffix == "AX"
+            && (1..=6).contains(&base.len())
+            && base.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Some(code);
+        }
+    }
+    let ticker = code.strip_prefix("US.").unwrap_or(&code);
+    let mut parts = ticker.split(['.', '-']);
+    let base = parts.next().unwrap_or_default();
+    let valid = (1..=5).contains(&base.len())
+        && base.bytes().all(|c| c.is_ascii_uppercase())
+        && parts.clone().count() <= 1
+        && parts.all(|part| {
+            (1..=2).contains(&part.len()) && part.bytes().all(|c| c.is_ascii_uppercase())
+        });
+    valid.then(|| ticker.to_owned())
 }
 
 fn collect_codes(value: &Value, out: &mut Vec<String>) {
@@ -1040,11 +1178,12 @@ fn collect_codes(value: &Value, out: &mut Vec<String>) {
             for key in ["stock_code", "code", "symbol", "stock"] {
                 if let Some(code) = map.get(key).and_then(Value::as_str) {
                     out.push(code.to_owned());
-                    break;
+                    return;
                 }
             }
+            out.push(format!("invalid entry: {value}"));
         }
-        _ => {}
+        _ => out.push(format!("invalid entry: {value}")),
     }
 }
 
@@ -1087,20 +1226,54 @@ fn parse_analyze_body(body: &Bytes) -> Result<AnalyzeRequest, ApiError> {
         }
         other => collect_codes(other, &mut raw_codes),
     }
+    let async_mode = value
+        .get("async_mode")
+        .or_else(|| value.get("async"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if raw_codes
+        .iter()
+        .filter(|code| !code.trim().is_empty())
+        .count()
+        > 50
+    {
+        return Err(ApiError::bad_request_code(
+            "validation_error",
+            "single analysis request supports at most 50 nonempty inputs",
+        ));
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut codes = Vec::new();
-    for code in raw_codes {
-        let code = code.trim().to_owned();
-        if !code.is_empty() && seen.insert(code.clone()) {
-            codes.push(code);
+    let mut rejected = Vec::new();
+    for raw in raw_codes.into_iter().filter(|code| !code.trim().is_empty()) {
+        if let Some(code) = normalize_analysis_symbol(&raw) {
+            // Async admission reports repeated normalized inputs as duplicates.
+            if async_mode || seen.insert(code.clone()) {
+                codes.push(code);
+            }
+        } else {
+            rejected.push(
+                json!({"stock_code": raw, "message": "unsupported or malformed analysis symbol"}),
+            );
         }
     }
     if codes.is_empty() {
+        if !rejected.is_empty() {
+            return Err(ApiError::bad_request_code(
+                "validation_error",
+                "unsupported or malformed analysis symbol",
+            ));
+        }
         return Err(ApiError::unprocessable(
             "validation_error: stock_code, stock_codes or symbols is required",
         ));
     }
-    codes.truncate(20);
+    if !async_mode && !rejected.is_empty() {
+        return Err(ApiError::bad_request_code(
+            "validation_error",
+            "unsupported or malformed analysis symbol",
+        ));
+    }
     let report_type = report_type
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -1113,6 +1286,8 @@ fn parse_analyze_body(body: &Bytes) -> Result<AnalyzeRequest, ApiError> {
         codes,
         report_type,
         language,
+        async_mode,
+        rejected,
     })
 }
 
@@ -1286,10 +1461,18 @@ async fn execute_market_review(
     }))
 }
 
-async fn analyze(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Json<Value>, ApiError> {
+async fn analyze(
+    State(state): State<Arc<ApiState>>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let service = service(&state)?;
     let request = parse_analyze_body(&body)?;
     let runtime = job_runtime(&state)?;
+    if request.async_mode {
+        return runtime
+            .submit_analysis(request, llm_registry(&state))
+            .map(|(status, value)| (status, Json(value)));
+    }
     let initial = json!({
         "task_type": "analysis", "stock_codes": request.codes,
         "report_type": request.report_type, "language": request.language,
@@ -1326,7 +1509,7 @@ async fn analyze(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Json
             object.entry(key.clone()).or_insert_with(|| value.clone());
         }
     }
-    Ok(Json(response))
+    Ok((StatusCode::OK, Json(response)))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1381,45 +1564,23 @@ fn parse_market_review_body(body: &Bytes) -> Result<MarketReviewRequest, ApiErro
 async fn market_review(
     State(state): State<Arc<ApiState>>,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    // Review always uses background admission; an analysis-mode flag cannot
+    // bypass the global active-review lock.
     let service = service(&state)?;
     let request = parse_market_review_body(&body)?;
     let runtime = job_runtime(&state)?;
-    let initial = json!({
-        "task_type": "market_review", "region": request.region,
-        "trade_date": request.trade_date, "language": request.language,
-        "status": "pending", "progress": 0, "flow": [],
-    });
     let registry = llm_registry(&state);
-    let payload = runtime
-        .execute("market_review", initial, move || {
-            Box::pin(execute_market_review(
-                service.clone(),
-                registry.clone(),
-                request.clone(),
-            ))
-        })
-        .await?;
-    let task_id = payload["task_id"].clone();
-    let report = payload["report"].clone();
-    let mut response = json!({
-        "task_id": task_id,
-        "trace_id": task_id,
-        "status": "completed",
-        "message": payload["message"],
-        "region": payload["region"],
-        "record_id": payload["record_id"],
-        "query_id": payload["query_id"],
-        "results": payload["results"],
-        "report": report,
-        "flow": payload["flow"],
-    });
-    if let (Some(object), Some(report_object)) = (response.as_object_mut(), report.as_object()) {
-        for (key, value) in report_object {
-            object.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-    }
-    Ok(Json(response))
+    let payload = json!({"task_type":"market_review", "region":request.region,
+        "trade_date":request.trade_date,"language":request.language,"status":"pending","progress":0,"flow":[]});
+    let result = runtime.submit_background("market_review", payload, move || {
+        Box::pin(execute_market_review(
+            service.clone(),
+            registry.clone(),
+            request.clone(),
+        ))
+    })?;
+    Ok((StatusCode::ACCEPTED, Json(result)))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1523,20 +1684,217 @@ async fn task_flow(
 }
 
 async fn tasks_stream(State(state): State<Arc<ApiState>>) -> Result<Response, ApiError> {
-    let tasks = job_runtime(&state)?.read_tasks(100)?;
-    let snapshot = json!({"type": "tasks", "tasks": tasks});
-    let body = format!(
-        "data: {}\n\ndata: {}\n\n",
-        serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into()),
-        serde_json::to_string(&json!({"type": "done"})).unwrap_or_else(|_| "{}".into())
+    let runtime = job_runtime(&state)?;
+    // Subscribe before snapshot to close the admission/replay race. A concurrent
+    // transition may appear in both replay and live data (task_id is stable),
+    // but cannot be lost between them.
+    let receiver = runtime.subscribe();
+    let (history, active, fence) = runtime.read_stream_initial()?;
+    let mut initial = sse_event("connected", &json!({"message":"Connected to task stream"}));
+    initial.push_str(&format!(
+        "data: {}\n\n",
+        json!({"type":"tasks","tasks":history})
+    ));
+    for task in &active {
+        initial.push_str(&sse_event("task_created", task));
+    }
+    let mut watermarks = BTreeMap::new();
+    for task in history.iter().chain(&active) {
+        advance_stream_watermark(&mut watermarks, task);
+    }
+    let stream = futures_util::stream::unfold(
+        (Some(initial), receiver, runtime, watermarks, None, fence),
+        |(mut initial, mut receiver, runtime, mut watermarks, mut retry_at, mut fence)| async move {
+            let frame = if let Some(initial) = initial.take() {
+                initial
+            } else {
+                loop {
+                    // A failed resync remains owed even after resetting the receiver.
+                    // Use a fixed retry deadline so live traffic cannot starve recovery.
+                    let deadline = retry_at
+                        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(30));
+                    match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                        Ok(Ok((sequence, event, payload))) => {
+                            // Buffered notifications may precede the initial or
+                            // lag-resync snapshot. Never regress its durable state.
+                            // Once recovery is owed, all suppressed notifications
+                            // are covered by that snapshot, not silently discarded.
+                            if retry_at.is_some() {
+                                continue;
+                            }
+                            let fresh_creation = event == "task_created" && sequence > fence;
+                            match stream_notification_is_current(
+                                &runtime,
+                                &mut watermarks,
+                                &payload,
+                                fresh_creation,
+                            ) {
+                                Ok(true) => break sse_event(&event, &payload),
+                                Ok(false) => {}
+                                Err(_) => {
+                                    retry_at =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(30));
+                                    break stream_state_error();
+                                }
+                            }
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                            // Reset the cursor BEFORE snapshot; pre-reset events
+                            // are durable, and later ones are covered by watermarks.
+                            receiver = receiver.resubscribe();
+                            if retry_at.is_some() {
+                                continue;
+                            }
+                            break match stream_resync(&runtime, &mut watermarks, &mut fence) {
+                                Ok(frame) => {
+                                    retry_at = None;
+                                    frame
+                                }
+                                Err(_) => {
+                                    retry_at =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(30));
+                                    stream_state_error()
+                                }
+                            };
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+                        Err(_) => {
+                            // Retry durable finalization even without a polling client.
+                            let _ = runtime.reconcile_pending();
+                            let mut frame = sse_event(
+                                "heartbeat",
+                                &json!({"timestamp":chrono::Utc::now().to_rfc3339()}),
+                            );
+                            if retry_at.is_some() {
+                                receiver = receiver.resubscribe();
+                                match stream_resync(&runtime, &mut watermarks, &mut fence) {
+                                    Ok(resync) => {
+                                        retry_at = None;
+                                        frame.push_str(&resync);
+                                    }
+                                    Err(_) => {
+                                        retry_at = Some(
+                                            tokio::time::Instant::now() + Duration::from_secs(30),
+                                        );
+                                        frame.push_str(&stream_state_error());
+                                    }
+                                }
+                            }
+                            break frame;
+                        }
+                    }
+                }
+            };
+            Some((
+                Ok::<_, std::convert::Infallible>(Bytes::from(frame)),
+                (initial, receiver, runtime, watermarks, retry_at, fence),
+            ))
+        },
     );
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
         .header("x-accel-buffering", "no")
-        .body(Body::from(body))
+        .body(Body::from_stream(stream))
         .map_err(|error| ApiError::internal_error(error.to_string()))
+}
+
+fn stream_state_error() -> String {
+    sse_event("error", &json!({"error":"state_unavailable","retry":true}))
+}
+
+fn stream_resync(
+    runtime: &portfolio_jobs::PortfolioAnalysisJobs,
+    watermarks: &mut BTreeMap<String, (u8, u64)>,
+    fence: &mut u64,
+) -> Result<String, ApiError> {
+    // Deliberately uncapped: a bounded history cannot recover every lost terminal.
+    // A paged durable cursor is outside this process-local notification protocol.
+    let (tasks, snapshot_fence) = runtime.read_tasks_with_fence(i64::MAX)?;
+    *fence = snapshot_fence;
+    let mut frame = sse_event("tasks_resync", &json!({"type":"tasks","tasks":tasks}));
+    for task in &tasks {
+        advance_stream_watermark(watermarks, task);
+        // Existing named-event listeners must recover without knowing tasks_resync.
+        let event = match task["status"].as_str() {
+            Some("completed") => "task_completed",
+            Some("failed") => "task_failed",
+            Some("cancelled") => "task_cancelled",
+            Some("running") => "task_progress",
+            _ => "task_created",
+        };
+        frame.push_str(&sse_event(event, task));
+    }
+    Ok(frame)
+}
+
+fn stream_notification_is_current(
+    runtime: &portfolio_jobs::PortfolioAnalysisJobs,
+    watermarks: &mut BTreeMap<String, (u8, u64)>,
+    task: &Value,
+    fresh_creation: bool,
+) -> Result<bool, ApiError> {
+    if let Some(id) = task["task_id"].as_str() {
+        if !fresh_creation
+            && !watermarks.contains_key(id)
+            && matches!(
+                task["status"].as_str(),
+                Some("pending" | "queued" | "running" | "processing")
+            )
+        {
+            // Terminal entries may have been evicted (or omitted from initial
+            // history). Never let a buffered active notification resurrect one.
+            if let Some((_, state, mut durable)) = runtime.read_task(id)? {
+                durable["task_id"] = json!(id);
+                durable["status"] = json!(job_status(&state));
+                let stale = stream_position(task) < stream_position(&durable);
+                advance_stream_watermark(watermarks, &durable);
+                if stale {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(advance_stream_watermark(watermarks, task))
+}
+
+fn stream_position(task: &Value) -> (u8, u64) {
+    let phase = match task["status"].as_str() {
+        Some("pending" | "queued") => 0,
+        Some("running" | "processing") => 1,
+        _ => 2,
+    };
+    (phase, task["progress"].as_u64().unwrap_or(0))
+}
+
+fn advance_stream_watermark(watermarks: &mut BTreeMap<String, (u8, u64)>, task: &Value) -> bool {
+    let (Some(id), Some(_)) = (task["task_id"].as_str(), task["status"].as_str()) else {
+        return true;
+    };
+    let next = stream_position(task);
+    if watermarks.get(id).is_some_and(|previous| next < *previous) {
+        return false;
+    }
+    watermarks.insert(id.to_owned(), next);
+    if next.0 == 2 {
+        // Active tasks are never evicted. Terminal history is only a cache;
+        // notifications for evicted IDs must be checked against durable state.
+        let expired: Vec<_> = watermarks
+            .iter()
+            .filter(|(_, (phase, _))| *phase == 2)
+            .skip(portfolio_jobs::TASK_EVENT_CAPACITY)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            watermarks.remove(&id);
+        }
+    }
+    true
+}
+
+fn sse_event(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
 }
 
 /// Router fragment merged under the authenticated API surface.
