@@ -3461,7 +3461,7 @@ test("Round B: edits validates saves exports and imports system config", async (
   expect(validatedItems?.[0]?.key).toBe("llm.model");
   expect(validatedItems?.[0]?.value).toBe("gpt-y");
   await app.press("label:保存系统配置");
-  await app.waitFor("已保存 1 项配置。服务商及通知等配置可能需要重启服务端后生效。");
+  await app.waitFor("已保存 1 项配置。运行时生效状态未确认。");
   const savedBody = saved as Record<string, unknown> | null;
   expect(savedBody?.config_version).toBe("v1");
   const savedItems = savedBody?.items as { key: string; value: string }[] | undefined;
