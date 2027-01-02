@@ -13,7 +13,7 @@ use bot_core::ws::WebSocketConnection;
 use bot_core::{BotConnection, BotError, BotMessage, BotPlatform, BotReply};
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result as PluginResult};
 use dsa_service_http::HttpClient;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const PLATFORM_ID: &str = "dingtalk";
 pub const PLATFORM_MANIFEST_ID: &str = "bot.dingtalk";
@@ -163,9 +163,14 @@ impl DingtalkBot {
             .get("accessToken")
             .and_then(Value::as_str)
             .filter(|token| !token.trim().is_empty())
-            .ok_or_else(|| BotError::InvalidEvent("dingtalk token response missing accessToken".into()))?
+            .ok_or_else(|| {
+                BotError::InvalidEvent("dingtalk token response missing accessToken".into())
+            })?
             .to_owned();
-        let expire_in = value.get("expireIn").and_then(Value::as_u64).unwrap_or(7200);
+        let expire_in = value
+            .get("expireIn")
+            .and_then(Value::as_u64)
+            .unwrap_or(7200);
         let ttl = Duration::from_secs(expire_in.saturating_sub(60).max(1));
         *self.token.lock().unwrap() = Some(CachedToken {
             token: token.clone(),
@@ -208,7 +213,9 @@ impl DingtalkBot {
             .get("endpoint")
             .and_then(Value::as_str)
             .filter(|endpoint| !endpoint.trim().is_empty())
-            .ok_or_else(|| BotError::InvalidEvent("dingtalk stream response missing endpoint".into()))?;
+            .ok_or_else(|| {
+                BotError::InvalidEvent("dingtalk stream response missing endpoint".into())
+            })?;
         let ticket = value
             .get("ticket")
             .and_then(Value::as_str)
@@ -218,8 +225,7 @@ impl DingtalkBot {
     }
 
     fn send_webhook(&self, webhook: &str, payload: &Value) -> Result<(), BotError> {
-        let body = payload
-            .to_string();
+        let body = payload.to_string();
         let response = self
             .transport
             .send_with_headers(
@@ -309,14 +315,17 @@ impl BotPlatform for DingtalkBot {
     }
 
     async fn connect(&self) -> Result<Box<dyn BotConnection>, BotError> {
+        if !self.config.stream_enabled {
+            return Err(BotError::Unavailable(
+                "dingtalk HTTP webhook ingress capability unavailable; enable Stream".into(),
+            ));
+        }
         if !self.config.is_configured() {
             return Err(BotError::NotConfigured(PLATFORM_ID.into()));
         }
         let ws_url = self.stream_ws_url()?;
         let ws = WebSocketConnection::connect(&ws_url).await?;
-        Ok(Box::new(DingtalkStreamConnection {
-            inner: Box::new(ws),
-        }))
+        Ok(buffer_stream(Box::new(ws)))
     }
 
     fn parse_event(&self, event: &Value) -> Result<Option<BotMessage>, BotError> {
@@ -363,9 +372,7 @@ impl Plugin for DingtalkBot {
     }
 }
 
-fn parse_dingtalk_payload(
-    event: &Value,
-) -> Result<Option<(BotMessage, Option<String>)>, BotError> {
+fn parse_dingtalk_payload(event: &Value) -> Result<Option<(BotMessage, Option<String>)>, BotError> {
     // Stream frames carry the callback body as a JSON string in `data`; plain
     // webhook payloads arrive directly.
     let payload = match event.get("data") {
@@ -445,6 +452,45 @@ fn parse_dingtalk_payload(
     )))
 }
 
+fn buffer_stream(inner: Box<dyn BotConnection>) -> Box<dyn BotConnection> {
+    let mut stream = DingtalkStreamConnection { inner };
+    let (sender, events) = tokio::sync::mpsc::channel(128);
+    let reader = tokio::spawn(async move {
+        loop {
+            // Reserve acceptance space BEFORE reading/ACKing a callback. A full
+            // queue must not acknowledge a message we cannot retain for dispatch.
+            let Ok(permit) = sender.reserve().await else {
+                break;
+            };
+            match stream.next_event().await {
+                Ok(Some(event)) => permit.send(Ok(event)),
+                Ok(None) => break,
+                Err(error) => {
+                    permit.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+    Box::new(BufferedStream { events, reader })
+}
+
+struct BufferedStream {
+    events: tokio::sync::mpsc::Receiver<Result<Value, BotError>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+impl Drop for BufferedStream {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+#[async_trait]
+impl BotConnection for BufferedStream {
+    async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
+        self.events.recv().await.transpose()
+    }
+}
+
 /// Wraps the Stream WebSocket: acknowledges SYSTEM/CALLBACK frames and
 /// surfaces parsed CALLBACK payloads.
 struct DingtalkStreamConnection {
@@ -479,15 +525,35 @@ impl BotConnection for DingtalkStreamConnection {
                             },
                             "data": "{\"response\":null}"
                         });
-                        let _ = self.inner.send_event(&ack).await;
+                        self.inner.send_event(&ack).await?;
                     }
-                    let data = frame.get("data").cloned().unwrap_or(Value::Null);
-                    let data = match data {
-                        Value::String(text) => {
-                            serde_json::from_str(&text).unwrap_or(Value::String(text))
+                    if frame["headers"]["topic"].as_str() != Some(BOT_MESSAGE_TOPIC) {
+                        continue;
+                    }
+                    let mut data = match frame.get("data") {
+                        Some(Value::String(text)) => {
+                            let Ok(data) = serde_json::from_str::<Value>(text) else {
+                                continue; // ACKed malformed delivery; transport remains healthy.
+                            };
+                            data
                         }
-                        other => other,
+                        Some(other) => other.clone(),
+                        None => continue,
                     };
+                    if let Some(object) = data.as_object_mut() {
+                        let has_id = ["msgId", "msgid", "messageId"].iter().any(|key| {
+                            object
+                                .get(*key)
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| !id.is_empty())
+                        });
+                        if !has_id {
+                            if message_id.is_empty() {
+                                continue; // Cannot safely dispatch or ACK this delivery.
+                            }
+                            object.insert("msgId".into(), Value::String(message_id));
+                        }
+                    }
                     return Ok(Some(data));
                 }
                 "SYSTEM" => {
@@ -500,7 +566,7 @@ impl BotConnection for DingtalkStreamConnection {
                             },
                             "data": "{}"
                         });
-                        let _ = self.inner.send_event(&ack).await;
+                        self.inner.send_event(&ack).await?;
                     }
                 }
                 _ => {}
@@ -542,6 +608,122 @@ mod tests {
             self.sent.lock().unwrap().push(payload.clone());
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn stream_topic_and_envelope_identity_are_preserved_after_ack() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let callback =
+            json!({"conversationId":"chat", "senderStaffId":"user", "text":{"content":"/status"}})
+                .to_string();
+        let mut stream = DingtalkStreamConnection {
+            inner: Box::new(ScriptedConnection {
+                inbound: VecDeque::from([
+                    json!({"type":"CALLBACK", "headers":{"messageId":"other", "topic":"unrelated"}, "data": callback}),
+                    json!({"type":"CALLBACK", "headers":{"messageId":"delivery", "topic":BOT_MESSAGE_TOPIC}, "data": callback}),
+                ]),
+                sent: sent.clone(),
+            }),
+        };
+        let event = stream.next_event().await.unwrap().unwrap();
+        let (message, _) = parse_dingtalk_payload(&event).unwrap().unwrap();
+        assert_eq!(message.message_id, "delivery");
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            2,
+            "ACK both callbacks before dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_callback_does_not_stop_healthy_stream() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut connection = buffer_stream(Box::new(ScriptedConnection {
+            inbound: VecDeque::from([
+                json!({"type":"CALLBACK", "headers":{"messageId":"bad", "topic":BOT_MESSAGE_TOPIC}, "data":"{invalid"}),
+                json!({"type":"CALLBACK", "headers":{"topic":BOT_MESSAGE_TOPIC}, "data":{"conversationId":"chat", "text":{"content":"/analyze 600519"}}}),
+                json!({"type":"CALLBACK", "headers":{"messageId":"good", "topic":BOT_MESSAGE_TOPIC}, "data":{"conversationId":"chat", "text":{"content":"/help"}}}),
+            ]),
+            sent: sent.clone(),
+        }));
+        let event = connection
+            .next_event()
+            .await
+            .expect("malformed event terminated transport")
+            .unwrap();
+        assert_eq!(
+            parse_dingtalk_payload(&event)
+                .unwrap()
+                .unwrap()
+                .0
+                .message_id,
+            "good"
+        );
+        assert_eq!(sent.lock().unwrap().len(), 2, "both deliveries need ACKs");
+    }
+
+    struct RejectAck;
+    #[async_trait]
+    impl BotConnection for RejectAck {
+        async fn next_event(&mut self) -> Result<Option<Value>, BotError> {
+            Ok(Some(
+                json!({"type":"CALLBACK", "headers":{"messageId":"id", "topic":BOT_MESSAGE_TOPIC}, "data":{}}),
+            ))
+        }
+        async fn send_event(&mut self, _: &Value) -> Result<(), BotError> {
+            Err(BotError::Transport("ack failed".into()))
+        }
+    }
+    #[tokio::test]
+    async fn failed_ack_is_observable_and_webhook_ingress_is_unavailable() {
+        let mut stream = DingtalkStreamConnection {
+            inner: Box::new(RejectAck),
+        };
+        assert!(matches!(
+            stream.next_event().await,
+            Err(BotError::Transport(_))
+        ));
+        let bot = DingtalkBot::new(
+            DingtalkBotConfig {
+                stream_enabled: false,
+                ..Default::default()
+            },
+            Arc::new(FixtureTransport::default()),
+        );
+        assert!(matches!(bot.connect().await, Err(BotError::Unavailable(_))));
+    }
+
+    #[tokio::test]
+    async fn webhook_rejection_is_not_success() {
+        let transport = Arc::new(FixtureTransport::default());
+        transport.add(
+            "POST https://local.test/reply",
+            response(200, r#"{"errcode":400}"#),
+        );
+        let bot = DingtalkBot::new(Default::default(), transport);
+        bot.parse_event(&json!({"conversationId":"chat", "text":{"content":"/status"}, "sessionWebhook":"https://local.test/reply"})).unwrap();
+        assert!(matches!(
+            bot.send_reply(&BotReply::text("chat", "pong")).await,
+            Err(BotError::Upstream(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_acknowledgements_continue_while_runtime_is_busy() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let body = json!({"msgId":"same-message", "conversationId":"chat", "text":{"content":"/chat hello"}});
+        let callback = json!({"type":"CALLBACK", "headers":{"messageId":"delivery", "topic":BOT_MESSAGE_TOPIC}, "data":body});
+        let inner = ScriptedConnection {
+            inbound: VecDeque::from([callback.clone(), callback]),
+            sent: sent.clone(),
+        };
+        let _connection = buffer_stream(Box::new(inner));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            2,
+            "duplicate deliveries are ACKed without runtime polling"
+        );
     }
 
     #[test]
@@ -611,11 +793,7 @@ mod tests {
         assert_eq!(message.text, "/quote 600519");
         assert_eq!(message.message_id, "m-1");
         assert!(message.mentioned);
-        assert!(bot
-            .session_webhooks
-            .lock()
-            .unwrap()
-            .contains_key("cid-1"));
+        assert!(bot.session_webhooks.lock().unwrap().contains_key("cid-1"));
     }
 
     #[test]
@@ -633,10 +811,7 @@ mod tests {
             format!("POST {webhook}"),
             response(200, r#"{"errcode":0,"errmsg":"ok"}"#),
         );
-        let bot = DingtalkBot::new(
-            DingtalkBotConfig::default(),
-            transport,
-        );
+        let bot = DingtalkBot::new(DingtalkBotConfig::default(), transport);
         let event = json!({
             "msgId": "m-1",
             "conversationId": "cid-1",
@@ -706,7 +881,7 @@ mod tests {
                 json!({"type": "SYSTEM", "headers": {"messageId": "sys-1"}}),
                 json!({
                     "type": "CALLBACK",
-                    "headers": {"messageId": "cb-1"},
+                    "headers": {"messageId": "cb-1", "topic": BOT_MESSAGE_TOPIC},
                     "data": "{\"msgId\":\"m-1\",\"conversationId\":\"cid-1\",\"text\":{\"content\":\"hi\"}}"
                 }),
             ]),
@@ -718,11 +893,13 @@ mod tests {
         let event = connection.next_event().await.unwrap().unwrap();
         assert_eq!(event["msgId"], "m-1");
         let sent = sent.lock().unwrap();
-        assert!(sent
-            .iter()
-            .any(|frame| frame["headers"]["messageId"] == "sys-1"));
-        assert!(sent
-            .iter()
-            .any(|frame| frame["headers"]["messageId"] == "cb-1"));
+        assert!(
+            sent.iter()
+                .any(|frame| frame["headers"]["messageId"] == "sys-1")
+        );
+        assert!(
+            sent.iter()
+                .any(|frame| frame["headers"]["messageId"] == "cb-1")
+        );
     }
 }
