@@ -4,6 +4,7 @@
 //! The plugin owns the algorithm only. A snapshot provider port supplies the
 //! market rows; the API layer supplies the seeded run store.
 
+pub mod daily;
 pub mod filter;
 pub mod models;
 pub mod normalize;
@@ -23,13 +24,12 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::filter::{matching_indices, FilterError};
-use crate::models::{
-    filters_for_market, requires_daily_features, without_daily_filters, Pick, ScreenResult,
-    StrategyInfo,
-};
+use crate::filter::{FilterError, matching_indices};
+use crate::models::{Pick, ScreenResult, Strategy, StrategyInfo, filters_for_market};
 use crate::normalize::{normalize_code, safe_bool, safe_float, safe_int, safe_text};
-use crate::post_analysis::{normalize_post_analyzers, rerank as rerank_by_final_score, run_scorecard};
+use crate::post_analysis::{
+    normalize_post_analyzers, rerank as rerank_by_final_score, run_scorecard,
+};
 use crate::risk::{apply_portfolio_overlay, apply_risk_overlay};
 use crate::scorer::{compute_screen_scores, normalized_factor_weights, sort_screened_indices};
 use crate::selection_variant::apply_seeded_selection_variant;
@@ -72,6 +72,8 @@ pub enum ScreeningError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("daily enrichment: {0}")]
+    DailyEnrichment(String),
     #[error("storage: {0}")]
     Storage(String),
 }
@@ -114,13 +116,11 @@ impl ScreeningService {
         list_strategies(&self.strategies())
     }
 
-    /// Run L1 → L2 → overlays → L3 scorecard → selection variant over the
-    /// supplied snapshot rows. No market data is fetched here.
-    pub fn screen(&self, request: &ScreenRequest) -> Result<ScreenResult> {
+    pub(crate) fn resolve_strategy(&self, request: &ScreenRequest) -> Result<(Strategy, String)> {
         let strategies = self.strategies();
-        let strategy = strategies
-            .get(&request.strategy)
-            .ok_or_else(|| ScreeningError::NotFound(format!("strategy not found: {}", request.strategy)))?;
+        let strategy = strategies.get(&request.strategy).ok_or_else(|| {
+            ScreeningError::NotFound(format!("strategy not found: {}", request.strategy))
+        })?;
         let market = request.market.trim().to_lowercase();
         if market.is_empty() {
             return Err(ScreeningError::Validation("market is required".into()));
@@ -138,22 +138,23 @@ impl ScreeningService {
             )));
         }
 
+        Ok((strategy.clone(), market))
+    }
+
+    /// Run full L1 → L2 → overlays → L3 → selection variant over supplied
+    /// rows. No market data is fetched; absent required daily features fail closed.
+    pub fn screen(&self, request: &ScreenRequest) -> Result<ScreenResult> {
+        let (strategy, market) = self.resolve_strategy(request)?;
         let screening = &strategy.screening;
         let effective_filters = filters_for_market(&screening.hard_filters, &market);
-        let snapshot_filters = if requires_daily_features(&effective_filters) {
-            without_daily_filters(&effective_filters)
-        } else {
-            effective_filters.clone()
-        };
+        // This is the final eligibility gate, including for caller-supplied daily
+        // features. Coarse snapshot filters are only for the enrichment shortlist.
         let snapshot_count = request.rows.len();
-        let matched = matching_indices(&request.rows, &snapshot_filters);
+        let matched = matching_indices(&request.rows, &effective_filters);
         let after_filter_count = matched.len();
         let analyzer_names = normalize_post_analyzers(&request.post_analyzers)
             .map_err(ScreeningError::Validation)?;
-        let output_count = request
-            .max_output
-            .unwrap_or(screening.max_output)
-            .max(1) as usize;
+        let output_count = request.max_output.unwrap_or(screening.max_output).max(1) as usize;
         let degradation = Vec::new();
 
         if matched.is_empty() {
@@ -185,7 +186,10 @@ impl ScreeningService {
             });
         }
 
-        let rows: Vec<Value> = matched.iter().map(|index| request.rows[*index].clone()).collect();
+        let rows: Vec<Value> = matched
+            .iter()
+            .map(|index| request.rows[*index].clone())
+            .collect();
         let scored = compute_screen_scores(&rows, screening);
         let sorted_indices = sort_screened_indices(&rows, &scored, screening);
         let weights = normalized_factor_weights(screening);
@@ -222,7 +226,10 @@ impl ScreeningService {
             picks = kept;
         }
         if analyzer_names.iter().any(|name| name == "scorecard") {
-            let notes = run_scorecard(&mut picks, (!screening.scorecard_profile.is_empty()).then_some(&screening.scorecard_profile));
+            let notes = run_scorecard(
+                &mut picks,
+                (!screening.scorecard_profile.is_empty()).then_some(&screening.scorecard_profile),
+            );
             degradation.extend(notes);
         }
         rerank_by_final_score(&mut picks);
