@@ -846,7 +846,7 @@ impl MarketRegistry {
         self.ids()
             .iter()
             .filter_map(|id| self.provider(id))
-            .any(|provider| provider.supports(symbol, operation))
+            .any(|provider| provider.capability(symbol, operation).is_available())
     }
 
     pub fn cached_quote(&self, symbol: &str) -> Option<Quote> {
@@ -894,7 +894,10 @@ impl MarketRegistry {
             let Some(provider) = self.provider(id) else {
                 continue;
             };
-            if !provider.supports(symbol, ProviderOperation::Quote) {
+            if !provider
+                .capability(symbol, ProviderOperation::Quote)
+                .is_available()
+            {
                 continue;
             }
             let started = tokio::time::Instant::now();
@@ -983,7 +986,10 @@ impl MarketRegistry {
             let Some(provider) = self.provider(&id) else {
                 continue;
             };
-            if !provider.supports(symbol, ProviderOperation::History) {
+            if !provider
+                .capability(symbol, ProviderOperation::History)
+                .is_available()
+            {
                 continue;
             }
             let started = tokio::time::Instant::now();
@@ -1434,6 +1440,146 @@ mod tests {
                 last_error: None,
             }
         }
+    }
+
+    struct TypedCapabilityProvider {
+        id: &'static str,
+        availability: CapabilityAvailability,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MarketDataProvider for TypedCapabilityProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        // Keep the legacy boolean permissive so these tests prove the registry
+        // consults typed availability rather than falling back to `supports`.
+        fn supports(&self, _symbol: &str, _operation: ProviderOperation) -> bool {
+            true
+        }
+
+        fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
+            ProviderCapability {
+                provider: self.id.into(),
+                market: symbol::market_of(symbol),
+                operation,
+                availability: self.availability,
+                units: DataUnits {
+                    volume: VolumeUnit::Native,
+                    amount: AmountUnit::Native,
+                },
+                adjustment: AdjustmentSpec {
+                    mode: AdjustmentMode::Native,
+                    factor: None,
+                },
+            }
+        }
+
+        async fn quote(&self, symbol: &str) -> Result<Quote> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Quote {
+                symbol: symbol.into(),
+                name: self.id.into(),
+                price: 20.0,
+                prev_close: 19.0,
+                change: 1.0,
+                change_percent: 5.26,
+                open: None,
+                high: None,
+                low: None,
+                volume: 200.0,
+                amount: None,
+                source: self.id.into(),
+                market: None,
+                currency: None,
+                as_of: "fixture".into(),
+            })
+        }
+
+        async fn history(&self, symbol: &str, _days: usize) -> Result<Vec<DailyBar>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![test_bar_for(symbol, self.id)])
+        }
+
+        fn health(&self) -> ProviderHealth {
+            ProviderHealth {
+                id: self.id.into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    fn test_bar_for(symbol: &str, source: &str) -> DailyBar {
+        DailyBar {
+            symbol: symbol.into(),
+            trade_date: "2026-12-25".into(),
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 10.0,
+            amount: None,
+            source: source.into(),
+            prev_close: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_capability_skips_typed_unavailable_provider_for_quote_and_history() {
+        let registry = MarketRegistry::default();
+        let unavailable_calls = Arc::new(AtomicUsize::new(0));
+        let healthy_calls = Arc::new(AtomicUsize::new(0));
+        registry.register(Arc::new(TypedCapabilityProvider {
+            id: "market.efinance",
+            availability: CapabilityAvailability::Unavailable(
+                CapabilityUnavailable::MissingConfiguration,
+            ),
+            calls: unavailable_calls.clone(),
+        }));
+        registry.register(Arc::new(TypedCapabilityProvider {
+            id: "market.tencent",
+            availability: CapabilityAvailability::Available,
+            calls: healthy_calls.clone(),
+        }));
+
+        let quote = registry.lookup_quote("600519").await.unwrap();
+        assert_eq!(quote.source, "market.tencent");
+        assert_eq!(unavailable_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
+
+        let history = registry
+            .lookup_history_with_metadata("600519", 30)
+            .await
+            .unwrap();
+        assert_eq!(history.freshness.source, "market.tencent");
+        assert_eq!(unavailable_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn registry_capability_accessor_preserves_typed_reason_and_supports_operation() {
+        let registry = MarketRegistry::default();
+        registry.register(Arc::new(TypedCapabilityProvider {
+            id: "market.efinance",
+            availability: CapabilityAvailability::Unavailable(
+                CapabilityUnavailable::UnsupportedMarket,
+            ),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+
+        let capability = registry
+            .capability("market.efinance", "00700", ProviderOperation::History)
+            .unwrap();
+        assert_eq!(
+            capability.availability,
+            CapabilityAvailability::Unavailable(CapabilityUnavailable::UnsupportedMarket)
+        );
+        assert!(!capability.is_available());
+        assert!(!registry.supports_operation("00700", ProviderOperation::History));
     }
 
     #[tokio::test]
