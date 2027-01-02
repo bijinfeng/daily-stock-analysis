@@ -10,6 +10,14 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+#[path = "bot_jobs.rs"]
+mod bot_jobs;
+pub use bot_jobs::BotAnalysisOrigin;
+
+#[cfg(test)]
+#[path = "bot_jobs_tests.rs"]
+mod bot_tests;
+
 // Shared with SSE terminal-watermark retention; this is notifications, not jobs.
 pub(super) const TASK_EVENT_CAPACITY: usize = 256;
 
@@ -114,6 +122,15 @@ impl PortfolioAnalysisJobs {
         request: AnalyzeRequest,
         registry: Option<LlmRegistry>,
     ) -> Result<(StatusCode, Value), ApiError> {
+        self.submit_analysis_with_origin(request, registry, None)
+    }
+
+    fn submit_analysis_with_origin(
+        &self,
+        request: AnalyzeRequest,
+        registry: Option<LlmRegistry>,
+        origin: Option<&BotAnalysisOrigin>,
+    ) -> Result<(StatusCode, Value), ApiError> {
         let mut pending = self
             .pending_writes
             .lock()
@@ -132,6 +149,23 @@ impl PortfolioAnalysisJobs {
                 .map_err(storage_error)?;
             let tx = conn.transaction().map_err(storage_error)?;
             for code in &request.codes {
+                // A transport retry must not rerun a task even after completion.
+                // Match exact identity components, not a delimiter-joined key.
+                let replay: Option<String> = if let Some(origin) = origin.filter(|o| !o.message_id.is_empty()) {
+                    tx.query_row(
+                        "SELECT id FROM dsa_jobs WHERE kind = 'analysis' \
+                         AND json_extract(payload, '$.bot_origin.platform') = ?1 \
+                         AND json_extract(payload, '$.bot_origin.user_id') = ?2 \
+                         AND json_extract(payload, '$.bot_origin.chat_id') = ?3 \
+                         AND json_extract(payload, '$.bot_origin.message_id') = ?4 LIMIT 1",
+                        rusqlite::params![origin.platform, origin.user_id, origin.chat_id, origin.message_id],
+                        |row| row.get(0),
+                    ).optional().map_err(storage_error)?
+                } else { None };
+                if let Some(id) = replay {
+                    duplicates.push(json!({"stock_code":code,"existing_task_id":id,"message":"source message already submitted"}));
+                    continue;
+                }
                 let existing: Option<String> = tx.query_row(
                     "SELECT id FROM dsa_jobs WHERE kind = 'analysis' AND state IN ('pending', 'running') AND (json_extract(payload, '$.stock_code') = ?1 OR EXISTS (SELECT 1 FROM json_each(dsa_jobs.payload, '$.stock_codes') WHERE value = ?1)) LIMIT 1",
                     [code], |row| row.get(0)).optional().map_err(storage_error)?;
@@ -141,6 +175,9 @@ impl PortfolioAnalysisJobs {
                 }
                 let mut payload = json!({"task_type":"analysis", "stock_code":code,"stock_codes":[code],
                     "report_type":request.report_type,"language":request.language,"status":"pending","progress":0,"flow":[],"message":"analysis accepted"});
+                if let Some(origin) = origin {
+                    payload["bot_origin"] = serde_json::to_value(origin).map_err(storage_error)?;
+                }
                 let id = self.queue.enqueue("analysis", payload.clone());
                 payload["task_id"] = json!(id);
                 payload["trace_id"] = json!(id);
