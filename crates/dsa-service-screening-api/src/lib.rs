@@ -23,7 +23,7 @@ use rusqlite::OptionalExtension;
 use screening_core::daily::{DEFAULT_DAILY_CANDIDATE_LIMIT, DailyFeatureProvider};
 use screening_core::filter::check_hard_filters;
 use screening_core::models::{Pick, filters_for_market};
-use screening_core::strategy::{default_strategy_for_market, load_builtin_strategies};
+use screening_core::strategy::{default_strategy_for_market, list_strategies};
 use screening_core::{SavedViewInput, ScreenRequest, ScreeningError, ScreeningService};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -114,12 +114,60 @@ fn default_strategy(market: &str) -> String {
 
 async fn strategies(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
-    let items: Vec<Value> = service
-        .strategy_infos()
+    let items: Vec<Value> = list_strategies(&service.try_strategies().map_err(map_error)?)
         .into_iter()
         .map(|info| serde_json::to_value(info).unwrap_or(Value::Null))
         .collect();
     Ok(Json(json!({ "strategies": items })))
+}
+
+/// Full YAML documents; apply is a strict atomic upsert batch, validate is dry-run.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrategyBatch {
+    sources: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrategyUpdate {
+    source: String,
+}
+
+async fn validate_strategies(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<StrategyBatch>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let revisions = service
+        .validate_strategies(&request.sources)
+        .map_err(map_error)?;
+    Ok(Json(json!({"strategies": revisions})))
+}
+
+async fn apply_strategies(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<StrategyBatch>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let revisions = service
+        .apply_strategies(&request.sources)
+        .map_err(map_error)?;
+    Ok(Json(json!({"strategies": revisions})))
+}
+
+async fn update_strategy(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(request): Json<StrategyUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let service = service(&state)?;
+    let revision = service
+        .update_strategy(&name, &request.source)
+        .map_err(map_error)?;
+    Ok(Json(serde_json::to_value(revision).map_err(|error| {
+        ApiError::internal_error(error.to_string())
+    })?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,7 +188,7 @@ async fn check(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<CheckRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let _service = service(&state)?;
+    let service = service(&state)?;
     let market = request.market.trim().to_lowercase();
     if market.is_empty() {
         return Err(ApiError::bad_request_code(
@@ -153,7 +201,7 @@ async fn check(
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| default_strategy(&market));
-    let strategies = load_builtin_strategies();
+    let strategies = service.try_strategies().map_err(map_error)?;
     let strategy = strategies.get(&strategy_id).ok_or_else(|| {
         ApiError::bad_request_code(
             "screening_invalid_strategy",
@@ -277,7 +325,7 @@ async fn history_detail(
 
 async fn status(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
     let service = service(&state)?;
-    let infos = service.strategy_infos();
+    let infos = list_strategies(&service.try_strategies().map_err(map_error)?);
     let mut markets: Vec<String> = infos
         .iter()
         .flat_map(|info| info.market_scope.iter().cloned())
@@ -336,20 +384,17 @@ async fn source_history(
     let service = service(&state)?;
     let limit = query.limit.unwrap_or(100).clamp(1, 100);
     let runs = screening_core::list_runs(&service, limit).map_err(map_error)?;
-    let mut sources: std::collections::BTreeMap<String, Value> =
-        std::collections::BTreeMap::new();
+    let mut sources: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
     let mut fallback_runs = 0usize;
     let entry = |sources: &mut std::collections::BTreeMap<String, Value>, source: &str| {
-        sources
-            .entry(source.to_owned())
-            .or_insert_with(|| {
-                json!({
-                    "selected_runs": 0,
-                    "error_count": 0,
-                    "last_seen_at": null,
-                    "error_samples": [],
-                })
-            });
+        sources.entry(source.to_owned()).or_insert_with(|| {
+            json!({
+                "selected_runs": 0,
+                "error_count": 0,
+                "last_seen_at": null,
+                "error_samples": [],
+            })
+        });
     };
     for run in &runs {
         let selected_source = run
@@ -415,8 +460,10 @@ fn topic_tokens(raw: &str) -> Vec<String> {
 }
 
 fn hotspot_rows(picks: &[Pick], top: usize) -> Vec<Value> {
-    let mut topics: std::collections::BTreeMap<String, (f64, Vec<Value>, std::collections::BTreeSet<String>)> =
-        std::collections::BTreeMap::new();
+    let mut topics: std::collections::BTreeMap<
+        String,
+        (f64, Vec<Value>, std::collections::BTreeSet<String>),
+    > = std::collections::BTreeMap::new();
     for pick in picks {
         let mut names = topic_tokens(&pick.industry);
         names.extend(topic_tokens(&pick.concepts));
@@ -426,13 +473,9 @@ fn hotspot_rows(picks: &[Pick], top: usize) -> Vec<Value> {
             .or(pick.concept_heat_score)
             .unwrap_or(pick.final_score);
         for topic in names {
-            let entry = topics.entry(topic.clone()).or_insert_with(|| {
-                (
-                    0.0,
-                    Vec::new(),
-                    std::collections::BTreeSet::new(),
-                )
-            });
+            let entry = topics
+                .entry(topic.clone())
+                .or_insert_with(|| (0.0, Vec::new(), std::collections::BTreeSet::new()));
             entry.0 += weight.max(0.0);
             if entry.2.insert(pick.code.clone()) {
                 entry.1.push(json!({
@@ -496,7 +539,10 @@ async fn hotspots(
         "No cached Screening hotspot snapshot. Run a screening first to populate hotspots."
             .to_owned()
     } else {
-        format!("{} hotspot(s) derived from recent screening runs", hotspots.len())
+        format!(
+            "{} hotspot(s) derived from recent screening runs",
+            hotspots.len()
+        )
     };
     Ok(Json(json!({
         "enabled": true,
@@ -543,7 +589,10 @@ async fn hotspot_detail(
         let matches = topic_tokens(&pick.industry)
             .into_iter()
             .chain(topic_tokens(&pick.concepts))
-            .any(|name| name.to_ascii_lowercase().contains(&needle) || needle.contains(&name.to_ascii_lowercase()));
+            .any(|name| {
+                name.to_ascii_lowercase().contains(&needle)
+                    || needle.contains(&name.to_ascii_lowercase())
+            });
         if !matches || !seen.insert(pick.code.clone()) {
             continue;
         }
@@ -693,12 +742,18 @@ async fn screen_task_status(
     })))
 }
 
-fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(
+    body: &Bytes,
+) -> Result<T, ApiError> {
     if body.is_empty() {
         return Ok(T::default());
     }
-    serde_json::from_slice(body)
-        .map_err(|error| ApiError::bad_request_code("screening_invalid_request", format!("invalid JSON body: {error}")))
+    serde_json::from_slice(body).map_err(|error| {
+        ApiError::bad_request_code(
+            "screening_invalid_request",
+            format!("invalid JSON body: {error}"),
+        )
+    })
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -723,10 +778,7 @@ async fn promote_watchlist(
                 format!("screening run not found: {run_id}"),
             )
         })?;
-    let picks = run
-        .result
-        .map(|result| result.picks)
-        .unwrap_or_default();
+    let picks = run.result.map(|result| result.picks).unwrap_or_default();
     let mut watchlist = load_watchlist(&service.database);
     let mut existing: std::collections::BTreeSet<String> = watchlist
         .iter()
@@ -774,10 +826,11 @@ async fn analyze_top(
     let service = service(&state)?;
     let request: AnalyzeTopBody = parse_optional_json(&body)?;
     let top_n = request.top_n.unwrap_or(5).clamp(1, 10) as usize;
-    let report_type = request
-        .report_type
-        .unwrap_or_else(|| "detailed".to_owned());
-    if !matches!(report_type.as_str(), "simple" | "detailed" | "full" | "brief") {
+    let report_type = request.report_type.unwrap_or_else(|| "detailed".to_owned());
+    if !matches!(
+        report_type.as_str(),
+        "simple" | "detailed" | "full" | "brief"
+    ) {
         return Err(ApiError::bad_request_code(
             "screening_invalid_request",
             "report_type must be simple, detailed, full or brief",
@@ -791,19 +844,18 @@ async fn analyze_top(
                 format!("screening run not found: {run_id}"),
             )
         })?;
-    let picks = run
-        .result
-        .map(|result| result.picks)
-        .unwrap_or_default();
+    let picks = run.result.map(|result| result.picks).unwrap_or_default();
     let requests = picks
         .iter()
         .take(top_n)
-        .map(|pick| dsa_service_analysis_api::portfolio_jobs::ScreeningAnalysisRequest {
-            run_id: run_id.clone(),
-            stock_code: pick.code.clone(),
-            stock_name: pick.name.clone(),
-            report_type: report_type.clone(),
-        })
+        .map(
+            |pick| dsa_service_analysis_api::portfolio_jobs::ScreeningAnalysisRequest {
+                run_id: run_id.clone(),
+                stock_code: pick.code.clone(),
+                stock_name: pick.name.clone(),
+                report_type: report_type.clone(),
+            },
+        )
         .collect();
     let analyzed =
         dsa_service_analysis_api::portfolio_jobs::submit_screening_analysis(&state, requests)?;
@@ -899,6 +951,15 @@ pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
         .route("/api/v1/screening/status", get(status))
         .route("/api/v1/screening/strategies", get(strategies))
+        .route(
+            "/api/v1/screening/strategies/validate",
+            post(validate_strategies),
+        )
+        .route("/api/v1/screening/strategies/apply", post(apply_strategies))
+        .route(
+            "/api/v1/screening/strategies/{name}",
+            axum::routing::put(update_strategy),
+        )
         .route("/api/v1/screening/screen/check", post(check))
         .route("/api/v1/screening/screen", post(screen))
         .route("/api/v1/screening/screen/tasks", post(start_screen_task))
@@ -929,7 +990,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use dsa_plugin_host::PluginHost;
-    use dsa_service_api::{router_with, AuthState, DesktopProof};
+    use dsa_service_api::{AuthState, DesktopProof, router_with};
     use dsa_service_storage::Database;
     use dsa_ui_api::UiRegistry;
     use http_body_util::BodyExt;
@@ -956,7 +1017,12 @@ mod tests {
         Arc::new(state)
     }
 
-    async fn call(state: Arc<ApiState>, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    async fn call(
+        state: Arc<ApiState>,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut builder = Request::builder().method(method).uri(uri);
         let body = if let Some(body) = body {
             builder = builder.header("content-type", "application/json");
@@ -970,7 +1036,10 @@ mod tests {
             .unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     #[tokio::test]
@@ -1097,13 +1166,8 @@ mod tests {
         assert_eq!(task["status"], "completed");
         assert_eq!(task["result"]["picks"][0]["code"], "600001");
 
-        let (status, hotspots) = call(
-            state.clone(),
-            "GET",
-            "/api/v1/screening/hotspots",
-            None,
-        )
-        .await;
+        let (status, hotspots) =
+            call(state.clone(), "GET", "/api/v1/screening/hotspots", None).await;
         assert_eq!(status, StatusCode::OK, "{hotspots}");
         assert!(hotspots["hotspot_count"].as_u64().unwrap() >= 1);
 
@@ -1154,28 +1218,224 @@ mod tests {
             .unwrap();
         assert_eq!(analysis_rows, 0);
 
-        let (status, status_body) = call(
-            state.clone(),
-            "GET",
-            "/api/v1/screening/status",
-            None,
-        )
-        .await;
+        let (status, status_body) =
+            call(state.clone(), "GET", "/api/v1/screening/status", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(status_body["enabled"], true);
 
-        let (status, source_history) = call(
-            state,
-            "GET",
-            "/api/v1/screening/source-history",
-            None,
-        )
-        .await;
+        let (status, source_history) =
+            call(state, "GET", "/api/v1/screening/source-history", None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(source_history["runs_analyzed"].as_u64().unwrap() >= 1);
     }
 
     mod daily_tests;
+
+    fn custom_source(price_min: i64) -> String {
+        format!(
+            "name: custom_local\nversion: 999\nscreening:\n  enabled: true\n  market_scope: [cn]\n  hard_filters:\n    price_min: {price_min}\n"
+        )
+    }
+
+    // Catches catalog-only saves and execution continuing to use a stale registry.
+    #[tokio::test]
+    async fn custom_lifecycle_rebuilds_execution_and_keeps_old_run_snapshot() {
+        let state = state(true);
+        let (status, created) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/strategies/apply",
+            Some(json!({"sources": [custom_source(5)]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["strategies"][0]["version"], "1");
+        let request = json!({"strategy": "custom_local", "market": "cn",
+            "risk_enabled": false, "portfolio_diversity_enabled": false,
+            "rows": [{"code": "600001", "name": "Local", "price": 10}]});
+        let (status, first) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/screen",
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["picks"].as_array().unwrap().len(), 1);
+        assert_eq!(first["strategy_version"], "1");
+        assert_eq!(
+            first["strategy_definition"]["screening"]["hard_filters"]["price_min"],
+            5.0
+        );
+        assert_eq!(first["strategy_checksum"].as_str().unwrap().len(), 64);
+        let run_id = first["run_id"].as_str().unwrap();
+        let (_, before) = call(
+            state.clone(),
+            "GET",
+            &format!("/api/v1/screening/history/{run_id}"),
+            None,
+        )
+        .await;
+        let (status, updated) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/screening/strategies/custom_local",
+            Some(json!({"source": custom_source(20)})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["version"], "2");
+        let (status, second) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/screen",
+            Some(request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["strategy_version"], "2");
+        assert!(second["picks"].as_array().unwrap().is_empty());
+        assert_ne!(first["strategy_checksum"], second["strategy_checksum"]);
+        let (status, checked) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/screen/check",
+            Some(json!({"strategy": "custom_local", "snapshot": {"name": "Local", "price": 10}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{checked}");
+        assert_eq!(checked["passed"], false);
+        assert_eq!(checked["strategy_version"], "2");
+        let (_, after) = call(
+            state,
+            "GET",
+            &format!("/api/v1/screening/history/{run_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(after, before);
+        assert_eq!(after["result"]["strategy_version"], "1");
+        assert_eq!(
+            after["result"]["strategy_checksum"],
+            first["strategy_checksum"]
+        );
+    }
+
+    // Catches validation that mutates state or publishes the first valid batch entry.
+    #[tokio::test]
+    async fn custom_validation_and_invalid_batch_do_not_publish() {
+        let state = state(true);
+        let (status, validated) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/screening/strategies/validate",
+            Some(json!({"sources": [custom_source(5)]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{validated}");
+        let (_, catalog) = call(state.clone(), "GET", "/api/v1/screening/strategies", None).await;
+        assert_eq!(catalog["strategies"].as_array().unwrap().len(), 12);
+        let (status, invalid) = call(state.clone(), "POST", "/api/v1/screening/strategies/apply",
+            Some(json!({"sources": [custom_source(5), "name: broken\nscreening:\n  enabled: true\n  hard_filters: {price_min: 20, price_max: 5}"]}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        let (_, catalog) = call(state, "GET", "/api/v1/screening/strategies", None).await;
+        assert_eq!(catalog["strategies"].as_array().unwrap().len(), 12);
+    }
+
+    // Updates during an actual enrichment await must affect only the next run.
+    // A catalog re-resolution after await would reject the old run's candidate.
+    #[tokio::test]
+    async fn custom_run_pins_definition_across_daily_await_on_both_write_paths() {
+        struct UpdateDuringEnrichment {
+            service: ScreeningService,
+            replacement: String,
+        }
+        impl DailyFeatureProvider for UpdateDuringEnrichment {
+            fn enrich<'a>(
+                &'a self,
+                _market: &'a str,
+                codes: &'a [String],
+            ) -> screening_core::daily::DailyFeatureFuture<'a> {
+                Box::pin(async move {
+                    self.service
+                        .update_strategy("custom_local", &self.replacement)
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                    Ok(codes
+                        .iter()
+                        .map(|code| (code.clone(), json!({"signal_score": 60})))
+                        .collect())
+                })
+            }
+        }
+        for path in ["/api/v1/screening/screen", "/api/v1/screening/screen/tasks"] {
+            let state = state(true);
+            let original = custom_source(5) + "    signal_score_min: 50\n";
+            let replacement = custom_source(20) + "    signal_score_min: 90\n";
+            let service = state.extension::<ScreeningService>().unwrap();
+            service.apply_strategies(&[original]).unwrap();
+            state
+                .extensions
+                .insert(DailyEnrichment::new(Arc::new(UpdateDuringEnrichment {
+                    service: (*service).clone(),
+                    replacement,
+                })));
+            let (status, first) = call(state.clone(), "POST", path, Some(json!({
+                "strategy": "custom_local", "rows": [{"code": "600001", "name": "Local", "price": 10}]
+            }))).await;
+            assert!(status.is_success(), "{first}");
+            let id = first["run_id"].as_str().unwrap();
+            let (_, detail) = call(
+                state.clone(),
+                "GET",
+                &format!("/api/v1/screening/history/{id}"),
+                None,
+            )
+            .await;
+            assert_eq!(
+                detail["result"]["strategy_version"], "1",
+                "{path}: {detail}"
+            );
+            assert_eq!(detail["result"]["picks"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                detail["result"]["strategy_definition"]["screening"]["hard_filters"]["signal_score_min"],
+                50.0
+            );
+            assert_eq!(service.strategies()["custom_local"].version, "2");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_ids_cannot_collide_with_lifecycle_route_names() {
+        let state = state(true);
+        for name in ["validate", "apply"] {
+            let yaml = custom_source(5).replace("custom_local", name);
+            let (status, body) = call(
+                state.clone(),
+                "POST",
+                "/api/v1/screening/strategies/apply",
+                Some(json!({"sources": [yaml]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let (_, catalog) = call(state, "GET", "/api/v1/screening/strategies", None).await;
+        assert_eq!(catalog["strategies"].as_array().unwrap().len(), 12);
+    }
+
+    #[tokio::test]
+    async fn custom_mutations_require_enabled_service() {
+        for path in ["validate", "apply"] {
+            let (status, body) = call(
+                state(false),
+                "POST",
+                &format!("/api/v1/screening/strategies/{path}"),
+                Some(json!({"sources": [custom_source(5)]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        }
+    }
 
     #[tokio::test]
     async fn saved_views_roundtrip_and_validation() {
@@ -1220,7 +1480,11 @@ mod tests {
         assert_eq!(created["strategy"], "dual_low");
         assert_eq!(created["market"], "cn");
         assert_eq!(created["params"]["max_results"], 20);
-        assert!(created["created_at"].as_str().is_some_and(|value| !value.is_empty()));
+        assert!(
+            created["created_at"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
 
         let (status, listed) = call(state.clone(), "GET", "/api/v1/screening/views", None).await;
         assert_eq!(status, StatusCode::OK);

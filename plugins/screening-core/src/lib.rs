@@ -107,17 +107,140 @@ impl ScreeningService {
         Self { database }
     }
 
-    /// Built-in strategy catalog (12 data packages compiled into the crate).
+    /// Compatibility catalog accessor. Storage failures fail closed; execution and
+    /// API paths use `try_strategies` to surface the actual storage error.
     pub fn strategies(&self) -> BTreeMap<String, models::Strategy> {
-        load_builtin_strategies()
+        self.try_strategies().unwrap_or_default()
+    }
+
+    /// Rebuild the complete execution registry from one committed SQLite snapshot.
+    /// There is no second in-memory cache that can lag behind revision commits,
+    /// including across independently constructed services or process restarts.
+    pub fn try_strategies(&self) -> Result<BTreeMap<String, Strategy>> {
+        let connection = self.database.connection().map_err(storage_error)?;
+        let mut registry = read_strategy_registry(&connection)?;
+        registry.retain(|_, strategy| strategy.screening.enabled);
+        Ok(registry)
     }
 
     pub fn strategy_infos(&self) -> Vec<StrategyInfo> {
         list_strategies(&self.strategies())
     }
 
+    /// Validate a full candidate registry without publishing or consuming revisions.
+    pub fn validate_strategies(&self, sources: &[String]) -> Result<Vec<Strategy>> {
+        self.stage_strategies(sources, None, false)
+    }
+
+    /// Atomic upsert batch. Every source and the existing registry must validate
+    /// before any revision is inserted; COMMIT is the single publication point.
+    pub fn apply_strategies(&self, sources: &[String]) -> Result<Vec<Strategy>> {
+        self.stage_strategies(sources, None, true)
+    }
+
+    /// Update an existing custom ID; renames and built-in overrides are forbidden.
+    pub fn update_strategy(&self, name: &str, source: &str) -> Result<Strategy> {
+        let mut staged = self.stage_strategies(&[source.to_owned()], Some(name), true)?;
+        Ok(staged.remove(0))
+    }
+
+    fn stage_strategies(
+        &self,
+        sources: &[String],
+        update: Option<&str>,
+        apply: bool,
+    ) -> Result<Vec<Strategy>> {
+        use crate::strategy::{BUILTIN_STRATEGY_SOURCES, load_custom_strategy_from_str};
+        if sources.is_empty() {
+            return Err(ScreeningError::Validation(
+                "sources must not be empty".into(),
+            ));
+        }
+        let mut parsed = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
+        for source in sources {
+            let strategy =
+                load_custom_strategy_from_str(source).map_err(ScreeningError::Validation)?;
+            if BUILTIN_STRATEGY_SOURCES
+                .iter()
+                .any(|(name, _)| *name == strategy.name)
+            {
+                return Err(ScreeningError::Conflict(
+                    "built-in strategies cannot be overridden".into(),
+                ));
+            }
+            if !names.insert(strategy.name.clone()) {
+                return Err(ScreeningError::Validation(
+                    "duplicate strategy name in batch".into(),
+                ));
+            }
+            if update.is_some_and(|name| name != strategy.name) {
+                return Err(ScreeningError::Validation(
+                    "strategy name must match update path".into(),
+                ));
+            }
+            parsed.push(strategy);
+        }
+        let mut connection = self.database.connection().map_err(storage_error)?;
+        // Serialize revision allocation and commit even across separate SQLite handles.
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let mut candidate = read_strategy_registry(&transaction)?;
+        if let Some(name) = update {
+            if !candidate.contains_key(name) {
+                return Err(ScreeningError::NotFound(format!(
+                    "custom strategy not found: {name}"
+                )));
+            }
+        }
+        let mut changed = Vec::new();
+        for (index, strategy) in parsed.iter_mut().enumerate() {
+            let previous = candidate.get(&strategy.name);
+            if let Some(previous) = previous.filter(|old| old.checksum == strategy.checksum) {
+                *strategy = previous.clone();
+            } else {
+                let previous_version = previous
+                    .map(|old| old.version.parse::<i64>())
+                    .transpose()
+                    .map_err(storage_error)?
+                    .unwrap_or(0);
+                let next = previous_version
+                    .checked_add(1)
+                    .ok_or_else(|| ScreeningError::Storage("strategy revision overflow".into()))?;
+                strategy.version = next.to_string();
+                changed.push(index);
+            }
+            candidate.insert(strategy.name.clone(), strategy.clone());
+        }
+        // `candidate` is now a fully validated registry, including disabled custom
+        // definitions. Dry-run drops the transaction without schema or data writes.
+        if apply {
+            transaction
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS screening_strategy_revisions (
+                    name TEXT NOT NULL,
+                    version INTEGER NOT NULL CHECK(version > 0),
+                    source TEXT NOT NULL,
+                    checksum TEXT NOT NULL,
+                    PRIMARY KEY(name, version)
+                );",
+                )
+                .map_err(storage_error)?;
+            for index in changed {
+                let strategy = &parsed[index];
+                transaction.execute(
+                    "INSERT INTO screening_strategy_revisions (name, version, source, checksum) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![strategy.name, strategy.version.parse::<i64>().map_err(storage_error)?, sources[index], strategy.checksum],
+                ).map_err(storage_error)?;
+            }
+            transaction.commit().map_err(storage_error)?;
+        }
+        Ok(parsed)
+    }
+
     pub(crate) fn resolve_strategy(&self, request: &ScreenRequest) -> Result<(Strategy, String)> {
-        let strategies = self.strategies();
+        let strategies = self.try_strategies()?;
         let strategy = strategies.get(&request.strategy).ok_or_else(|| {
             ScreeningError::NotFound(format!("strategy not found: {}", request.strategy))
         })?;
@@ -145,6 +268,16 @@ impl ScreeningService {
     /// rows. No market data is fetched; absent required daily features fail closed.
     pub fn screen(&self, request: &ScreenRequest) -> Result<ScreenResult> {
         let (strategy, market) = self.resolve_strategy(request)?;
+        self.screen_resolved(request, &strategy, market)
+    }
+
+    /// Evaluate the already-resolved immutable definition, including after await.
+    pub(crate) fn screen_resolved(
+        &self,
+        request: &ScreenRequest,
+        strategy: &Strategy,
+        market: String,
+    ) -> Result<ScreenResult> {
         let screening = &strategy.screening;
         let effective_filters = filters_for_market(&screening.hard_filters, &market);
         // This is the final eligibility gate, including for caller-supplied daily
@@ -162,6 +295,8 @@ impl ScreeningService {
                 strategy: strategy.name.clone(),
                 market: market.clone(),
                 strategy_version: strategy.version.clone(),
+                strategy_checksum: strategy.checksum.clone(),
+                strategy_definition: Some(strategy.clone()),
                 strategy_category: strategy.category.clone(),
                 analysis_skills: strategy.analysis_skills.clone(),
                 effective_factor_weights: normalized_factor_weights(screening),
@@ -253,6 +388,8 @@ impl ScreeningService {
             strategy: strategy.name.clone(),
             market,
             strategy_version: strategy.version.clone(),
+            strategy_checksum: strategy.checksum.clone(),
+            strategy_definition: Some(strategy.clone()),
             strategy_category: strategy.category.clone(),
             analysis_skills: strategy.analysis_skills.clone(),
             effective_factor_weights: weights,
@@ -278,15 +415,62 @@ impl ScreeningService {
     }
 }
 
+fn storage_error(error: impl std::fmt::Display) -> ScreeningError {
+    ScreeningError::Storage(error.to_string())
+}
+
+/// Read and strictly rebuild ALL latest definitions, not just enabled entries.
+/// One SELECT pins the same committed generation for the whole registry.
+fn read_strategy_registry(connection: &rusqlite::Connection) -> Result<BTreeMap<String, Strategy>> {
+    let mut registry = load_builtin_strategies();
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'screening_strategy_revisions')",
+        [], |row| row.get(0),
+    ).map_err(storage_error)?;
+    if !exists {
+        return Ok(registry);
+    }
+    let mut statement = connection.prepare(
+        "SELECT r.name, r.version, r.source, r.checksum FROM screening_strategy_revisions r
+         WHERE r.version = (SELECT MAX(v.version) FROM screening_strategy_revisions v WHERE v.name = r.name)
+         ORDER BY r.name"
+    ).map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(storage_error)?;
+    for row in rows {
+        let (name, version, source, checksum) = row.map_err(storage_error)?;
+        let mut strategy =
+            strategy::load_custom_strategy_from_str(&source).map_err(storage_error)?;
+        if strategy.name != name
+            || strategy.checksum != checksum
+            || version < 1
+            || strategy::BUILTIN_STRATEGY_SOURCES
+                .iter()
+                .any(|(builtin, _)| *builtin == name)
+        {
+            return Err(ScreeningError::Storage(format!(
+                "invalid persisted strategy revision: {name}"
+            )));
+        }
+        strategy.version = version.to_string();
+        registry.insert(name, strategy);
+    }
+    Ok(registry)
+}
+
 fn risk_max_penalty() -> f64 {
     15.0
 }
 
-fn pick_from_row(
-    row: &Value,
-    scored: &scorer::ScoredRow,
-    rank: usize,
-) -> Pick {
+fn pick_from_row(row: &Value, scored: &scorer::ScoredRow, rank: usize) -> Pick {
     let object: &Map<String, Value> = match row.as_object() {
         Some(map) => map,
         None => return Pick::default(),
@@ -461,7 +645,11 @@ pub fn get_run(service: &ScreeningService, run_id: &str) -> Result<Option<Stored
         })
         .map_err(|error| ScreeningError::Storage(error.to_string()))?;
     match rows.next() {
-        Some(row) => Ok(Some(row.map_err(|error| ScreeningError::Storage(error.to_string()))?)),
+        Some(row) => {
+            Ok(Some(row.map_err(|error| {
+                ScreeningError::Storage(error.to_string())
+            })?))
+        }
         None => Ok(None),
     }
 }
@@ -498,7 +686,9 @@ fn validate_saved_view(input: &SavedViewInput) -> Result<(String, Option<String>
         _ => false,
     };
     if params_empty {
-        return Err(ScreeningError::Validation("params must not be empty".into()));
+        return Err(ScreeningError::Validation(
+            "params must not be empty".into(),
+        ));
     }
     let strategy = input
         .strategy
@@ -566,9 +756,7 @@ pub fn create_saved_view(service: &ScreeningService, input: SavedViewInput) -> R
         .optional()
         .map_err(|error| ScreeningError::Storage(error.to_string()))?;
     if existing.is_some() {
-        return Err(ScreeningError::Conflict(format!(
-            "已存在同名视图：{name}"
-        )));
+        return Err(ScreeningError::Conflict(format!("已存在同名视图：{name}")));
     }
     connection
         .execute(
@@ -655,6 +843,30 @@ mod saved_view_tests {
     }
 
     #[test]
+    fn runs_persist_the_executed_definition_not_only_its_version() {
+        let service = service();
+        let result = service
+            .screen(&ScreenRequest {
+                strategy: "dual_low".into(),
+                market: "cn".into(),
+                max_output: None,
+                rows: vec![],
+                selection_seed: String::new(),
+                post_analyzers: vec![],
+                risk_enabled: false,
+                portfolio_diversity_enabled: false,
+            })
+            .unwrap();
+        let id = persist_run(&service, &result).unwrap();
+        let stored = serde_json::to_value(get_run(&service, &id).unwrap().unwrap()).unwrap();
+        assert_eq!(stored["result"]["strategy_definition"]["name"], "dual_low");
+        assert_eq!(
+            stored["result"]["strategy_checksum"].as_str().map(str::len),
+            Some(64)
+        );
+    }
+
+    #[test]
     fn saved_views_crud_and_validation() {
         let service = service();
         assert!(list_saved_views(&service).unwrap().is_empty());
@@ -708,7 +920,9 @@ mod saved_view_tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(duplicate, ScreeningError::Conflict(ref message) if message.contains("已存在同名视图")));
+        assert!(
+            matches!(duplicate, ScreeningError::Conflict(ref message) if message.contains("已存在同名视图"))
+        );
         assert_eq!(list_saved_views(&service).unwrap().len(), 1);
         assert!(delete_saved_view(&service, view.id).unwrap());
         assert!(!delete_saved_view(&service, view.id).unwrap());
