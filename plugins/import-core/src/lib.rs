@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use dsa_plugin_api::{Plugin, PluginContext, PluginManifest, Result as PluginResult};
 use dsa_service_config::{common_schema, load_system_config, save_system_config};
 use dsa_service_storage::{Database, StorageError};
@@ -149,6 +149,8 @@ struct TablePlan {
 #[derive(Debug, Clone)]
 struct MergePlan {
     tables: Vec<TablePlan>,
+    /// Stable topological order of insert rows as (table index, row index).
+    insert_order: Vec<(usize, usize)>,
 }
 
 /// Why a source row cannot be merged without risking a wrong identity link.
@@ -1438,27 +1440,27 @@ fn numeric_affinity_value(value: SqlValue, prefer_real: bool) -> SqlValue {
     }
 }
 
-fn real_as_sqlite_text(number: f64) -> String {
-    let mut text = format!("{number}");
-    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
-        text.push_str(".0");
-    }
-    text
-}
-
-fn apply_column_affinity(value: SqlValue, affinity: ColumnAffinity) -> SqlValue {
-    match affinity {
+fn apply_column_affinity(
+    conn: &Connection,
+    value: SqlValue,
+    affinity: ColumnAffinity,
+) -> rusqlite::Result<SqlValue> {
+    Ok(match affinity {
         ColumnAffinity::Integer | ColumnAffinity::Numeric => {
             numeric_affinity_value(value, false)
         }
         ColumnAffinity::Real => numeric_affinity_value(value, true),
         ColumnAffinity::Text => match value {
             SqlValue::Integer(number) => SqlValue::Text(number.to_string()),
-            SqlValue::Real(number) => SqlValue::Text(real_as_sqlite_text(number)),
+            // Use the same SQLite conversion as insertion into the TEXT column,
+            // including scientific notation and SQLite's precision rules.
+            SqlValue::Real(number) => {
+                conn.query_row("SELECT CAST(?1 AS TEXT)", [number], |row| row.get(0))?
+            }
             other => other,
         },
         ColumnAffinity::Blob => value,
-    }
+    })
 }
 
 /// Recognizes the simple `WHERE col IS NOT NULL` predicates used by partial
@@ -1550,7 +1552,7 @@ fn load_target_table_meta(
             None => SqlValue::Null,
         };
         let affinity = affinities.get(column).copied().unwrap_or(ColumnAffinity::Blob);
-        defaults.insert(column.clone(), apply_column_affinity(raw, affinity));
+        defaults.insert(column.clone(), apply_column_affinity(conn, raw, affinity)?);
     }
     let mut unique_keys = Vec::new();
 
@@ -1643,7 +1645,11 @@ fn differing_identity_fields(
         .collect()
 }
 
-fn effective_row(meta: &TargetTableMeta, source: &SqlRow) -> SqlRow {
+fn effective_row(
+    conn: &Connection,
+    meta: &TargetTableMeta,
+    source: &SqlRow,
+) -> rusqlite::Result<SqlRow> {
     let mut effective = meta.defaults.clone();
     for (column, value) in source {
         let affinity = meta
@@ -1653,10 +1659,10 @@ fn effective_row(meta: &TargetTableMeta, source: &SqlRow) -> SqlRow {
             .unwrap_or(ColumnAffinity::Blob);
         effective.insert(
             column.clone(),
-            apply_column_affinity(value.clone(), affinity),
+            apply_column_affinity(conn, value.clone(), affinity)?,
         );
     }
-    effective
+    Ok(effective)
 }
 
 fn key_token(values: &[SqlValue]) -> String {
@@ -1895,9 +1901,212 @@ fn validate_references(
     Ok(conflicts)
 }
 
+/// Original databases store messages without a session table. Derive only
+/// missing parents, preserving IDs and using stable message timestamps rather
+/// than the import clock. Explicit source parents still undergo full identity
+/// checks; inferred parents are subject to exactly the same checks.
+fn missing_legacy_sessions(
+    source: &Connection,
+    source_tables: &BTreeSet<String>,
+    target: &Connection,
+) -> Result<Vec<SqlRow>> {
+    let parent_meta = load_target_table_meta(target, "conversation_sessions")?;
+    let mut parent_ids = Vec::new();
+    if source_tables.contains("conversation_sessions") {
+        if !table_columns(source, "conversation_sessions")?.contains(&"id".into()) {
+            return Err(ImportError::Validation(vec![
+                "conversation_sessions.id column is required".into(),
+            ]));
+        }
+        for row in load_source_rows(source, "conversation_sessions", &["id".into()])? {
+            let effective = effective_row(target, &parent_meta, &row)?;
+            let Some(SqlValue::Text(id)) = effective.get("id") else {
+                return Err(ImportError::Validation(vec![
+                    "conversation_sessions.id must be non-empty text after target affinity".into(),
+                ]));
+            };
+            if id.trim().is_empty() {
+                return Err(ImportError::Validation(vec![
+                    "conversation_sessions.id must be non-empty text after target affinity".into(),
+                ]));
+            }
+            parent_ids.push(SqlValue::Text(id.clone()));
+        }
+    }
+    if !source_tables.contains("conversation_messages") {
+        return Ok(Vec::new());
+    }
+    let message_columns = table_columns(source, "conversation_messages")?;
+    if !message_columns.contains(&"session_id".into()) {
+        return Err(ImportError::Validation(vec![
+            "conversation_messages.session_id column is required".into(),
+        ]));
+    }
+    // Select only real columns: SQLite can interpret an absent quoted name as
+    // a string literal. Timestamps are required only when deriving a parent.
+    let selected_columns = ["session_id", "created_at"]
+        .into_iter()
+        .filter(|column| message_columns.iter().any(|name| name == column))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let messages = load_source_rows(source, "conversation_messages", &selected_columns)?;
+    let message_meta = load_target_table_meta(target, "conversation_messages")?;
+    // Compare instants, retaining the exact source spelling. Equal instants
+    // use lexical spelling as a deterministic, source-order-independent tie.
+    // Legacy SQLite naive timestamps are interpreted as UTC.
+    type TimestampBound = (DateTime<Utc>, String);
+    let mut bounds: BTreeMap<String, (TimestampBound, TimestampBound)> = BTreeMap::new();
+    for message in messages {
+        let message = effective_row(target, &message_meta, &message)?;
+        let Some(SqlValue::Text(id)) = message.get("session_id") else {
+            return Err(ImportError::Validation(vec![
+                "conversation_messages.session_id must be non-empty text".into(),
+            ]));
+        };
+        if id.trim().is_empty() {
+            return Err(ImportError::Validation(vec![
+                "conversation_messages.session_id must be non-empty text".into(),
+            ]));
+        }
+        if parent_ids.contains(&SqlValue::Text(id.clone())) {
+            continue;
+        }
+        if !message_columns.contains(&"created_at".into()) {
+            return Err(ImportError::Validation(vec![
+                "conversation_messages.created_at column is required to derive a session".into(),
+            ]));
+        }
+        let Some(SqlValue::Text(stamp)) = message.get("created_at") else {
+            return Err(ImportError::Validation(vec![
+                "conversation_messages.created_at is required to derive a session".into(),
+            ]));
+        };
+        let instant = DateTime::parse_from_rfc3339(stamp)
+            .map(|value| value.with_timezone(&Utc))
+            .or_else(|_| {
+                NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.f")
+                    .or_else(|_| NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S%.f"))
+                    .map(|value| value.and_utc())
+            })
+            .map_err(|_| ImportError::Validation(vec![
+                "conversation_messages.created_at must be RFC3339 or a SQLite UTC timestamp to derive a session".into(),
+            ]))?;
+        let bound = (instant, stamp.clone());
+        bounds
+            .entry(id.clone())
+            .and_modify(|(first, last)| {
+                *first = first.clone().min(bound.clone());
+                *last = last.clone().max(bound.clone());
+            })
+            .or_insert_with(|| (bound.clone(), bound));
+    }
+    Ok(bounds
+        .into_iter()
+        .map(|(id, ((_, first), (_, last)))| {
+            BTreeMap::from([
+                ("id".into(), SqlValue::Text(id)),
+                ("title".into(), SqlValue::Null),
+                ("kind".into(), SqlValue::Text("agent".into())),
+                ("created_at".into(), SqlValue::Text(first)),
+                ("updated_at".into(), SqlValue::Text(last)),
+            ])
+        })
+        .collect())
+}
+
+/// Called only after reference identity validation: non-insert parents have
+/// already been proven to exist under the same key in the target. Only actual
+/// references to pending inserts create edges, including within a single table.
+/// Never disable FK enforcement; cycles are rejected before backup or writes.
+fn order_insert_rows(target: &Connection, plans: &[TablePlan]) -> Result<Vec<(usize, usize)>> {
+    let mut nodes = Vec::new();
+    let mut node_indices = BTreeMap::new();
+    let mut table_indices = BTreeMap::new();
+    for (table_index, plan) in plans.iter().enumerate() {
+        table_indices.insert(plan.table.as_str(), table_index);
+        for (row_index, row) in plan.rows.iter().enumerate() {
+            if row.action == RowAction::Insert {
+                node_indices.insert((table_index, row_index), nodes.len());
+                nodes.push((table_index, row_index));
+            }
+        }
+    }
+    let mut incoming = vec![0usize; nodes.len()];
+    let mut children = vec![Vec::new(); nodes.len()];
+    for (table_index, plan) in plans.iter().enumerate() {
+        let foreign_keys = load_foreign_keys(target, &plan.table, &plan.meta.columns)?;
+        for (row_index, row) in plan.rows.iter().enumerate() {
+            let Some(&child) = node_indices.get(&(table_index, row_index)) else {
+                continue;
+            };
+            for key in &foreign_keys {
+                let Some(values) = row_key_values(&key.columns, &row.effective_values) else {
+                    // Any NULL component satisfies a SQLite FK without a parent.
+                    continue;
+                };
+                let parent_table = table_indices[key.parent_table.as_str()];
+                let parent_plan = &plans[parent_table];
+                let parent_row = parent_plan
+                    .rows
+                    .iter()
+                    .position(|parent| {
+                        key.parent_columns
+                            .iter()
+                            .zip(&values)
+                            .all(|(column, value)| {
+                                parent.effective_values.get(column) == Some(value)
+                            })
+                    })
+                    .expect("reference validation proved a matching source parent");
+                if let Some(&parent) = node_indices.get(&(parent_table, parent_row)) {
+                    // An immediate SQLite FK can reference the row being
+                    // inserted: it exists when this statement completes.
+                    if parent != child {
+                        incoming[child] += 1;
+                        children[parent].push(child);
+                    }
+                }
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(index, count)| (*count == 0).then_some(index))
+        .collect();
+    let mut ordered = Vec::with_capacity(nodes.len());
+    while let Some(index) = ready.pop_first() {
+        ordered.push(nodes[index]);
+        for &child in &children[index] {
+            incoming[child] -= 1;
+            if incoming[child] == 0 {
+                ready.insert(child);
+            }
+        }
+    }
+    if ordered.len() != nodes.len() {
+        let blocked: BTreeSet<&str> = incoming
+            .iter()
+            .enumerate()
+            .filter_map(|(index, count)| {
+                (*count > 0).then_some(plans[nodes[index].0].table.as_str())
+            })
+            .collect();
+        return Err(ImportError::Validation(vec![format!(
+            "cyclic database import dependencies: {}",
+            blocked.into_iter().collect::<Vec<_>>().join(", ")
+        )]));
+    }
+    Ok(ordered)
+}
+
 fn build_merge_plan(source_path: &Path, target: &Connection) -> Result<MergePlan> {
     let source = open_readonly(source_path)?;
-    let source_tables = list_tables(&source)?;
+    let mut source_tables: BTreeSet<String> = list_tables(&source)?.into_iter().collect();
+    let synthetic_sessions = missing_legacy_sessions(&source, &source_tables, target)?;
+    if !synthetic_sessions.is_empty() {
+        source_tables.insert("conversation_sessions".into());
+    }
     let mut tables = Vec::new();
     let mut conflicts = Vec::new();
 
@@ -1911,23 +2120,38 @@ fn build_merge_plan(source_path: &Path, target: &Connection) -> Result<MergePlan
         }
         let target_set: BTreeSet<&str> = target_columns.iter().map(String::as_str).collect();
         let source_columns = table_columns(&source, &table)?;
-        let columns: Vec<String> = source_columns
+        let mut columns: Vec<String> = source_columns
             .into_iter()
             .filter(|column| target_set.contains(column.as_str()))
             .collect();
+        let mut source_rows = if columns.is_empty() {
+            Vec::new()
+        } else {
+            load_source_rows(&source, &table, &columns)?
+        };
+        let meta = load_target_table_meta(target, &table)?;
+        if table == "conversation_sessions" && !synthetic_sessions.is_empty() {
+            for column in synthetic_sessions[0].keys() {
+                if !columns.contains(column) {
+                    columns.push(column.clone());
+                    for row in &mut source_rows {
+                        row.insert(column.clone(), meta.defaults[column].clone());
+                    }
+                }
+            }
+            source_rows.extend(synthetic_sessions.iter().cloned());
+        }
         if columns.is_empty() {
             continue;
         }
-        let meta = load_target_table_meta(target, &table)?;
         let identity_columns = identity_columns(&table, &meta.columns, &meta);
-        let source_rows = load_source_rows(&source, &table, &columns)?;
         let mut rows: Vec<PlannedRow> = Vec::with_capacity(source_rows.len());
         let mut planned_by_primary_key: BTreeMap<String, usize> = BTreeMap::new();
         let mut planned_by_unique_key: Vec<BTreeMap<String, usize>> =
             vec![BTreeMap::new(); meta.unique_keys.len()];
 
         for raw_row in source_rows {
-            let effective = effective_row(&meta, &raw_row);
+            let effective = effective_row(target, &meta, &raw_row)?;
             let pk_values = row_key_values(&meta.primary_key, &effective);
             let mut action = RowAction::Insert;
             let mut matched_same_primary_key = false;
@@ -2089,7 +2313,11 @@ fn build_merge_plan(source_path: &Path, target: &Connection) -> Result<MergePlan
     if !conflicts.is_empty() {
         return Err(ImportError::IdentityConflict(conflicts));
     }
-    Ok(MergePlan { tables })
+    let insert_order = order_insert_rows(target, &tables)?;
+    Ok(MergePlan {
+        tables,
+        insert_order,
+    })
 }
 
 fn merge_database(source_path: &Path, target: &Database) -> Result<BTreeMap<String, usize>> {
@@ -2100,7 +2328,8 @@ fn merge_database(source_path: &Path, target: &Database) -> Result<BTreeMap<Stri
     // check-then-write race and guarantees rollback on any conflict.
     let plan = build_merge_plan(source_path, &tx)?;
     let mut counts = BTreeMap::new();
-    for table in plan.tables {
+    let mut inserts = Vec::with_capacity(plan.tables.len());
+    for table in &plan.tables {
         let quoted_cols = table
             .columns
             .iter()
@@ -2112,32 +2341,31 @@ fn merge_database(source_path: &Path, target: &Database) -> Result<BTreeMap<Stri
             "INSERT INTO {} ({quoted_cols}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
             quote_ident(&table.table)
         );
-        let mut insert = tx.prepare(&insert_sql)?;
-        let mut inserted = 0usize;
-        for row in &table.rows {
-            if row.action != RowAction::Insert {
-                continue;
-            }
-            let values: Vec<SqlValue> = table
-                .columns
-                .iter()
-                .map(|column| row.values.get(column).cloned().unwrap_or(SqlValue::Null))
-                .collect();
-            let changed = insert.execute(rusqlite::params_from_iter(values))?;
-            if changed == 0 {
-                return Err(ImportError::IdentityConflict(vec![IdentityConflict {
-                    table: table.table.clone(),
-                    key: planned_row_key(&table.meta, row),
-                    kind: IdentityConflictKind::UnexpectedConstraintConflict,
-                    fields: Vec::new(),
-                    referenced_table: None,
-                    referenced_key: None,
-                }]));
-            }
-            inserted += changed;
-        }
-        counts.insert(table.table, inserted);
+        inserts.push(tx.prepare(&insert_sql)?);
+        counts.insert(table.table.clone(), 0usize);
     }
+    for (table_index, row_index) in plan.insert_order {
+        let table = &plan.tables[table_index];
+        let row = &table.rows[row_index];
+        let values: Vec<SqlValue> = table
+            .columns
+            .iter()
+            .map(|column| row.values.get(column).cloned().unwrap_or(SqlValue::Null))
+            .collect();
+        let changed = inserts[table_index].execute(rusqlite::params_from_iter(values))?;
+        if changed == 0 {
+            return Err(ImportError::IdentityConflict(vec![IdentityConflict {
+                table: table.table.clone(),
+                key: planned_row_key(&table.meta, row),
+                kind: IdentityConflictKind::UnexpectedConstraintConflict,
+                fields: Vec::new(),
+                referenced_table: None,
+                referenced_key: None,
+            }]));
+        }
+        *counts.get_mut(&table.table).unwrap() += changed;
+    }
+    drop(inserts);
     tx.commit()?;
     Ok(counts)
 }
@@ -2503,6 +2731,990 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = current_db(&dir.path().join("current.db"));
         (dir, db)
+    }
+
+    // Removing session-parent synthesis must break the two legacy-chat cases;
+    // removing dependency ordering must break the intelligence import case.
+    fn database_source(sql: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("stock_analysis.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stock_daily(id INTEGER PRIMARY KEY, code TEXT NOT NULL, date TEXT NOT NULL, close REAL);",
+        ).unwrap();
+        conn.execute_batch(sql).unwrap();
+        dir
+    }
+
+    const LEGACY_MESSAGES: &str = "
+        CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, created_at TEXT);
+        INSERT INTO conversation_messages VALUES(1,'legacy-session','user','first','2026-12-27 12:00:00');
+        INSERT INTO conversation_messages VALUES(2,'legacy-session','assistant','second','2026-12-27 12:01:00');";
+
+    const SESSION_SCHEMA: &str = "CREATE TABLE conversation_sessions(
+        id TEXT PRIMARY KEY, title TEXT, kind TEXT NOT NULL DEFAULT 'agent', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);";
+
+    const INTELLIGENCE_ROWS: &str = "
+        CREATE TABLE intelligence_items(id INTEGER PRIMARY KEY, source_id INTEGER, title TEXT, url TEXT);
+        INSERT INTO intelligence_items VALUES(2,1,'synthetic-item','https://example.invalid/item');
+        CREATE TABLE intelligence_sources(id INTEGER PRIMARY KEY, name TEXT, url TEXT);
+        INSERT INTO intelligence_sources VALUES(1,'synthetic-source','https://example.invalid/source');";
+
+    fn database_apply(db: &Database, source: &Path) -> ApplyResult {
+        apply(db, source, Some(&[KIND_DATABASE.into()]), true).unwrap()
+    }
+
+    fn table_count(db: &Database, table: &str) -> i64 {
+        db.connection()
+            .unwrap()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {}", quote_ident(table)),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn assert_foreign_keys_valid(db: &Database) {
+        let conn = db.connection().unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(!conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+
+    fn assert_legacy_messages_imported(source: &Path) {
+        let (_db_dir, db) = current_db_in_temp();
+        let before = fs::read(source.join("stock_analysis.db")).unwrap();
+        let first = database_apply(&db, source).imported.database.unwrap();
+        assert_eq!(first.tables["conversation_sessions"], 1);
+        assert_eq!(first.tables["conversation_messages"], 2);
+        let conn = db.connection().unwrap();
+        let parent: (String, Option<String>, String, String, String) = conn
+            .query_row(
+                "SELECT id,title,kind,created_at,updated_at FROM conversation_sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            parent,
+            (
+                "legacy-session".into(),
+                None,
+                "agent".into(),
+                "2026-12-27 12:00:00".into(),
+                "2026-12-27 12:01:00".into()
+            )
+        );
+        let messages: Vec<(i64, String, String, String)> = conn.prepare(
+            "SELECT m.id,m.session_id,m.role,m.content FROM conversation_messages m JOIN conversation_sessions s ON s.id=m.session_id ORDER BY m.id",
+        ).unwrap().query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            messages,
+            vec![
+                (1, "legacy-session".into(), "user".into(), "first".into()),
+                (
+                    2,
+                    "legacy-session".into(),
+                    "assistant".into(),
+                    "second".into()
+                )
+            ]
+        );
+        drop(conn);
+        assert_eq!(
+            database_apply(&db, source)
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_eq!(table_count(&db, "conversation_sessions"), 1);
+        assert_foreign_keys_valid(&db);
+        assert_eq!(fs::read(source.join("stock_analysis.db")).unwrap(), before);
+    }
+
+    #[test]
+    fn legacy_chat_without_parent_table_imports_and_reimports() {
+        let source = database_source(LEGACY_MESSAGES);
+        assert_legacy_messages_imported(source.path());
+    }
+
+    #[test]
+    fn legacy_chat_with_empty_parent_table_imports_and_reimports() {
+        let source = database_source(&format!("{SESSION_SCHEMA}{LEGACY_MESSAGES}"));
+        assert_legacy_messages_imported(source.path());
+    }
+
+    #[test]
+    fn legacy_intelligence_imports_parent_before_alphabetic_child_and_reimports() {
+        let source = database_source(INTELLIGENCE_ROWS);
+        let (_db_dir, db) = current_db_in_temp();
+        let first = database_apply(&db, source.path())
+            .imported
+            .database
+            .unwrap();
+        assert_eq!(first.tables["intelligence_sources"], 1);
+        assert_eq!(first.tables["intelligence_items"], 1);
+        let linked: (i64, String) = db.connection().unwrap().query_row(
+            "SELECT i.source_id,s.name FROM intelligence_items i JOIN intelligence_sources s ON s.id=i.source_id", [],
+            |r| Ok((r.get(0)?,r.get(1)?)),
+        ).unwrap();
+        assert_eq!(linked, (1, "synthetic-source".into()));
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_foreign_keys_valid(&db);
+    }
+
+    #[test]
+    fn legacy_chat_preserves_explicit_parents_and_derives_only_missing_rows() {
+        let source = database_source(&format!("{SESSION_SCHEMA}{LEGACY_MESSAGES}
+            INSERT INTO conversation_sessions VALUES('legacy-session','explicit title','research','original-created','original-updated');
+            INSERT INTO conversation_messages VALUES(3,'another-session','user','other','2026-12-28 12:00:00');"));
+        let (_db_dir, db) = current_db_in_temp();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            5
+        );
+        let explicit: (String, String, String, String) = db.connection().unwrap().query_row(
+            "SELECT title,kind,created_at,updated_at FROM conversation_sessions WHERE id='legacy-session'", [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).unwrap();
+        assert_eq!(
+            explicit,
+            (
+                "explicit title".into(),
+                "research".into(),
+                "original-created".into(),
+                "original-updated".into()
+            )
+        );
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_foreign_keys_valid(&db);
+    }
+
+    #[test]
+    fn legacy_chat_rejects_inferred_parent_collision_before_side_effects() {
+        let source = database_source(LEGACY_MESSAGES);
+        let (db_dir, db) = current_db_in_temp();
+        db.connection().unwrap().execute_batch(
+            "INSERT INTO conversation_sessions VALUES('legacy-session','unrelated target','agent','other-time','other-time');",
+        ).unwrap();
+        let err = apply(&db, source.path(), Some(&[KIND_DATABASE.into()]), true).unwrap_err();
+        let ImportError::IdentityConflict(conflicts) = err else {
+            panic!("expected identity conflict: {err:?}");
+        };
+        assert!(conflicts.iter().any(|c| c.table == "conversation_sessions"
+            && c.kind == IdentityConflictKind::SamePrimaryKeyDifferentIdentity));
+        assert_eq!(table_count(&db, "conversation_sessions"), 1);
+        assert_eq!(table_count(&db, "conversation_messages"), 0);
+        assert_no_import_side_effects(&db, db_dir.path());
+        assert_foreign_keys_valid(&db);
+    }
+
+    #[test]
+    fn legacy_chat_rejects_malformed_parent_keys_and_missing_timestamps() {
+        for values in [
+            "NULL,'2026-12-27'",
+            "'','2026-12-27'",
+            "'  ','2026-12-27'",
+            "X'313233','2026-12-27 12:00:00'",
+            "'valid',NULL",
+            "'valid',''",
+        ] {
+            let source = database_source(&format!("
+                CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, created_at TEXT);
+                INSERT INTO conversation_messages(id,session_id,role,content,created_at)
+                    SELECT 1,session_id,'user','synthetic',created_at FROM (SELECT {} AS session_id, {} AS created_at);",
+                values.split_once(',').unwrap().0, values.split_once(',').unwrap().1));
+            let (db_dir, db) = current_db_in_temp();
+            let err = apply(&db, source.path(), Some(&[KIND_DATABASE.into()]), true).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ImportError::Validation(_) | ImportError::IdentityConflict(_)
+                ),
+                "{values}: {err:?}"
+            );
+            assert_eq!(table_count(&db, "conversation_sessions"), 0);
+            assert_eq!(table_count(&db, "conversation_messages"), 0);
+            assert_no_import_side_effects(&db, db_dir.path());
+        }
+    }
+
+    #[test]
+    fn legacy_intelligence_rejects_missing_parent_instead_of_attaching_to_target_id() {
+        let source = database_source("
+            CREATE TABLE intelligence_items(id INTEGER PRIMARY KEY, source_id INTEGER, title TEXT, url TEXT);
+            INSERT INTO intelligence_items VALUES(2,1,'synthetic-item','https://example.invalid/item');");
+        let (db_dir, db) = current_db_in_temp();
+        db.connection().unwrap().execute_batch(
+            "INSERT INTO intelligence_sources(id,name,url) VALUES(1,'unrelated','https://example.invalid/unrelated');",
+        ).unwrap();
+        let err = apply(&db, source.path(), Some(&[KIND_DATABASE.into()]), true).unwrap_err();
+        let ImportError::IdentityConflict(conflicts) = err else {
+            panic!("expected identity conflict: {err:?}");
+        };
+        assert_eq!(conflicts[0].kind, IdentityConflictKind::UnresolvedReference);
+        assert_eq!(
+            conflicts[0].referenced_table.as_deref(),
+            Some("intelligence_sources")
+        );
+        assert_eq!(table_count(&db, "intelligence_items"), 0);
+        assert_eq!(table_count(&db, "intelligence_sources"), 1);
+        assert_no_import_side_effects(&db, db_dir.path());
+    }
+
+    #[test]
+    fn legacy_intelligence_rejects_conflicting_source_identity() {
+        let source = database_source(INTELLIGENCE_ROWS);
+        let (db_dir, db) = current_db_in_temp();
+        db.connection().unwrap().execute_batch(
+            "INSERT INTO intelligence_sources(id,name,url) VALUES(1,'unrelated','https://example.invalid/unrelated');",
+        ).unwrap();
+        let err = apply(&db, source.path(), Some(&[KIND_DATABASE.into()]), true).unwrap_err();
+        let ImportError::IdentityConflict(conflicts) = err else {
+            panic!("expected identity conflict: {err:?}");
+        };
+        assert!(conflicts.iter().any(|c| c.table == "intelligence_sources"
+            && c.kind == IdentityConflictKind::SamePrimaryKeyDifferentIdentity));
+        assert_eq!(table_count(&db, "intelligence_items"), 0);
+        assert_no_import_side_effects(&db, db_dir.path());
+    }
+
+    const SKILL_ROWS: &str = "
+        CREATE TABLE analysis_history(id INTEGER PRIMARY KEY, code TEXT);
+        INSERT INTO analysis_history VALUES(1,'600519');
+        CREATE TABLE skill_opinion_outcomes(id INTEGER PRIMARY KEY, skill_opinion_sample_id INTEGER, horizon TEXT, engine_version TEXT);
+        INSERT INTO skill_opinion_outcomes VALUES(3,2,'1d','v1');
+        CREATE TABLE skill_opinion_samples(id INTEGER PRIMARY KEY, analysis_history_id INTEGER, stock_code TEXT, skill_id TEXT, signal TEXT, confidence REAL, sample_schema_version TEXT);
+        INSERT INTO skill_opinion_samples VALUES(2,1,'600519','synthetic-skill','buy',0.75,'v1');";
+
+    #[test]
+    fn legacy_skill_opinions_import_in_dependency_order_and_reimport() {
+        let source = database_source(SKILL_ROWS);
+        let (_db_dir, db) = current_db_in_temp();
+        let first = database_apply(&db, source.path())
+            .imported
+            .database
+            .unwrap();
+        assert_eq!(first.tables["analysis_history"], 1);
+        assert_eq!(first.tables["skill_opinion_samples"], 1);
+        assert_eq!(first.tables["skill_opinion_outcomes"], 1);
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_foreign_keys_valid(&db);
+    }
+
+    #[test]
+    fn legacy_constraint_failure_rolls_back_derived_sessions_and_dependency_writes() {
+        let source = database_source(&format!(
+            "{LEGACY_MESSAGES}{INTELLIGENCE_ROWS}{SKILL_ROWS}
+            UPDATE skill_opinion_outcomes SET horizon='invalid';"
+        ));
+        let (_db_dir, db) = current_db_in_temp();
+        let err = apply(&db, source.path(), Some(&[KIND_DATABASE.into()]), true).unwrap_err();
+        assert!(matches!(err, ImportError::Sqlite(_)), "{err:?}");
+        for table in [
+            "analysis_history",
+            "conversation_messages",
+            "conversation_sessions",
+            "intelligence_sources",
+            "intelligence_items",
+            "skill_opinion_samples",
+            "skill_opinion_outcomes",
+        ] {
+            assert_eq!(table_count(&db, table), 0, "{table} must roll back");
+        }
+        assert_foreign_keys_valid(&db);
+    }
+
+    // These regressions catch missing explicit-key validation, raw affinity
+    // comparison, table-level dependency blocking, and lexical timestamp bounds.
+    fn assert_review_rejection(db: &Database, source: &Path, db_dir: &Path) -> ImportError {
+        let before = fs::read(source.join("stock_analysis.db")).unwrap();
+        let err = apply(db, source, Some(&[KIND_DATABASE.into()]), true).unwrap_err();
+        assert_no_import_side_effects(db, db_dir);
+        assert_foreign_keys_valid(db);
+        assert_eq!(fs::read(source.join("stock_analysis.db")).unwrap(), before);
+        err
+    }
+
+    fn assert_invalid_explicit_session_key(key: &str) {
+        let source = database_source(&format!(
+            "{SESSION_SCHEMA}{LEGACY_MESSAGES}
+            INSERT INTO conversation_sessions VALUES({key},'bad','agent','original','original');"
+        ));
+        let (db_dir, db) = current_db_in_temp();
+        db.connection()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO conversation_sessions VALUES('kept','existing','agent','old','old');",
+            )
+            .unwrap();
+        let err = assert_review_rejection(&db, source.path(), db_dir.path());
+        let ImportError::Validation(errors) = err else {
+            panic!("expected validation: {err:?}");
+        };
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("conversation_sessions.id")));
+        assert_eq!(table_count(&db, "conversation_sessions"), 1);
+        assert_eq!(table_count(&db, "conversation_messages"), 0);
+        let title: String = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT title FROM conversation_sessions WHERE id='kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "existing");
+    }
+
+    #[test]
+    fn review_rejects_null_explicit_session_key_without_writes() {
+        assert_invalid_explicit_session_key("NULL");
+    }
+
+    #[test]
+    fn review_rejects_blank_explicit_session_key_without_writes() {
+        assert_invalid_explicit_session_key("'  '");
+    }
+
+    #[test]
+    fn review_normalizes_explicit_session_key_to_target_affinity() {
+        let source = database_source("CREATE TABLE conversation_sessions(
+            id INTEGER PRIMARY KEY,title TEXT,kind TEXT,created_at TEXT,updated_at TEXT);
+            INSERT INTO conversation_sessions VALUES(123,'explicit','research','original','original');
+            CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,created_at TEXT);
+            INSERT INTO conversation_messages VALUES(1,'123','user','hello','not-needed-for-explicit');");
+        let (_db_dir, db) = current_db_in_temp();
+        let before = fs::read(source.path().join("stock_analysis.db")).unwrap();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            2
+        );
+        let parent: (String, String, String) = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT id,title,created_at FROM conversation_sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(parent, ("123".into(), "explicit".into(), "original".into()));
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_eq!(table_count(&db, "conversation_sessions"), 1);
+        assert_foreign_keys_valid(&db);
+        assert_eq!(
+            fs::read(source.path().join("stock_analysis.db")).unwrap(),
+            before
+        );
+    }
+
+    // Numeric child keys must follow target affinity just like explicit parents.
+    fn assert_rereview_numeric_message_key(explicit_parent: bool) {
+        let parent_sql = if explicit_parent {
+            "CREATE TABLE conversation_sessions(
+                id INTEGER PRIMARY KEY,title TEXT,kind TEXT,created_at TEXT,updated_at TEXT);
+                INSERT INTO conversation_sessions VALUES(123,'explicit','research','original','original');"
+        } else {
+            ""
+        };
+        let source = database_source(&format!(
+            "{parent_sql}
+            CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY,session_id INTEGER,role TEXT,content TEXT,created_at TEXT);
+            INSERT INTO conversation_messages VALUES(1,123,'user','hello','2026-12-27 12:00:00');"
+        ));
+        let (_db_dir, db) = current_db_in_temp();
+        let before = fs::read(source.path().join("stock_analysis.db")).unwrap();
+        let imported = database_apply(&db, source.path())
+            .imported
+            .database
+            .unwrap();
+        assert_eq!(imported.tables["conversation_sessions"], 1);
+        assert_eq!(imported.tables["conversation_messages"], 1);
+        let joined: (String, String, Option<String>, String, String) = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT s.id,m.session_id,s.title,s.kind,s.created_at FROM conversation_sessions s JOIN conversation_messages m ON m.session_id=s.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        let expected_parent = if explicit_parent {
+            (
+                Some("explicit".into()),
+                "research".into(),
+                "original".into(),
+            )
+        } else {
+            (None, "agent".into(), "2026-12-27 12:00:00".into())
+        };
+        assert_eq!(
+            joined,
+            (
+                "123".into(),
+                "123".into(),
+                expected_parent.0,
+                expected_parent.1,
+                expected_parent.2
+            )
+        );
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_eq!(table_count(&db, "conversation_sessions"), 1);
+        assert_foreign_keys_valid(&db);
+        assert_eq!(
+            fs::read(source.path().join("stock_analysis.db")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn rereview_numeric_message_key_preserves_explicit_numeric_parent() {
+        assert_rereview_numeric_message_key(true);
+    }
+
+    #[test]
+    fn rereview_numeric_message_key_derives_text_parent() {
+        assert_rereview_numeric_message_key(false);
+    }
+
+    // Catch REAL-to-TEXT formatting drift between derived keys, the planner,
+    // and SQLite insertion, including existing explicit parents on reimport.
+    fn assert_finalreview_scientific_real_session_key(explicit_parent: bool) {
+        let parent_sql = if explicit_parent {
+            "CREATE TABLE conversation_sessions(
+                id REAL PRIMARY KEY,title TEXT,kind TEXT,created_at TEXT,updated_at TEXT);
+                INSERT INTO conversation_sessions VALUES(1e20,'explicit','research','original','original');"
+        } else {
+            ""
+        };
+        let source = database_source(&format!(
+            "{parent_sql}
+            CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY,session_id REAL,role TEXT,content TEXT,created_at TEXT);
+            INSERT INTO conversation_messages VALUES(1,1e20,'user','hello','2026-12-27 12:00:00');"
+        ));
+        let (_db_dir, db) = current_db_in_temp();
+        let before = fs::read(source.path().join("stock_analysis.db")).unwrap();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            2
+        );
+        let joined: (String, String, Option<String>) = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT s.id,m.session_id,s.title FROM conversation_sessions s JOIN conversation_messages m ON m.session_id=s.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            joined,
+            (
+                "1.0e+20".into(),
+                "1.0e+20".into(),
+                if explicit_parent {
+                    Some("explicit".into())
+                } else {
+                    None
+                }
+            )
+        );
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_eq!(table_count(&db, "conversation_sessions"), 1);
+        assert_foreign_keys_valid(&db);
+        assert_eq!(
+            fs::read(source.path().join("stock_analysis.db")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn finalreview_scientific_real_message_key_derives_joinable_text_parent() {
+        assert_finalreview_scientific_real_session_key(false);
+    }
+
+    #[test]
+    fn finalreview_scientific_real_explicit_parent_reimports_without_conflicts() {
+        assert_finalreview_scientific_real_session_key(true);
+    }
+
+    #[test]
+    fn rereview_imports_direct_self_reference_and_reimports() {
+        let schema = "CREATE TABLE tree(id TEXT PRIMARY KEY,parent_id TEXT REFERENCES tree(id));";
+        let source = database_source(&format!("{schema} INSERT INTO tree VALUES('root','root');"));
+        let (_db_dir, db) = current_db_in_temp();
+        db.connection().unwrap().execute_batch(schema).unwrap();
+        let before = fs::read(source.path().join("stock_analysis.db")).unwrap();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .tables["tree"],
+            1
+        );
+        let joined: (String, String) = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT c.id,p.id FROM tree c JOIN tree p ON p.id=c.parent_id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(joined, ("root".into(), "root".into()));
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_eq!(table_count(&db, "tree"), 1);
+        assert_foreign_keys_valid(&db);
+        assert_eq!(
+            fs::read(source.path().join("stock_analysis.db")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn rereview_rejects_missing_explicit_parent_id_column_before_side_effects() {
+        let source = database_source(
+            "CREATE TABLE conversation_sessions(
+            title TEXT,kind TEXT,created_at TEXT,updated_at TEXT);
+            INSERT INTO conversation_sessions VALUES('explicit','agent','original','original');",
+        );
+        let (db_dir, db) = current_db_in_temp();
+        let err = assert_review_rejection(&db, source.path(), db_dir.path());
+        let ImportError::Validation(errors) = err else {
+            panic!("expected validation: {err:?}");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("conversation_sessions.id"))
+        );
+        assert_eq!(table_count(&db, "conversation_sessions"), 0);
+        assert_eq!(table_count(&db, "conversation_messages"), 0);
+    }
+
+    #[test]
+    fn rereview_rejects_missing_message_session_id_column_before_side_effects() {
+        let source = database_source(
+            "CREATE TABLE conversation_messages(
+            id INTEGER PRIMARY KEY,role TEXT,content TEXT,created_at TEXT);
+            INSERT INTO conversation_messages VALUES(1,'user','hello','2026-12-27 12:00:00');",
+        );
+        let (db_dir, db) = current_db_in_temp();
+        let err = assert_review_rejection(&db, source.path(), db_dir.path());
+        let ImportError::Validation(errors) = err else {
+            panic!("expected validation: {err:?}");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("conversation_messages.session_id"))
+        );
+        assert_eq!(table_count(&db, "conversation_sessions"), 0);
+        assert_eq!(table_count(&db, "conversation_messages"), 0);
+    }
+
+    #[test]
+    fn rereview_rejects_missing_message_timestamp_column_when_deriving_parent() {
+        let source = database_source(
+            "CREATE TABLE conversation_messages(
+            id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT);
+            INSERT INTO conversation_messages VALUES(1,'s','user','hello');",
+        );
+        let (db_dir, db) = current_db_in_temp();
+        let err = assert_review_rejection(&db, source.path(), db_dir.path());
+        let ImportError::Validation(errors) = err else {
+            panic!("expected validation: {err:?}");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("conversation_messages.created_at") && e.contains("required"))
+        );
+        assert_eq!(table_count(&db, "conversation_sessions"), 0);
+        assert_eq!(table_count(&db, "conversation_messages"), 0);
+    }
+
+    #[test]
+    fn rereview_allows_missing_message_timestamp_with_explicit_parent_and_target_default() {
+        let source = database_source(&format!("{SESSION_SCHEMA}
+            INSERT INTO conversation_sessions VALUES('s','explicit','research','original','original');
+            CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT);
+            INSERT INTO conversation_messages VALUES(1,'s','user','hello');"));
+        let (_db_dir, db) = current_db_in_temp();
+        db.connection().unwrap().execute_batch("DROP TABLE conversation_messages;
+            CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY,session_id TEXT REFERENCES conversation_sessions(id),role TEXT,content TEXT,created_at TEXT NOT NULL DEFAULT 'target-default');").unwrap();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            2
+        );
+        let stamp: String = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT created_at FROM conversation_messages WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, "target-default");
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_foreign_keys_valid(&db);
+    }
+
+    fn assert_review_tree_import(rows: &str) {
+        let schema = "CREATE TABLE tree(id TEXT PRIMARY KEY,parent_id TEXT REFERENCES tree(id));";
+        let source = database_source(&format!("{schema} INSERT INTO tree VALUES {rows};"));
+        let (_db_dir, db) = current_db_in_temp();
+        db.connection().unwrap().execute_batch(schema).unwrap();
+        let before = fs::read(source.path().join("stock_analysis.db")).unwrap();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .tables["tree"],
+            2
+        );
+        let linked: String = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT p.id FROM tree c JOIN tree p ON p.id=c.parent_id WHERE c.id='2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, "1");
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_foreign_keys_valid(&db);
+        assert_eq!(
+            fs::read(source.path().join("stock_analysis.db")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn review_orders_self_referencing_tree() {
+        assert_review_tree_import("('1',NULL),('2','1')");
+    }
+
+    #[test]
+    fn review_orders_reversed_self_referencing_tree() {
+        assert_review_tree_import("('2','1'),('1',NULL)");
+    }
+
+    #[test]
+    fn review_rejects_self_cycle_before_writes() {
+        let schema = "CREATE TABLE tree(id TEXT PRIMARY KEY,parent_id TEXT REFERENCES tree(id));";
+        let source = database_source(&format!(
+            "{schema} INSERT INTO tree VALUES('1','2'),('2','1');"
+        ));
+        let (db_dir, db) = current_db_in_temp();
+        db.connection().unwrap().execute_batch(schema).unwrap();
+        assert!(matches!(
+            assert_review_rejection(&db, source.path(), db_dir.path()),
+            ImportError::Validation(_)
+        ));
+        assert_eq!(table_count(&db, "tree"), 0);
+    }
+
+    const REVIEW_CYCLE_SCHEMA: &str =
+        "CREATE TABLE a(id INTEGER PRIMARY KEY,b_id INTEGER REFERENCES b(id));
+        CREATE TABLE b(id INTEGER PRIMARY KEY,a_id INTEGER REFERENCES a(id));";
+
+    #[test]
+    fn review_rejects_genuine_two_table_cycle_before_writes() {
+        let source_schema = REVIEW_CYCLE_SCHEMA
+            .replace(" REFERENCES b(id)", "")
+            .replace(" REFERENCES a(id)", "");
+        let source = database_source(&format!(
+            "{source_schema} INSERT INTO a VALUES(1,1); INSERT INTO b VALUES(1,1);"
+        ));
+        let (db_dir, db) = current_db_in_temp();
+        db.connection()
+            .unwrap()
+            .execute_batch(REVIEW_CYCLE_SCHEMA)
+            .unwrap();
+        assert!(matches!(
+            assert_review_rejection(&db, source.path(), db_dir.path()),
+            ImportError::Validation(_)
+        ));
+        assert_eq!(table_count(&db, "a"), 0);
+        assert_eq!(table_count(&db, "b"), 0);
+    }
+
+    #[test]
+    fn review_target_parent_breaks_apparent_table_cycle() {
+        let source_schema = REVIEW_CYCLE_SCHEMA
+            .replace(" REFERENCES b(id)", "")
+            .replace(" REFERENCES a(id)", "");
+        let source = database_source(&format!(
+            "{source_schema}
+            INSERT INTO a VALUES(1,1); INSERT INTO b VALUES(1,NULL),(2,1);"
+        ));
+        let (_db_dir, db) = current_db_in_temp();
+        db.connection()
+            .unwrap()
+            .execute_batch(&format!(
+                "{REVIEW_CYCLE_SCHEMA} INSERT INTO b VALUES(1,NULL);"
+            ))
+            .unwrap();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            2
+        );
+        assert_eq!(table_count(&db, "a"), 1);
+        assert_eq!(table_count(&db, "b"), 2);
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_foreign_keys_valid(&db);
+    }
+
+    #[test]
+    fn review_orders_composite_foreign_keys_and_allows_partial_null() {
+        let schema = "CREATE TABLE z_parent(k1 TEXT,k2 INTEGER,PRIMARY KEY(k1,k2));
+            CREATE TABLE a_child(id INTEGER PRIMARY KEY,k1 TEXT,k2 INTEGER,FOREIGN KEY(k1,k2) REFERENCES z_parent(k1,k2));";
+        let source = database_source(&format!(
+            "{schema} INSERT INTO z_parent VALUES('key',2);
+            INSERT INTO a_child VALUES(1,'key',2),(2,'absent',NULL);"
+        ));
+        let (_db_dir, db) = current_db_in_temp();
+        db.connection().unwrap().execute_batch(schema).unwrap();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            3
+        );
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_foreign_keys_valid(&db);
+    }
+
+    fn assert_review_timestamp_bounds(first: &str, second: &str, created: &str, updated: &str) {
+        let source = database_source(&format!("CREATE TABLE conversation_messages(
+            id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,created_at TEXT);
+            INSERT INTO conversation_messages VALUES(1,'s','user','one','{first}'),(2,'s','assistant','two','{second}');"));
+        let (_db_dir, db) = current_db_in_temp();
+        let before = fs::read(source.path().join("stock_analysis.db")).unwrap();
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            3
+        );
+        let stamps: (String, String) = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT created_at,updated_at FROM conversation_sessions WHERE id='s'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stamps, (created.into(), updated.into()));
+        assert_eq!(
+            database_apply(&db, source.path())
+                .imported
+                .database
+                .unwrap()
+                .rows_total,
+            0
+        );
+        assert_foreign_keys_valid(&db);
+        assert_eq!(
+            fs::read(source.path().join("stock_analysis.db")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn review_derives_timestamp_bounds_by_offset_instant() {
+        assert_review_timestamp_bounds(
+            "2026-12-27T02:00:00+02:00",
+            "2026-12-27T01:00:00Z",
+            "2026-12-27T02:00:00+02:00",
+            "2026-12-27T01:00:00Z",
+        );
+    }
+
+    #[test]
+    fn review_derives_mixed_sqlite_fractional_and_rfc3339_bounds() {
+        assert_review_timestamp_bounds(
+            "2026-12-27T01:00:00Z",
+            "2026-12-27 23:00:00.123",
+            "2026-12-27T01:00:00Z",
+            "2026-12-27 23:00:00.123",
+        );
+    }
+
+    #[test]
+    fn finalreview_derives_parent_from_naive_t_timestamp_as_utc() {
+        assert_review_timestamp_bounds(
+            "2026-12-27T12:00:00",
+            "2026-12-27T11:30:00Z",
+            "2026-12-27T11:30:00Z",
+            "2026-12-27T12:00:00",
+        );
+    }
+
+    #[test]
+    fn finalreview_derives_parent_from_fractional_naive_t_timestamp_as_utc() {
+        assert_review_timestamp_bounds(
+            "2026-12-27T12:00:00.123",
+            "2026-12-27 12:00:00.122",
+            "2026-12-27 12:00:00.122",
+            "2026-12-27T12:00:00.123",
+        );
+    }
+
+    #[test]
+    fn review_timestamp_ties_are_deterministic_and_preserve_source_strings() {
+        assert_review_timestamp_bounds(
+            "2026-12-27T01:00:00Z",
+            "2026-12-27 01:00:00",
+            "2026-12-27 01:00:00",
+            "2026-12-27T01:00:00Z",
+        );
+        assert_review_timestamp_bounds(
+            "2026-12-27 01:00:00",
+            "2026-12-27T01:00:00Z",
+            "2026-12-27 01:00:00",
+            "2026-12-27T01:00:00Z",
+        );
+    }
+
+    #[test]
+    fn review_rejects_invalid_inferred_timestamps_before_writes() {
+        for stamp in ["not-a-timestamp", "2026-02-30 12:00:00", "2026-12-27"] {
+            let source = database_source(&format!(
+                "CREATE TABLE conversation_messages(
+                id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,created_at TEXT);
+                INSERT INTO conversation_messages VALUES(1,'s','user','hello','{stamp}');"
+            ));
+            let (db_dir, db) = current_db_in_temp();
+            let err = assert_review_rejection(&db, source.path(), db_dir.path());
+            let ImportError::Validation(errors) = err else {
+                panic!("expected validation: {err:?}");
+            };
+            assert!(errors
+                .iter()
+                .any(|e| e.contains("conversation_messages.created_at")));
+            assert_eq!(table_count(&db, "conversation_sessions"), 0);
+            assert_eq!(table_count(&db, "conversation_messages"), 0);
+        }
     }
 
     const PORTFOLIO_TABLES: &[&str] = &[
