@@ -1186,13 +1186,6 @@ async fn fetch_enabled(State(state): State<Arc<ApiState>>) -> Result<Json<Value>
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?
     };
-    if sources.iter().any(|source| source.source_type == "search")
-        && state.extension::<SearchRegistry>().is_none()
-    {
-        return Err(ApiError::service_unavailable(
-            "search registry is not attached",
-        ));
-    }
     let mut results = Vec::new();
     let mut saved_total = 0usize;
     for source in &sources {
@@ -1548,6 +1541,27 @@ mod tests {
         }
     }
 
+    struct FailingSearchStub;
+
+    impl SearchProvider for FailingSearchStub {
+        fn descriptor(&self) -> SearchProviderDescriptor {
+            SearchProviderDescriptor {
+                id: "failing".into(),
+                plugin_id: "search.failing".into(),
+                display_name: "Failing Search".into(),
+                configured: true,
+                enabled: true,
+                requires_key: false,
+                priority: 10,
+                endpoint: "https://search.example.test/failing".into(),
+            }
+        }
+
+        fn search(&self, _request: &SearchRequest) -> Result<SearchResponse, SearchError> {
+            Err(SearchError::Upstream("stub failure".into()))
+        }
+    }
+
     fn state() -> (Arc<ApiState>, Arc<FixtureTransport>) {
         let db = Arc::new(Database::in_memory().unwrap());
         db.migrate().unwrap();
@@ -1793,8 +1807,10 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{enabled}");
-        assert_eq!(enabled["error"], "service_unavailable");
+        assert_eq!(status, StatusCode::OK, "{enabled}");
+        assert_eq!(enabled["ok"], true);
+        assert_eq!(enabled["source_count"], 1);
+        assert_eq!(enabled["results"][0]["ok"], false);
     }
 
     #[tokio::test]
@@ -1886,6 +1902,195 @@ mod tests {
         assert_eq!(body["count"], 1);
         assert_eq!(body["items"][0]["title"], "Stub headline");
         assert!(body["score"].is_null());
+    }
+
+    #[tokio::test]
+    async fn fetch_enabled_skips_disabled_sources() {
+        let (state, transport) = state();
+        transport.add(
+            "GET https://example.com/enabled.xml",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: "<rss><channel><item><title>Enabled item</title>\
+                       <link>https://example.com/enabled-item</link></item></channel></rss>"
+                    .into(),
+            },
+        );
+        let (status, disabled) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Disabled failing source",
+                "url": "https://example.com/disabled.xml",
+                "enabled": false,
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{disabled}");
+        let disabled_id = disabled["id"].as_i64().unwrap();
+        let (status, enabled) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Enabled source",
+                "url": "https://example.com/enabled.xml",
+                "enabled": true,
+                "market": "cn"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{enabled}");
+        let enabled_id = enabled["id"].as_i64().unwrap();
+
+        let (status, result) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["source_count"], 1);
+        assert_eq!(result["results"].as_array().unwrap().len(), 1);
+        assert_eq!(result["results"][0]["source_id"], enabled_id);
+        assert_eq!(result["results"][0]["ok"], true);
+        assert!(result["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["source_id"] != disabled_id));
+
+        let (_, listed) = call(
+            state,
+            "GET",
+            "/api/v1/intelligence/sources",
+            None,
+        )
+        .await;
+        let disabled_row = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == disabled_id)
+            .unwrap();
+        assert!(disabled_row["last_status"].is_null());
+    }
+
+    #[tokio::test]
+    async fn fetch_enabled_isolates_source_failures() {
+        let (state_with_registry, transport) = state();
+        transport.add(
+            "GET https://example.com/healthy.xml",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: "<rss><channel><item><title>Healthy item</title>\
+                       <link>https://example.com/healthy-item</link></item></channel></rss>"
+                    .into(),
+            },
+        );
+        let registry = SearchRegistry::default();
+        registry.register(Arc::new(FailingSearchStub));
+        state_with_registry.extensions.insert(registry);
+        let (_, search) = call(
+            state_with_registry.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Failing search",
+                "source_type": "search",
+                "query": "failure",
+                "market": "cn"
+            })),
+        )
+        .await;
+        let search_id = search["id"].as_i64().unwrap();
+        let (_, healthy) = call(
+            state_with_registry.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Healthy RSS",
+                "url": "https://example.com/healthy.xml",
+                "market": "cn"
+            })),
+        )
+        .await;
+        let healthy_id = healthy["id"].as_i64().unwrap();
+
+        let (status, result) = call(
+            state_with_registry.clone(),
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["source_count"], 2);
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        let failed = results.iter().find(|item| item["source_id"] == search_id).unwrap();
+        let succeeded = results.iter().find(|item| item["source_id"] == healthy_id).unwrap();
+        assert_eq!(failed["ok"], false);
+        assert_eq!(succeeded["ok"], true);
+
+        let (state_without_registry, transport) = state();
+        transport.add(
+            "GET https://example.com/healthy-without-search.xml",
+            FixtureResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: "<rss><channel><item><title>Still healthy</title>\
+                       <link>https://example.com/still-healthy</link></item></channel></rss>"
+                    .into(),
+            },
+        );
+        let (_, _) = call(
+            state_without_registry.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Unavailable search",
+                "source_type": "search",
+                "query": "unavailable",
+                "market": "cn"
+            })),
+        )
+        .await;
+        let (_, _) = call(
+            state_without_registry.clone(),
+            "POST",
+            "/api/v1/intelligence/sources",
+            Some(json!({
+                "name": "Healthy without search",
+                "url": "https://example.com/healthy-without-search.xml",
+                "market": "cn"
+            })),
+        )
+        .await;
+        let (status, result) = call(
+            state_without_registry,
+            "POST",
+            "/api/v1/intelligence/sources/fetch-enabled",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["source_count"], 2);
+        assert!(result["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["ok"] == true));
+        assert!(result["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["ok"] == false));
     }
 
     #[tokio::test]
