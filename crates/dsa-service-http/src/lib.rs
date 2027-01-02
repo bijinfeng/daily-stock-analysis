@@ -103,6 +103,19 @@ pub trait HttpClient: Send + Sync {
         self.send(method, url, body)
     }
 
+    /// Opt-in response-preserving request for callers that interpret provider
+    /// error bodies and Retry-After themselves. Existing transports and callers
+    /// retain their send_with_headers behavior unless they opt into this path.
+    fn send_with_response_status(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<FixtureResponse, String> {
+        self.send_with_headers(method, url, headers, body)
+    }
+
     /// Sends a request and forwards the response body incrementally as UTF-8
     /// text chunks. Fixture transports deliver the whole body in one chunk.
     /// Returns the complete response once the stream ends.
@@ -128,6 +141,8 @@ pub trait HttpClient: Send + Sync {
 pub struct LiveHttpClient {
     agent: ureq::Agent,
     policy: HttpPolicy,
+    // Opt-in requests supply one explicit Content-Type (JSON or form).
+    respect_content_type: bool,
     reject_redirects: bool,
 }
 
@@ -145,6 +160,7 @@ impl LiveHttpClient {
         Self {
             agent: config.build().into(),
             policy,
+            respect_content_type: false,
             reject_redirects,
         }
     }
@@ -190,10 +206,14 @@ impl HttpClient for LiveHttpClient {
             }
             "PUT" => match body {
                 Some(payload) => {
-                    let mut request = self
-                        .agent
-                        .put(url)
-                        .header("content-type", "application/json");
+                    let mut request = self.agent.put(url);
+                    if !self.respect_content_type
+                        || !extra
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        request = request.header("content-type", "application/json");
+                    }
                     for (name, value) in &extra {
                         request = request.header(name.as_str(), value.as_str());
                     }
@@ -202,10 +222,14 @@ impl HttpClient for LiveHttpClient {
                 None => self.agent.put(url).send(""),
             },
             "PATCH" => {
-                let mut request = self
-                    .agent
-                    .patch(url)
-                    .header("content-type", "application/json");
+                let mut request = self.agent.patch(url);
+                if !self.respect_content_type
+                    || !extra
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                {
+                    request = request.header("content-type", "application/json");
+                }
                 for (name, value) in &extra {
                     request = request.header(name.as_str(), value.as_str());
                 }
@@ -213,10 +237,14 @@ impl HttpClient for LiveHttpClient {
             }
             "POST" => match body {
                 Some(payload) => {
-                    let mut request = self
-                        .agent
-                        .post(url)
-                        .header("content-type", "application/json");
+                    let mut request = self.agent.post(url);
+                    if !self.respect_content_type
+                        || !extra
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        request = request.header("content-type", "application/json");
+                    }
                     for (name, value) in &extra {
                         request = request.header(name.as_str(), value.as_str());
                     }
@@ -258,6 +286,30 @@ impl HttpClient for LiveHttpClient {
             headers,
             body,
         })
+    }
+
+    fn send_with_response_status(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<FixtureResponse, String> {
+        // Do not change the shared agent: other domains still receive status
+        // errors as before. Preserve egress/body limits and destination binding.
+        let mut config = ureq::Agent::config_builder()
+            .timeout_global(Some(self.policy.timeout))
+            .http_status_as_error(false);
+        if self.reject_redirects {
+            config = config.max_redirects(0);
+        }
+        let client = Self {
+            agent: config.build().into(),
+            policy: self.policy.clone(),
+            respect_content_type: true,
+            reject_redirects: self.reject_redirects,
+        };
+        client.send_with_headers(method, url, headers, body)
     }
 
     fn send_streaming(
@@ -503,6 +555,76 @@ mod tests {
                 .send("PATCH", &format!("http://{address}/denied"), Some("{}"))
                 .is_err()
         );
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn live_patch_opt_in_preserves_error_response_and_one_explicit_content_type() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "PATCH never reached local server"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            loop {
+                let n = stream.read(&mut buffer).unwrap();
+                assert_ne!(n, 0, "incomplete PATCH request");
+                bytes.extend_from_slice(&buffer[..n]);
+                if bytes.ends_with(b"content=updated") {
+                    break;
+                }
+            }
+            stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 7\r\nRetry-After: 2\r\nConnection: close\r\n\r\nlimited").unwrap();
+            String::from_utf8(bytes).unwrap()
+        });
+        let client = LiveHttpClient::new(HttpPolicy {
+            allow_loopback: true,
+            timeout: Duration::from_secs(1),
+            ..Default::default()
+        })
+        .without_redirects()
+        .unwrap();
+        let result = client.send_with_response_status(
+            "PATCH",
+            &format!("http://{address}/original"),
+            &[("cOnTeNt-TyPe", "application/x-www-form-urlencoded")],
+            Some("content=updated"),
+        );
+        let request = server.join().unwrap();
+        let response = result.expect("opt-in PATCH must retain error responses");
+        assert!(request.starts_with("PATCH /original HTTP/1.1\r\n"));
+        let content_types: Vec<_> = request
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("content-type:"))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        assert_eq!(
+            content_types,
+            ["content-type: application/x-www-form-urlencoded"]
+        );
+        assert!(request.ends_with("content=updated"));
+        assert_eq!(response.status, 429);
+        assert_eq!(
+            response.headers.get("retry-after").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(response.body, "limited");
     }
 
     #[test]
