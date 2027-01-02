@@ -2324,6 +2324,269 @@ mod tests {
         assert!(!capability.is_available());
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct RegistryMatrixRow {
+        provider: &'static str,
+        symbol: &'static str,
+        operation: ProviderOperation,
+        availability: CapabilityAvailability,
+        volume: VolumeUnit,
+        amount: AmountUnit,
+        adjustment: AdjustmentMode,
+        extension: bool,
+    }
+
+    struct RegistryMatrixProvider {
+        id: &'static str,
+        rows: Vec<RegistryMatrixRow>,
+    }
+
+    #[async_trait]
+    impl MarketDataProvider for RegistryMatrixProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn capability(&self, symbol: &str, operation: ProviderOperation) -> ProviderCapability {
+            let market = symbol::market_of(symbol);
+            let row = self
+                .rows
+                .iter()
+                .find(|row| {
+                    row.operation == operation
+                        && symbol::market_of(row.symbol) == market
+                        && row.provider == self.id
+                })
+                .unwrap_or_else(|| panic!("missing fixture row for {} {:?}", symbol, operation));
+            ProviderCapability {
+                provider: row.provider.into(),
+                market,
+                operation,
+                availability: row.availability,
+                units: DataUnits {
+                    volume: row.volume,
+                    amount: row.amount,
+                },
+                adjustment: AdjustmentSpec {
+                    mode: row.adjustment,
+                    factor: None,
+                },
+            }
+        }
+
+        async fn quote(&self, _symbol: &str) -> Result<Quote> {
+            Err(lookup_error("registry matrix fixture has no transport"))
+        }
+
+        async fn history(&self, _symbol: &str, _days: usize) -> Result<Vec<DailyBar>> {
+            Err(lookup_error("registry matrix fixture has no transport"))
+        }
+
+        fn health(&self) -> ProviderHealth {
+            ProviderHealth {
+                id: self.id.into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    fn matrix_row(
+        provider: &'static str,
+        symbol: &'static str,
+        operation: ProviderOperation,
+        availability: CapabilityAvailability,
+        volume: VolumeUnit,
+        amount: AmountUnit,
+        adjustment: AdjustmentMode,
+        extension: bool,
+    ) -> RegistryMatrixRow {
+        RegistryMatrixRow {
+            provider,
+            symbol,
+            operation,
+            availability,
+            volume,
+            amount,
+            adjustment,
+            extension,
+        }
+    }
+
+    fn registry_matrix_fixture() -> Vec<RegistryMatrixRow> {
+        use CapabilityAvailability::{Available, Unavailable};
+        use CapabilityUnavailable::UnsupportedMarket;
+
+        let mut rows = Vec::new();
+        for (provider, volume, history_adjustment) in [
+            ("market.futu", VolumeUnit::Native, AdjustmentMode::Forward),
+            ("market.tencent", VolumeUnit::Shares, AdjustmentMode::Qfq),
+        ] {
+            for (symbol, symbol_volume, extension) in [
+                ("600519", volume, false),
+                ("00700", VolumeUnit::Native, false),
+            ] {
+                rows.push(matrix_row(
+                    provider,
+                    symbol,
+                    ProviderOperation::Quote,
+                    Available,
+                    symbol_volume,
+                    AmountUnit::Currency,
+                    AdjustmentMode::Native,
+                    extension,
+                ));
+                rows.push(matrix_row(
+                    provider,
+                    symbol,
+                    ProviderOperation::History,
+                    Available,
+                    symbol_volume,
+                    AmountUnit::Currency,
+                    if provider == "market.futu" && symbol == "00700" {
+                        AdjustmentMode::None
+                    } else {
+                        history_adjustment
+                    },
+                    extension,
+                ));
+            }
+        }
+        for provider in ["market.tickflow", "market.tickplus"] {
+            for (symbol, availability) in [
+                ("600519", Available),
+                ("00700", Unavailable(UnsupportedMarket)),
+            ] {
+                for operation in [ProviderOperation::Quote, ProviderOperation::History] {
+                    rows.push(matrix_row(
+                        provider,
+                        symbol,
+                        operation,
+                        availability,
+                        VolumeUnit::Shares,
+                        AmountUnit::Currency,
+                        if operation == ProviderOperation::History {
+                            AdjustmentMode::None
+                        } else {
+                            AdjustmentMode::Native
+                        },
+                        false,
+                    ));
+                }
+            }
+        }
+        for (symbol, availability) in [
+            ("AAPL", Available),
+            ("600519", Unavailable(UnsupportedMarket)),
+        ] {
+            for operation in [ProviderOperation::Quote, ProviderOperation::History] {
+                rows.push(matrix_row(
+                    "market.stooq",
+                    symbol,
+                    operation,
+                    availability,
+                    VolumeUnit::Native,
+                    AmountUnit::Unavailable,
+                    AdjustmentMode::None,
+                    true,
+                ));
+            }
+        }
+        for operation in [ProviderOperation::Quote, ProviderOperation::History] {
+            rows.push(matrix_row(
+                "market.yfinance",
+                "AAPL",
+                operation,
+                Available,
+                VolumeUnit::Native,
+                AmountUnit::Currency,
+                AdjustmentMode::Qfq,
+                false,
+            ));
+        }
+        rows
+    }
+
+    #[test]
+    fn registry_matrix_covers_six_provider_capabilities_without_intraday() {
+        let rows = registry_matrix_fixture();
+        let provider_ids = [
+            "market.futu",
+            "market.tencent",
+            "market.tickflow",
+            "market.tickplus",
+            "market.stooq",
+            "market.yfinance",
+        ];
+        let registry = MarketRegistry::default();
+        for provider in provider_ids {
+            let fixture_rows = rows
+                .iter()
+                .copied()
+                .filter(|row| row.provider == provider)
+                .collect::<Vec<_>>();
+            assert!(
+                !fixture_rows.is_empty(),
+                "missing matrix rows for {provider}"
+            );
+            registry.register(Arc::new(RegistryMatrixProvider {
+                id: provider,
+                rows: fixture_rows,
+            }));
+        }
+
+        assert_eq!(
+            registry.ids(),
+            vec![
+                "market.futu",
+                "market.stooq",
+                "market.tencent",
+                "market.tickflow",
+                "market.tickplus",
+                "market.yfinance",
+            ]
+        );
+        assert_eq!(
+            registry.default_order_with(""),
+            vec![
+                "market.tickflow",
+                "market.futu",
+                "market.yfinance",
+                "market.tencent",
+                "market.stooq",
+                "market.tickplus",
+            ]
+        );
+        assert_eq!(rows.len(), 22, "only Quote and History rows are in scope");
+        assert!(rows.iter().all(|row| matches!(
+            row.operation,
+            ProviderOperation::Quote | ProviderOperation::History
+        )));
+        assert!(rows
+            .iter()
+            .filter(|row| row.provider == "market.stooq")
+            .all(|row| row.extension));
+        assert!(rows
+            .iter()
+            .filter(|row| row.provider != "market.stooq")
+            .all(|row| !row.extension));
+
+        for row in rows {
+            let capability = registry
+                .capability(row.provider, row.symbol, row.operation)
+                .expect("registered provider capability");
+            assert_eq!(capability.provider, row.provider);
+            assert_eq!(capability.market, symbol::market_of(row.symbol));
+            assert_eq!(capability.operation, row.operation);
+            assert_eq!(capability.availability, row.availability);
+            assert_eq!(capability.units.volume, row.volume);
+            assert_eq!(capability.units.amount, row.amount);
+            assert_eq!(capability.adjustment.mode, row.adjustment);
+            assert_eq!(capability.adjustment.factor, None);
+        }
+    }
+
     #[test]
     fn quote_update_time_falls_back_to_fetch_time_when_provider_as_of_is_empty() {
         let mut quote = Quote {
