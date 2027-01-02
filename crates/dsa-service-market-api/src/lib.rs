@@ -1,11 +1,15 @@
 //! Stock quote/history API adapter. This is a composition layer above
 //! `market-core`: the generic API service stays free of finance concepts.
 
+mod stock_import;
+mod stock_names;
+mod stock_vision;
+mod stock_xlsx;
+
 use std::sync::Arc;
 
-use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::header;
-use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
@@ -15,6 +19,8 @@ use dsa_service_config::{
     load_watchlist, save_watchlist, validate_watchlist_code, watchlist_match_key,
 };
 use dsa_service_storage::Database;
+use market_core::stock_input::{StockInputResponse, StockNameResolver};
+use market_core::vision::{VisionError, VisionImage, VisionRegistry};
 use market_core::{DailyBar, MarketData, MarketRegistry, ProviderOperation, Quote};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -265,102 +271,31 @@ struct ParseImportJson {
     text: String,
 }
 
-fn parse_stock_codes(text: &str) -> Vec<Value> {
-    const STOP_WORDS: &[&str] = &[
-        "CODE", "NAME", "SYMBOL", "PRICE", "DATE", "CSV", "TEXT", "STOCK", "BUY", "SELL", "USD",
-        "CNY", "HKD", "QTY", "FEE", "TAX", "OPEN", "HIGH", "LOW", "CLOSE",
-    ];
-    let mut seen = std::collections::BTreeSet::new();
-    let mut items = Vec::new();
-    for token in text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.')) {
-        let candidate = token.trim_matches('.').to_ascii_uppercase();
-        if candidate.len() < 2 || candidate.len() > 12 || STOP_WORDS.contains(&candidate.as_str()) {
-            continue;
-        }
-        let cn = candidate.len() == 6 && candidate.chars().all(|ch| ch.is_ascii_digit());
-        let hk = candidate.len() == 5 && candidate.chars().all(|ch| ch.is_ascii_digit());
-        let us = candidate.len() <= 5 && candidate.chars().all(|ch| ch.is_ascii_alphabetic());
-        if (cn || hk || us) && seen.insert(candidate.clone()) {
-            items.push(json!({
-                "code": candidate,
-                "name": Value::Null,
-                "confidence": 1.0,
-            }));
-        }
-    }
-    items
+fn input_error(error: stock_import::InputError) -> ApiError {
+    ApiError::bad_request_code(error.code, error.message)
 }
 
-async fn parse_import(request: Request) -> Result<Json<Value>, ApiError> {
-    let content_type = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let text = if content_type.contains("application/json") {
-        let Json(body) = Json::<ParseImportJson>::from_request(request, &())
-            .await
-            .map_err(|error| ApiError::bad_request(format!("invalid JSON body: {error}")))?;
-        body.text
-    } else if content_type.contains("multipart/form-data") {
-        let mut multipart = Multipart::from_request(request, &())
-            .await
-            .map_err(|error| ApiError::bad_request(format!("invalid multipart form: {error}")))?;
-        let mut content = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|error| ApiError::bad_request(format!("invalid multipart form: {error}")))?
-        {
-            if field.name() == Some("file") {
-                let bytes = field
-                    .bytes()
-                    .await
-                    .map_err(|error| ApiError::bad_request(error.to_string()))?;
-                if bytes.len() > 2 * 1024 * 1024 {
-                    return Err(ApiError::bad_request_code(
-                        "file_too_large",
-                        "file exceeds 2MB limit",
-                    ));
-                }
-                content = Some(String::from_utf8_lossy(&bytes).into_owned());
-                break;
-            }
-        }
-        content
-            .ok_or_else(|| ApiError::bad_request_code("bad_request", "file field is required"))?
+fn multipart_error(error: axum::extract::multipart::MultipartError) -> ApiError {
+    if error.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::bad_request_code("file_too_large", "multipart upload exceeds size limit")
     } else {
-        return Err(ApiError::bad_request(
-            "use application/json {\"text\":\"...\"} or multipart/form-data file",
-        ));
-    };
-    let items = parse_stock_codes(&text);
-    let codes: Vec<String> = items
-        .iter()
-        .filter_map(|item| item["code"].as_str().map(str::to_owned))
-        .collect();
-    Ok(Json(json!({
-        "codes": codes,
-        "items": items,
-        "raw_text": Value::Null,
-    })))
+        ApiError::bad_request("invalid multipart form")
+    }
 }
 
-async fn extract_from_image(mut multipart: Multipart) -> Result<Response, ApiError> {
-    const ALLOWED: &[&str] = &["image/jpeg", "image/png", "image/webp", "image/gif"];
-    let mut found = false;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|error| ApiError::bad_request(format!("invalid multipart form: {error}")))?
-    {
-        if field.name() != Some("file") {
-            let _ = field.bytes().await;
-            continue;
+async fn read_upload(
+    mut multipart: Multipart,
+    limit: usize,
+) -> Result<(String, String, Vec<u8>), ApiError> {
+    let mut file = None;
+    let mut consumed = 0usize;
+    while let Some(mut field) = multipart.next_field().await.map_err(multipart_error)? {
+        let is_file = field.name() == Some("file");
+        if is_file && file.is_some() {
+            return Err(ApiError::bad_request("only one file is allowed"));
         }
-        found = true;
-        let content_type = field
+        let filename = field.file_name().unwrap_or("").to_owned();
+        let mime = field
             .content_type()
             .unwrap_or("")
             .split(';')
@@ -368,32 +303,101 @@ async fn extract_from_image(mut multipart: Multipart) -> Result<Response, ApiErr
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if !ALLOWED.contains(&content_type.as_str()) {
-            return Err(ApiError::bad_request_code(
-                "unsupported_type",
-                format!("unsupported image type: {content_type}"),
-            ));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+            consumed = consumed.saturating_add(chunk.len());
+            if consumed > limit + 64 * 1024
+                || (is_file && bytes.len().saturating_add(chunk.len()) > limit)
+            {
+                return Err(ApiError::bad_request_code(
+                    "file_too_large",
+                    "uploaded file exceeds size limit",
+                ));
+            }
+            if is_file {
+                bytes.extend_from_slice(&chunk);
+            }
         }
-        let bytes = field
-            .bytes()
+        if is_file {
+            file = Some((filename, mime, bytes));
+        }
+    }
+    file.ok_or_else(|| ApiError::bad_request("file field is required"))
+}
+
+async fn parse_import(
+    State(state): State<Arc<ApiState>>,
+    request: Request,
+) -> Result<Json<StockInputResponse>, ApiError> {
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let resolver = state.extension::<StockNameResolver>();
+    let response = if content_type.split(';').next().unwrap_or("").trim() == "application/json" {
+        let Json(body) = Json::<ParseImportJson>::from_request(request, &())
             .await
-            .map_err(|error| ApiError::bad_request(error.to_string()))?;
-        if bytes.len() > 5 * 1024 * 1024 {
-            return Err(ApiError::bad_request_code(
-                "file_too_large",
-                "image exceeds 5MB limit",
-            ));
-        }
-        break;
-    }
-    if !found {
-        return Err(ApiError::bad_request_code(
-            "bad_request",
-            "file field is required",
+            .map_err(|_| ApiError::bad_request_code("invalid_json", "invalid JSON text body"))?;
+        stock_import::parse_text(&body.text, resolver.as_deref()).map_err(input_error)?
+    } else if content_type.starts_with("multipart/form-data") {
+        let multipart = Multipart::from_request(request, &())
+            .await
+            .map_err(|_| ApiError::bad_request("invalid multipart form"))?;
+        let (filename, mime, bytes) = read_upload(multipart, stock_import::MAX_FILE_BYTES).await?;
+        stock_import::parse_file(&filename, &mime, &bytes, resolver.as_deref())
+            .map_err(input_error)?
+    } else {
+        return Err(ApiError::bad_request(
+            "use application/json text or multipart/form-data file",
         ));
+    };
+    Ok(Json(response))
+}
+
+#[derive(Default, Deserialize)]
+struct ExtractQuery {
+    #[serde(default)]
+    include_raw: bool,
+}
+
+fn vision_error(error: VisionError) -> ApiError {
+    match error {
+        VisionError::Unavailable => {
+            ApiError::service_unavailable("no vision provider is configured")
+        }
+        VisionError::ProviderFailed(_) => ApiError::bad_gateway("vision_provider_failed"),
+        VisionError::TimedOut => ApiError::bad_gateway("vision_provider_timed_out"),
+        VisionError::InvalidOutput => ApiError::bad_gateway("invalid_vision_output"),
     }
-    Err(ApiError::service_unavailable(
-        "image stock extraction requires a vision-capable LLM provider",
+}
+
+async fn extract_from_image(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<ExtractQuery>,
+    request: Request,
+) -> Result<Json<StockInputResponse>, ApiError> {
+    let multipart = Multipart::from_request(request, &())
+        .await
+        .map_err(|_| ApiError::bad_request("invalid multipart form"))?;
+    let (filename, mime, bytes) = read_upload(multipart, stock_vision::MAX_IMAGE_BYTES).await?;
+    if filename.trim().is_empty() {
+        return Err(ApiError::bad_request("image upload filename is required"));
+    }
+    stock_vision::validate_image(&mime, &bytes).map_err(input_error)?;
+    let vision = state
+        .extension::<VisionRegistry>()
+        .ok_or_else(|| vision_error(VisionError::Unavailable))?;
+    let raw = vision
+        .extract(VisionImage {
+            bytes,
+            mime_type: mime,
+        })
+        .await
+        .map_err(vision_error)?;
+    Ok(Json(
+        stock_vision::parse_output(raw, query.include_raw).map_err(vision_error)?,
     ))
 }
 
@@ -679,11 +683,15 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/api/v1/data/capabilities", get(data_overview))
         .route(
             "/api/v1/stocks/extract-from-image",
-            axum::routing::post(extract_from_image),
+            axum::routing::post(extract_from_image).layer(DefaultBodyLimit::max(
+                stock_vision::MAX_IMAGE_BYTES + 64 * 1024,
+            )),
         )
         .route(
             "/api/v1/stocks/parse-import",
-            axum::routing::post(parse_import),
+            axum::routing::post(parse_import).layer(DefaultBodyLimit::max(
+                stock_import::MAX_FILE_BYTES + 64 * 1024,
+            )),
         )
         .route("/api/v1/stocks/watchlist", get(get_watchlist))
         .route(
@@ -701,6 +709,8 @@ pub fn routes() -> Router<Arc<ApiState>> {
 
 #[cfg(test)]
 mod tests {
+    mod stock_input_contract;
+
     use super::*;
     use async_trait::async_trait;
     use axum::body::Body;
