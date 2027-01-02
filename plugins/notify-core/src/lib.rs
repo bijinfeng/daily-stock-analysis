@@ -37,9 +37,36 @@ impl NotificationMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptStatus {
+    AcceptedUnconfirmed,
+    Confirmed,
+    Failed,
+}
+
+impl std::fmt::Display for ReceiptStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::AcceptedUnconfirmed => "accepted_unconfirmed",
+            Self::Confirmed => "confirmed",
+            Self::Failed => "failed",
+        })
+    }
+}
+
+fn receipt_for_legacy(receipt: Option<ReceiptStatus>, success: bool) -> ReceiptStatus {
+    receipt.unwrap_or(if success {
+        ReceiptStatus::AcceptedUnconfirmed
+    } else {
+        ReceiptStatus::Failed
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ChannelOutcome {
     pub success: bool,
+    pub receipt: ReceiptStatus,
     #[serde(default)]
     pub error_code: Option<String>,
     #[serde(default)]
@@ -50,10 +77,43 @@ pub struct ChannelOutcome {
     pub attempts: u32,
 }
 
+#[derive(serde::Deserialize)]
+struct ChannelOutcomeFields {
+    success: bool,
+    #[serde(default)]
+    receipt: Option<ReceiptStatus>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    retryable: bool,
+    #[serde(default)]
+    diagnostics: Option<String>,
+    #[serde(default)]
+    attempts: u32,
+}
+
+impl<'de> serde::Deserialize<'de> for ChannelOutcome {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = <ChannelOutcomeFields as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(Self {
+            success: fields.success,
+            receipt: receipt_for_legacy(fields.receipt, fields.success),
+            error_code: fields.error_code,
+            retryable: fields.retryable,
+            diagnostics: fields.diagnostics,
+            attempts: fields.attempts,
+        })
+    }
+}
+
 impl ChannelOutcome {
     pub fn ok(attempts: u32) -> Self {
         Self {
             success: true,
+            receipt: ReceiptStatus::AcceptedUnconfirmed,
             error_code: None,
             retryable: false,
             diagnostics: None,
@@ -64,6 +124,7 @@ impl ChannelOutcome {
     pub fn failed(code: impl Into<String>, retryable: bool, diagnostics: Option<String>) -> Self {
         Self {
             success: false,
+            receipt: ReceiptStatus::Failed,
             error_code: Some(code.into()),
             retryable,
             diagnostics,

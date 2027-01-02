@@ -73,7 +73,7 @@ mod tests {
         FixtureResponse {
             status: 200,
             headers: HashMap::new(),
-            body: "{\"ok\":true}".into(),
+            body: "{\"code\":200}".into(),
         }
     }
 

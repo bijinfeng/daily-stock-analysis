@@ -243,9 +243,8 @@ pub fn register_notify_plugins(host: &PluginHost, transport: Arc<dyn HttpClient>
 
     #[cfg(feature = "notify-gotify")]
     {
-        let mut config = HttpChannelConfig::new(gotify_endpoint(
-            &env("GOTIFY_URL").unwrap_or_default(),
-        ));
+        let mut config =
+            HttpChannelConfig::new(gotify_endpoint(&env("GOTIFY_URL").unwrap_or_default()));
         if let Some(token) = env("GOTIFY_TOKEN") {
             config = config.with_token(token);
         }
@@ -318,16 +317,7 @@ pub fn register_notify_plugins(host: &PluginHost, transport: Arc<dyn HttpClient>
 
     #[cfg(feature = "notify-email")]
     {
-        // Email delivery needs an SMTP client; until the SMTP transport plugin
-        // lands this channel only reports its configuration state.
-        let mut config = HttpChannelConfig::new(env("EMAIL_HTTP_BRIDGE_URL").unwrap_or_default());
-        config.from = env("EMAIL_SENDER");
-        config.to = comma_list("EMAIL_RECEIVERS").into_iter().next();
-        register_channel(
-            host,
-            &registry,
-            notify_email::EmailChannel::new(transport.clone(), config),
-        );
+        register_channel(host, &registry, notify_email::EmailChannel::from_env());
     }
 
     core_service(&registry)

@@ -14,6 +14,7 @@ use sha2::Sha256;
 
 use crate::{
     ChannelOutcome, ChannelResult, NotificationChannel, NotificationMessage, NotifyError,
+    ReceiptStatus,
 };
 
 /// Every HTTP channel is built from a base URL plus auth/format settings.
@@ -89,33 +90,87 @@ fn post_json(
     url: &str,
     body: &serde_json::Value,
     headers: &[(&str, &str)],
+    format: WireFormat,
 ) -> Result<ChannelOutcome, NotifyError> {
-    let payload = serde_json::to_string(body)
-        .map_err(|error| NotifyError::Validation(error.to_string()))?;
+    let payload =
+        serde_json::to_string(body).map_err(|error| NotifyError::Validation(error.to_string()))?;
     match client.send_with_headers("POST", url, headers, Some(&payload)) {
-        Ok(response) if (200..300).contains(&response.status) => Ok(ChannelOutcome::ok(1)),
+        Ok(response) if (200..300).contains(&response.status) => {
+            if known_business_failure(format, &response.body) {
+                return Ok(ChannelOutcome::failed(
+                    "provider_business_failure",
+                    false,
+                    Some("provider rejected notification".into()),
+                ));
+            }
+            Ok(ChannelOutcome::ok(1))
+        }
         Ok(response) => Ok(ChannelOutcome {
             success: false,
+            receipt: ReceiptStatus::Failed,
             error_code: Some(format!("http_{}", response.status)),
             retryable: response.status >= 500 || response.status == 429,
-            diagnostics: Some(truncate(&response.body, 300)),
+            diagnostics: Some(format!("HTTP status {}", response.status)),
             attempts: 1,
         }),
-        Err(error) => Ok(ChannelOutcome {
+        Err(_error) => Ok(ChannelOutcome {
             success: false,
+            receipt: ReceiptStatus::Failed,
             error_code: Some("transport_error".into()),
             retryable: true,
-            diagnostics: Some(truncate(&error, 300)),
+            diagnostics: None,
             attempts: 1,
         }),
     }
 }
 
-fn truncate(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        return value.to_owned();
-    }
-    value.chars().take(max).collect()
+fn known_business_failure(format: WireFormat, body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return matches!(
+            format,
+            WireFormat::WecomMarkdown
+                | WireFormat::Wechat
+                | WireFormat::DingtalkMarkdown
+                | WireFormat::Serverchan
+                | WireFormat::Telegram
+                | WireFormat::Pushover
+                | WireFormat::Pushplus
+        );
+    };
+    let success = match format {
+        WireFormat::WecomMarkdown
+        | WireFormat::Wechat
+        | WireFormat::DingtalkMarkdown
+        | WireFormat::Serverchan => value
+            .get("errcode")
+            .or_else(|| value.get("errno"))
+            .or_else(|| value.get("code"))
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|code| code == 0),
+        WireFormat::Telegram => value
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            .is_some_and(|ok| ok),
+        WireFormat::Pushover => value
+            .get("status")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|status| status == 1),
+        WireFormat::Pushplus => value
+            .get("code")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|code| code == 200),
+        _ => true,
+    };
+    matches!(
+        format,
+        WireFormat::WecomMarkdown
+            | WireFormat::Wechat
+            | WireFormat::DingtalkMarkdown
+            | WireFormat::Serverchan
+            | WireFormat::Telegram
+            | WireFormat::Pushover
+            | WireFormat::Pushplus
+    ) && !success
 }
 
 fn hmac_sha256_base64(secret: &str, message: &str) -> String {
@@ -179,8 +234,15 @@ impl HttpChannel {
                 let to_sign = format!("{timestamp}\n{secret}");
                 let sign = hmac_sha256_base64(secret, &to_sign);
                 let encoded = urlencode(&sign);
-                let sep = if self.config.url.contains('?') { '&' } else { '?' };
-                format!("{}{sep}timestamp={timestamp}&sign={encoded}", self.config.url)
+                let sep = if self.config.url.contains('?') {
+                    '&'
+                } else {
+                    '?'
+                };
+                format!(
+                    "{}{sep}timestamp={timestamp}&sign={encoded}",
+                    self.config.url
+                )
             }
             _ => self.config.url.clone(),
         }
@@ -257,7 +319,9 @@ impl HttpChannel {
                 "desp": content,
                 "options": {}
             }),
-            WireFormat::Astrbot => serde_json::json!({ "content": format!("{title}\n\n{content}") }),
+            WireFormat::Astrbot => {
+                serde_json::json!({ "content": format!("{title}\n\n{content}") })
+            }
             WireFormat::CustomWebhook => serde_json::json!({
                 "title": title,
                 "content": content,
@@ -319,7 +383,9 @@ impl NotificationChannel for HttpChannel {
         }
         let nonempty = |value: Option<&String>| value.is_some_and(|v| !v.trim().is_empty());
         match self.format {
-            WireFormat::Pushover => nonempty(self.config.token.as_ref()) && nonempty(self.config.chat_id.as_ref()),
+            WireFormat::Pushover => {
+                nonempty(self.config.token.as_ref()) && nonempty(self.config.chat_id.as_ref())
+            }
             WireFormat::Pushplus | WireFormat::Serverchan => nonempty(self.config.token.as_ref()),
             _ => true,
         }
@@ -343,7 +409,13 @@ impl NotificationChannel for HttpChannel {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
-        post_json(self.client.as_ref(), &url, &body, &header_pairs)
+        post_json(
+            self.client.as_ref(),
+            &url,
+            &body,
+            &header_pairs,
+            self.format,
+        )
     }
 }
 
@@ -371,7 +443,7 @@ mod tests {
         dsa_service_http::FixtureResponse {
             status: 200,
             headers: HashMap::new(),
-            body: "{\"ok\":true}".into(),
+            body: "{\"errcode\":0}".into(),
         }
     }
 
@@ -382,7 +454,10 @@ mod tests {
     #[tokio::test]
     async fn wecom_markdown_payload_shape() {
         let transport = Arc::new(FixtureTransport::default());
-        transport.add("POST https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k", ok());
+        transport.add(
+            "POST https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k",
+            ok(),
+        );
         let channel = HttpChannel::new(
             "wecom",
             "企业微信",
@@ -408,7 +483,9 @@ mod tests {
         .with_timestamp(1_700_000_000_000);
         // Signing produces an exact URL; assert the signature is deterministic.
         let url = channel.signed_url(0);
-        assert!(url.starts_with("https://oapi.dingtalk.com/robot/send?access_token=t&timestamp=1700000000000&sign="));
+        assert!(url.starts_with(
+            "https://oapi.dingtalk.com/robot/send?access_token=t&timestamp=1700000000000&sign="
+        ));
     }
 
     #[test]
@@ -421,13 +498,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn known_business_failure_is_not_success_on_http_2xx() {
+        struct ProviderResponse;
+        #[async_trait]
+        impl HttpClient for ProviderResponse {
+            fn send(
+                &self,
+                _m: &str,
+                _u: &str,
+                _b: Option<&str>,
+            ) -> Result<dsa_service_http::FixtureResponse, String> {
+                Ok(dsa_service_http::FixtureResponse {
+                    status: 200,
+                    headers: HashMap::new(),
+                    body: r#"{"ok":false,"error_code":401}"#.into(),
+                })
+            }
+        }
+        let channel = HttpChannel::new(
+            "telegram",
+            "Telegram",
+            WireFormat::Telegram,
+            HttpChannelConfig::new("https://example.test/send"),
+            Arc::new(ProviderResponse),
+        );
+        let outcome = channel.send(&message()).await.unwrap();
+        assert!(!outcome.success);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("provider_business_failure")
+        );
+        assert_eq!(outcome.receipt, ReceiptStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn transport_success_is_accepted_but_not_confirmed() {
+        let transport = Arc::new(FixtureTransport::default());
+        transport.add(
+            "POST https://example.test/hook",
+            dsa_service_http::FixtureResponse {
+                status: 202,
+                headers: HashMap::new(),
+                body: "queued".into(),
+            },
+        );
+        let channel = HttpChannel::new(
+            "webhook",
+            "Webhook",
+            WireFormat::CustomWebhook,
+            HttpChannelConfig::new("https://example.test/hook"),
+            transport,
+        );
+        let outcome = channel.send(&message()).await.unwrap();
+        assert!(outcome.success);
+        assert_eq!(outcome.receipt, ReceiptStatus::AcceptedUnconfirmed);
+    }
+
+    #[test]
+    fn known_provider_responses_require_a_typed_success_field() {
+        for (format, body) in [
+            (WireFormat::WecomMarkdown, "{}"),
+            (WireFormat::Wechat, r#"{"errcode":"0"}"#),
+            (WireFormat::DingtalkMarkdown, r#"{"errcode":null}"#),
+            (WireFormat::Serverchan, r#"{"code":"0"}"#),
+            (WireFormat::Telegram, r#"{"ok":"true"}"#),
+            (WireFormat::Pushover, r#"{"status":0}"#),
+            (WireFormat::Pushplus, r#"{"code":500}"#),
+        ] {
+            assert!(
+                known_business_failure(format, body),
+                "format={format:?} body={body}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn non_2xx_is_retryable_for_5xx_only() {
         struct Failing {
             status: u16,
         }
         #[async_trait]
         impl HttpClient for Failing {
-            fn send(&self, _m: &str, _u: &str, _b: Option<&str>) -> Result<dsa_service_http::FixtureResponse, String> {
+            fn send(
+                &self,
+                _m: &str,
+                _u: &str,
+                _b: Option<&str>,
+            ) -> Result<dsa_service_http::FixtureResponse, String> {
                 Ok(dsa_service_http::FixtureResponse {
                     status: self.status,
                     headers: HashMap::new(),

@@ -7,7 +7,9 @@ use std::time::Duration;
 use chrono::{Datelike, NaiveDateTime, NaiveTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{ChannelOutcome, ChannelRegistry, NotificationChannel, NotificationMessage};
+use crate::{
+    ChannelOutcome, ChannelRegistry, NotificationChannel, NotificationMessage, ReceiptStatus,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -69,14 +71,45 @@ fn parse_hhmm(value: &str) -> Option<NaiveTime> {
     NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ChannelAttempt {
     pub channel: String,
     pub success: bool,
+    pub receipt: ReceiptStatus,
     pub error_code: Option<String>,
     pub retryable: bool,
     pub attempts: u32,
     pub diagnostics: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChannelAttemptFields {
+    channel: String,
+    success: bool,
+    #[serde(default)]
+    receipt: Option<ReceiptStatus>,
+    error_code: Option<String>,
+    retryable: bool,
+    attempts: u32,
+    diagnostics: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ChannelAttempt {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = <ChannelAttemptFields as Deserialize>::deserialize(deserializer)?;
+        Ok(Self {
+            channel: fields.channel,
+            success: fields.success,
+            receipt: crate::receipt_for_legacy(fields.receipt, fields.success),
+            error_code: fields.error_code,
+            retryable: fields.retryable,
+            attempts: fields.attempts,
+            diagnostics: fields.diagnostics,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +205,7 @@ impl NotifyService {
                 attempts.push(ChannelAttempt {
                     channel: channel_id,
                     success: false,
+                    receipt: ReceiptStatus::Failed,
                     error_code: Some("channel_unavailable".into()),
                     retryable: false,
                     attempts: 0,
@@ -198,6 +232,7 @@ impl NotifyService {
                     Err(error) => {
                         outcome = Some(ChannelOutcome {
                             success: false,
+                            receipt: ReceiptStatus::Failed,
                             error_code: Some("transport_error".into()),
                             retryable: true,
                             diagnostics: Some(error.to_string()),
@@ -217,6 +252,7 @@ impl NotifyService {
             }
             let outcome = outcome.unwrap_or(ChannelOutcome {
                 success: false,
+                receipt: ReceiptStatus::Failed,
                 error_code: Some("no_attempt".into()),
                 retryable: false,
                 diagnostics: None,
@@ -228,6 +264,7 @@ impl NotifyService {
             attempts.push(ChannelAttempt {
                 channel: channel_id,
                 success: outcome.success,
+                receipt: outcome.receipt,
                 error_code: outcome.error_code,
                 retryable: outcome.retryable,
                 attempts: outcome.attempts.max(attempt_count),
@@ -235,6 +272,11 @@ impl NotifyService {
             });
         }
 
+        if options.dedupe && !delivered {
+            if let Some(key) = key {
+                self.seen.lock().expect("dedupe set poisoned").remove(&key);
+            }
+        }
         DispatchResult {
             delivered,
             suppressed: None,
@@ -287,6 +329,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_receipt_payloads_deserialize_from_success() {
+        let outcome: ChannelOutcome =
+            serde_json::from_str(r#"{"success":false,"retryable":false}"#).unwrap();
+        assert_eq!(outcome.receipt, ReceiptStatus::Failed);
+
+        let result: DispatchResult = serde_json::from_str(
+            r#"{"delivered":true,"suppressed":null,"attempts":[{"channel":"email","success":true,"error_code":null,"retryable":false,"attempts":1,"diagnostics":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            result.attempts[0].receipt,
+            ReceiptStatus::AcceptedUnconfirmed
+        );
+    }
+
     #[tokio::test]
     async fn retries_transient_failures_then_succeeds() {
         let registry = ChannelRegistry::default();
@@ -312,6 +370,49 @@ mod tests {
             .await;
         assert!(result.delivered);
         assert_eq!(result.attempts[0].attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn failed_dispatch_does_not_consume_idempotency_key() {
+        struct AlwaysFail {
+            calls: AtomicU32,
+        }
+        #[async_trait]
+        impl NotificationChannel for AlwaysFail {
+            fn id(&self) -> &str {
+                "always-fail"
+            }
+            fn display_name(&self) -> &str {
+                "Always fail"
+            }
+            async fn send(&self, _message: &NotificationMessage) -> ChannelResult {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ChannelOutcome::failed("smtp_connection", false, None))
+            }
+        }
+        let registry = ChannelRegistry::default();
+        let channel = Arc::new(AlwaysFail {
+            calls: AtomicU32::new(0),
+        });
+        registry.register(channel.clone());
+        let service = NotifyService::new(registry);
+        let mut message = NotificationMessage::new("t", "c");
+        message.idempotency_key = Some("retry-me".into());
+        let options = SendOptions {
+            channels: vec!["always-fail".into()],
+            dedupe: true,
+            ..Default::default()
+        };
+        let first = service
+            .dispatch(&message, &options, Utc::now().naive_utc())
+            .await;
+        assert!(!first.delivered);
+        let second = service
+            .dispatch(&message, &options, Utc::now().naive_utc())
+            .await;
+        assert!(!second.delivered);
+        assert_eq!(second.suppressed, None);
+        assert_eq!(channel.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -349,7 +450,11 @@ mod tests {
             .and_time(NaiveTime::from_hms_opt(10, 0, 0).unwrap());
         assert!(service.dispatch(&message, &dedupe, day).await.delivered);
         assert_eq!(
-            service.dispatch(&message, &dedupe, day).await.suppressed.as_deref(),
+            service
+                .dispatch(&message, &dedupe, day)
+                .await
+                .suppressed
+                .as_deref(),
             Some("duplicate")
         );
     }
@@ -358,7 +463,10 @@ mod tests {
     fn template_placeholder_replacement() {
         let rendered = render_template(
             "你好 {{name}}，收益 {{pct}}%",
-            &[("name".into(), "张三".into()), ("pct".into(), "+2.1".into())],
+            &[
+                ("name".into(), "张三".into()),
+                ("pct".into(), "+2.1".into()),
+            ],
         );
         assert_eq!(rendered, "你好 张三，收益 +2.1%");
     }

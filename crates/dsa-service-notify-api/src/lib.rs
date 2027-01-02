@@ -124,7 +124,7 @@ mod tests {
             FixtureResponse {
                 status: 200,
                 headers: HashMap::new(),
-                body: "{\"ok\":true}".into(),
+                body: "{\"errcode\":0}".into(),
             },
         );
         core.registry.register(Arc::new(notify_core::channels::HttpChannel::new(
