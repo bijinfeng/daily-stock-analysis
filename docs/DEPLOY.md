@@ -60,6 +60,15 @@ just package-web    # nsh package --target web → .nsh/out/Daily Stock Analysis
 ```
 
 产物为 `index.html` + 按内容命名的静态资源，可直接放到任意静态服务器 / CDN。
+部署挂载路径必须在打包前通过 `nsh.json` 的 `web.base` 配置（保留末尾 `/`）：
+默认根部署为 `/`；部署到 `/console/` 时改为 `/console/` 后重新打包，并将产物托管在该路径。
+静态服务器的 history 回退也须指向同一挂载路径的 `index.html`
+（根部署为 `/index.html`，子路径部署为 `/console/index.html`），且不重写真实静态资源。
+`web-host.js` 将该可信配置传入启动参数 `deploymentBase`，使导航和登录返回保持在部署内；
+不会把请求中的未知页面路径、query 或 hash 当作部署路径。仅把根部署的包复制到子目录并不够。
+部署路径回归测试：`node --experimental-vm-modules --test tests/web-bootstrap.test.mjs`；
+它运行实际打包生成的 bootstrap、生产 host 和编译后的 router，渲染/WASM 使用替身。
+
 API 地址通过 `DSA_API_BASE` 在构建期指定；同源部署时由反向代理把 `/api/` 转发到
 `dsa-server`（见 `deploy/nginx.conf` 与 `docker-compose.yml`）。
 

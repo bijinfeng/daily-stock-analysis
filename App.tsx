@@ -14,7 +14,7 @@ import { HoldingsPage } from "./src/pages/holdings-page";
 import { ScreenerPage } from "./src/pages/screener-page";
 import { SignalsPage } from "./src/pages/signals-page";
 import { UsagePage } from "./src/pages/usage-page";
-import { initRouter, navigate, route, unknownRoute } from "./src/router";
+import { initRouter, navigate, route, routeUrl, unknownRoute, redirectToLogin, returnFromLogin } from "./src/router";
 import { restorePreferences } from "./src/store";
 import { getServerOverride, resolveServerBase, restoreServerConfig, serverConfigRevision } from "./src/server-config";
 import {
@@ -24,7 +24,6 @@ import {
   startEmbeddedServer,
 } from "./src/embedded-server";
 import { fetchAuthStatus, errorMessage, logout } from "./src/api";
-import type { RouteId } from "./src/routes";
 import { checkForUpdate as checkAppUpdate, setDiscoveredUpdate } from "./src/updater";
 
 function App() {
@@ -40,7 +39,6 @@ function App() {
   const authTick = signal(0);
   const authOverride = signal<boolean | null>(null);
   const authInitialized = signal(false);
-  const returnRoute = signal<RouteId>("home");
   const resetAgentIdentity = () => {
     agentWorkspace.reset();
     query.set("");
@@ -63,10 +61,9 @@ function App() {
       if (epoch !== agentWorkspace.epoch()) return null;
       if (status.authEnabled && !status.loggedIn) {
         resetAgentIdentity();
-        if (route() !== "login") {
-          returnRoute.set(route());
-          navigate("login");
-        }
+        // A successful login is optimistic only until the next authoritative
+        // response, even when the backend address/identity did not change.
+        authOverride.set(null);
       }
       return status;
     } catch {
@@ -114,19 +111,24 @@ function App() {
     authOverride() === false ||
     (authOverride() === null && auth()?.authEnabled === true && auth()?.loggedIn === false);
 
+  // Also guard address moves after the initial auth request (back/forward or
+  // typed links). The complete return lives in the login URL, surviving reload.
+  effect(() => {
+    routeUrl();
+    if (needsLogin() && route() !== "login") redirectToLogin();
+  });
+
   const enterFromLogin = () => {
     resetAgentIdentity();
     authOverride.set(true);
-    const target = returnRoute();
-    returnRoute.set("home");
-    navigate(target);
+    returnFromLogin();
     authTick.set(authTick() + 1);
   };
 
   const afterLogout = () => {
     resetAgentIdentity();
     authOverride.set(false);
-    navigate("login");
+    navigate("login", { history: "replace" });
     authTick.set(authTick() + 1);
   };
 

@@ -38,6 +38,19 @@ export const ROUTE_SEGMENTS: Record<RouteId, string> = {
 
 export const ROUTE_IDS = Object.keys(ROUTE_SEGMENTS) as RouteId[];
 
+/** Historical public links remain addresses for the same pages. */
+export const LEGACY_ROUTE_SEGMENTS: Record<string, RouteId> = {
+  chat: "agent",
+  screening: "screener",
+  "decision-signals": "signals",
+};
+
+export function routeIdForSegment(segment: string): RouteId | null {
+  return ROUTE_IDS.find((id) => ROUTE_SEGMENTS[id] === segment)
+    ?? (Object.prototype.hasOwnProperty.call(LEGACY_ROUTE_SEGMENTS, segment)
+      ? LEGACY_ROUTE_SEGMENTS[segment]! : null);
+}
+
 export const ROUTE_TITLES: Record<RouteId, string> = {
   home: "今日概览",
   agent: "策略问股",

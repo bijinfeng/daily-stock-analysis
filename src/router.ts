@@ -1,132 +1,165 @@
-/**
- * The page shown, kept in the address's path on the web (`/portfolio`,
- * `/backtest`), so a page can be linked and the browser's back and forward
- * move between pages. The base is wherever the site is served from (a local
- * preview, Pages, a domain of its own), found from the address at launch.
- * Native hosts have no address: the page lives in `route` alone.
- *
- * This follows the router of the official `nsh-ui` gallery: one signal holds
- * the page, the route table in `routes.ts` supplies the address segments, and
- * `UrlScheme` mirrors the signal into the address (see NSH's `UrlScheme` and
- * the gallery's `gallery/router.ts`).
- */
+/** Route identity and the complete address are separate: aliases, query and
+ * fragments survive address moves, while page dispatch still uses RouteId. */
+import { host, signal, UrlScheme } from "nsh";
+import { ROUTE_SEGMENTS, routeIdForSegment, type RouteId } from "./routes";
 
-import { signal, UrlScheme } from "nsh";
-import { ROUTE_IDS, ROUTE_SEGMENTS, type RouteId } from "./routes";
-
-/** An address in its parts: `origin` (`https://host`) and `path`. */
 function parse(url: string) {
   const m = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(url);
-  return { origin: m?.[1] ?? "", path: m?.[2] || "/" };
+  return { origin: m?.[1] ?? "", path: m?.[2] || "/", search: m?.[3] ?? "", hash: m?.[4] ?? "" };
+}
+
+/** Prefer the embedding host's explicit deploymentBase (a root-relative path).
+ * NSH exposes the current address, not a document/base element. A pathname alone
+ * cannot distinguish /console from an unknown page. Without host metadata only
+ * a recognized page suffix supplies a compatibility hint; otherwise use root.
+ * In particular, an arbitrary trailing slash must never establish a new base. */
+export function deploymentBaseOf(path: string, trustedBase?: unknown): string {
+  if (typeof trustedBase === "string" && /^\/(?:[^/?#%\\\\\s]+\/)*[^/?#%\\\\\s]*$/.test(trustedBase)
+    && !trustedBase.split("/").some((part) => part === "." || part === "..")) {
+    return trustedBase.replace(/\/?$/, "/");
+  }
+  const parts = path.split("/").filter(Boolean);
+  const last = parts[parts.length - 1] ?? "";
+  if (!last || !routeIdForSegment(last)) return "/";
+  parts.pop();
+  return `/${parts.map((part) => `${part}/`).join("")}`;
+}
+
+export function resolveRouteAddress(url: string, deploymentBase: string) {
+  const at = parse(url);
+  const relative = at.path + at.search + at.hash;
+  const tail = at.path === deploymentBase.slice(0, -1) ? ""
+    : at.path.startsWith(deploymentBase) ? at.path.slice(deploymentBase.length).replace(/\/$/, "") : null;
+  const id = tail !== null ? routeIdForSegment(tail) : null;
+  return { relative, id: id ?? "home" as RouteId, unknown: id === null };
 }
 
 let origin = "";
 let base = "/";
-
 const routeSignal = signal<RouteId>("home");
+const urlSignal = signal("/");
 const mobileNavSignal = signal(false);
 const unknownSignal = signal(false);
-
 export const route = () => routeSignal();
+export const routeUrl = () => urlSignal();
 export const mobileNavOpen = () => mobileNavSignal();
 export const unknownRoute = () => unknownSignal();
+export function setMobileNavOpen(open: boolean) { mobileNavSignal.set(open); }
 
-export function setMobileNavOpen(open: boolean) {
-  mobileNavSignal.set(open);
+function show(relative: string) {
+  const at = resolveRouteAddress(relative, base);
+  urlSignal.set(at.relative);
+  unknownSignal.set(at.unknown);
+  routeSignal.set(at.id);
 }
 
-/** The page a path shows: its last segment when that names a page, else home. */
-function idOf(path: string): RouteId {
-  const last = path.split("/").filter(Boolean).pop() ?? "";
-  for (const id of ROUTE_IDS) {
-    const segment = ROUTE_SEGMENTS[id];
-    if (segment && last === segment) return id;
-  }
-  return "home";
-}
-
-/** The base the site is served from: the launch path without its page segment. */
-function baseOf(path: string): string {
-  const segments = path.split("/").filter(Boolean);
-  const last = segments[segments.length - 1] ?? "";
-  if (ROUTE_IDS.some((id) => ROUTE_SEGMENTS[id] === last && last !== "")) segments.pop();
-  return `/${segments.map((s) => `${s}/`).join("")}`;
-}
-
-/** The full address of page `id` (the home page is the base itself). */
-function urlOf(id: RouteId): string {
-  return `${origin}${base}${ROUTE_SEGMENTS[id]}`;
-}
-
-function hasKnownTail(path: string): boolean {
-  const last = path.split("/").filter(Boolean).pop() ?? "";
-  if (!last) return true;
-  return ROUTE_IDS.some((id) => ROUTE_SEGMENTS[id] === last);
-}
-
-/** Follows an address the app did not set itself (launch, back/forward, typing). */
-function follow(url: string) {
+/** Shared by real address events and the headless history-event test bridge.
+ * The launch origin/base are deliberately not re-inferred on later moves. */
+export function handleAddressChange(url: string) {
   const at = parse(url);
-  origin = at.origin;
-  base = baseOf(at.path);
-  routeSignal.set(idOf(at.path));
-  unknownSignal.set(!hasKnownTail(at.path));
+  if (at.origin && at.origin.toLowerCase() !== origin.toLowerCase()) return;
+  // Closing a mobile sheet can pop its modal entry at the unchanged address.
+  // That is not a newer page intent; keep the pending page until onClose.
+  if (pendingNavigation?.from === url) return;
+  pendingNavigation = null;
+  show(at.path + at.search + at.hash);
 }
 
 let started = false;
-
-/**
- * Reads the launch address once and listens to later address moves. The web
- * moves the address on back/forward and typed fragments; an `open` link (a
- * scheme the app claims, or a forward to a page of an earlier load) names a
- * page without changing the base. The `open` event is seen before the first
- * `url()` on some hosts, so it resolves the page on its own.
- */
 export function initRouter() {
   if (started) return;
   started = true;
-  UrlScheme.on("change", ({ url }) => follow(url));
+  UrlScheme.on("change", ({ url }) => handleAddressChange(url));
   UrlScheme.on("open", ({ url }) => {
+    // Web Forward can arrive as open, not change. It is a complete address;
+    // only claimed custom schemes name a page independent of the web base.
+    if (/^https?:\/\//i.test(url)) {
+      handleAddressChange(url);
+      return;
+    }
     const at = parse(url);
-    routeSignal.set(idOf(at.path));
-    unknownSignal.set(!hasKnownTail(at.path));
+    const tail = at.path.split("/").filter(Boolean).pop() ?? "";
+    const id = routeIdForSegment(tail);
+    show(`${base}${id ? tail : "__unknown__"}${at.search}${at.hash}`);
   });
   const url = UrlScheme.url();
-  if (url) follow(url);
-}
-
-let pendingUrl: string | null = null;
-
-/** Pushes the address of a navigation made while the mobile sheet was open,
- * after the sheet's modal layer has unwound its own history entry. */
-export function flushPendingNavigation() {
-  const target = pendingUrl;
-  pendingUrl = null;
-  if (!target) return;
-  const current = UrlScheme.url();
-  if (current && current !== target) {
-    UrlScheme.setUrl(target, { history: "push" });
+  if (url) {
+    const at = parse(url);
+    origin = at.origin;
+    base = deploymentBaseOf(at.path, (host.params as { deploymentBase?: unknown } | null)?.deploymentBase);
+    show(at.path + at.search + at.hash);
   }
 }
 
-/** Shows page `id`, as a new entry of the browser's history on the web. */
-export function navigate(id: RouteId) {
-  unknownSignal.set(false);
-  if (id !== route()) routeSignal.set(id);
-  const target = urlOf(id);
-  if (mobileNavOpen()) {
-    // The sheet is a modal layer that pushes a history entry of its own and
-    // unwinds it with history.go(-1) when it closes; pushing the page address
-    // before that would be undone. Close the sheet and push on its onClose.
-    pendingUrl = target;
+type NavigationOptions = { history?: "push" | "replace" };
+let pendingNavigation: { target: string; from: string | null; history: "push" | "replace" } | null = null;
+export function flushPendingNavigation() {
+  const pending = pendingNavigation;
+  pendingNavigation = null;
+  if (pending && UrlScheme.url() && UrlScheme.url() !== pending.target) {
+    UrlScheme.setUrl(pending.target, { history: pending.history });
+  }
+}
+
+function navigateAddress(relative: string, options: NavigationOptions = {}) {
+  // A newer intent supersedes the pending destination, not the sheet unwind.
+  const pending = pendingNavigation;
+  show(relative);
+  const target = origin + relative;
+  const history = options.history ?? "push";
+  if (mobileNavOpen() || pending) {
+    // Keep the original sheet address until its delayed pop and onClose flush.
+    pendingNavigation = { target, from: pending ? pending.from : UrlScheme.url(), history };
     mobileNavSignal.set(false);
     return;
   }
-  const current = UrlScheme.url();
-  // Always mirror the route into the address, even when the in-memory page
-  // already changed: otherwise a reload falls back to the old path.
-  if (current && current !== target) {
-    UrlScheme.setUrl(target, { history: "push" });
-  }
+  if (UrlScheme.url() && UrlScheme.url() !== target) UrlScheme.setUrl(target, { history });
   mobileNavSignal.set(false);
+}
+export function navigate(id: RouteId, options: NavigationOptions = {}) {
+  navigateAddress(`${base}${ROUTE_SEGMENTS[id]}`, options);
+}
+
+/** Auth returns accept only an absolute-path relative URL inside this deployment.
+ * Never resolve an untrusted value against the browser origin: that would also
+ * accept protocol-relative addresses, backslashes and normalized traversal. */
+export function validateReturnTarget(candidate: string, deploymentBase: string): string | null {
+  if (!candidate.startsWith("/") || candidate.startsWith("//") || /[\\\\\u0000-\u0020\u007f]/.test(candidate)) return null;
+  const at = parse(candidate);
+  if (at.origin || !(at.path === deploymentBase.slice(0, -1) || at.path.startsWith(deploymentBase))) return null;
+  try {
+    for (const segment of at.path.split("/")) {
+      const decoded = decodeURIComponent(segment);
+      if (decoded === "." || decoded === ".." || /[/%\\\\\u0000-\u0020\u007f]/.test(decoded)) return null;
+    }
+  } catch { return null; }
+  if (resolveRouteAddress(candidate, deploymentBase).id === "login") return null;
+  return candidate;
+}
+
+export function loginReturnTarget(loginUrl: string, deploymentBase: string): string | null {
+  const query = parse(loginUrl).search.slice(1);
+  // New links use return; keep original redirect bookmarks working. A present
+  // but invalid return must not fall through to another destination.
+  for (const key of ["return", "redirect"]) {
+    for (const entry of query.split("&")) {
+      const equals = entry.indexOf("=");
+      if (entry.slice(0, equals) !== key) continue;
+      try {
+        return validateReturnTarget(decodeURIComponent(entry.slice(equals + 1).replace(/\+/g, " ")), deploymentBase);
+      } catch { return null; }
+    }
+  }
+  return null;
+}
+
+export function redirectToLogin() {
+  if (route() === "login") return;
+  const target = validateReturnTarget(routeUrl(), base);
+  navigateAddress(`${base}login${target ? `?return=${encodeURIComponent(target)}` : ""}`, { history: "replace" });
+}
+
+export function returnFromLogin() {
+  const target = loginReturnTarget(routeUrl(), base) ?? base;
+  navigateAddress(target, { history: "replace" });
 }
