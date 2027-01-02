@@ -120,6 +120,15 @@ export function navigate(id: RouteId, options: NavigationOptions = {}) {
   navigateAddress(`${base}${ROUTE_SEGMENTS[id]}`, options);
 }
 
+/** Replace only this page's query, retaining its alias, deployment path and hash.
+ * Callers supply a whitelisted codec result, never a destination URL. */
+export function navigateQuery(query: string, options: NavigationOptions = {}) {
+  if (/[?#\\\\\u0000-\u0020\u007f]/.test(query)) return;
+  const at = parse(routeUrl());
+  const relative = `${at.path}${query ? `?${query}` : ""}${at.hash}`;
+  if (relative !== routeUrl()) navigateAddress(relative, options);
+}
+
 /** Auth returns accept only an absolute-path relative URL inside this deployment.
  * Never resolve an untrusted value against the browser origin: that would also
  * accept protocol-relative addresses, backslashes and normalized traversal. */
