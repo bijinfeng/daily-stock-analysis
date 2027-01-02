@@ -17,7 +17,7 @@ use dsa_service_config::{
 use dsa_service_storage::Database;
 use market_core::{DailyBar, MarketData, MarketRegistry, ProviderOperation, Quote};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 struct HistoryQuery {
@@ -109,6 +109,9 @@ async fn data_overview(
                         "daily_history": registry.provider(&health.id).is_some_and(|provider| {
                             provider.supports(&symbol, ProviderOperation::History)
                         }),
+                        "institutional_flow": registry.provider(&health.id).is_some_and(|provider| {
+                            provider.supports_institutional_flow(&symbol)
+                        }),
                     })
                 })
                 .collect()
@@ -146,6 +149,10 @@ async fn data_overview(
             "sqlite_history_fallback": registry.as_ref().is_some_and(|registry| {
                 registry.has_history_store()
             }),
+            "institutional_flow": registry.as_ref().is_some_and(|registry| {
+                registry.ids().iter().filter_map(|id| registry.provider(id))
+                    .any(|provider| provider.supports_institutional_flow(&symbol))
+            }),
             "intraday": false,
             "fundamentals": false,
             "news": false,
@@ -169,7 +176,13 @@ fn dataset_stats(db: &Database) -> Vec<Value> {
         .query_row(
             "SELECT COUNT(*), MIN(date), MAX(date) FROM stock_daily",
             [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
         )
         .unwrap_or((0, None, None));
     vec![
@@ -228,8 +241,7 @@ async fn add_to_watchlist(
         .any(|existing| watchlist_match_key(existing) == key)
     {
         codes.push(code.clone());
-        save_watchlist(&db, &codes)
-            .map_err(|error| ApiError::internal_error(error.to_string()))?;
+        save_watchlist(&db, &codes).map_err(|error| ApiError::internal_error(error.to_string()))?;
     }
     Ok(watchlist_response(codes, format!("已加入 {code}")))
 }
@@ -244,8 +256,7 @@ async fn remove_from_watchlist(
     let key = watchlist_match_key(&code);
     let mut codes = load_watchlist(&db);
     codes.retain(|existing| watchlist_match_key(existing) != key);
-    save_watchlist(&db, &codes)
-        .map_err(|error| ApiError::internal_error(error.to_string()))?;
+    save_watchlist(&db, &codes).map_err(|error| ApiError::internal_error(error.to_string()))?;
     Ok(watchlist_response(codes, format!("已移除 {code}")))
 }
 
@@ -256,8 +267,8 @@ struct ParseImportJson {
 
 fn parse_stock_codes(text: &str) -> Vec<Value> {
     const STOP_WORDS: &[&str] = &[
-        "CODE", "NAME", "SYMBOL", "PRICE", "DATE", "CSV", "TEXT", "STOCK", "BUY", "SELL",
-        "USD", "CNY", "HKD", "QTY", "FEE", "TAX", "OPEN", "HIGH", "LOW", "CLOSE",
+        "CODE", "NAME", "SYMBOL", "PRICE", "DATE", "CSV", "TEXT", "STOCK", "BUY", "SELL", "USD",
+        "CNY", "HKD", "QTY", "FEE", "TAX", "OPEN", "HIGH", "LOW", "CLOSE",
     ];
     let mut seen = std::collections::BTreeSet::new();
     let mut items = Vec::new();
@@ -317,7 +328,8 @@ async fn parse_import(request: Request) -> Result<Json<Value>, ApiError> {
                 break;
             }
         }
-        content.ok_or_else(|| ApiError::bad_request_code("bad_request", "file field is required"))?
+        content
+            .ok_or_else(|| ApiError::bad_request_code("bad_request", "file field is required"))?
     } else {
         return Err(ApiError::bad_request(
             "use application/json {\"text\":\"...\"} or multipart/form-data file",
@@ -402,7 +414,9 @@ async fn profile(
 ) -> Result<Json<Value>, ApiError> {
     let code = validate_code(&stock_code)?;
     if !(1..=365).contains(&query.history_days) {
-        return Err(ApiError::unprocessable("history_days must be between 1 and 365"));
+        return Err(ApiError::unprocessable(
+            "history_days must be between 1 and 365",
+        ));
     }
     let generated_at = Utc::now().to_rfc3339();
     let Some(db) = state.extension::<Database>() else {
@@ -573,26 +587,32 @@ async fn profile(
 }
 
 fn registry(state: &ApiState) -> Result<Arc<MarketRegistry>, ApiError> {
-    state.extension::<MarketRegistry>().ok_or_else(|| {
-        ApiError::service_unavailable("market data service is not available")
-    })
+    state
+        .extension::<MarketRegistry>()
+        .ok_or_else(|| ApiError::service_unavailable("market data service is not available"))
 }
 
 fn validate_code(raw: &str) -> Result<String, ApiError> {
     let code = raw.trim();
     if code.is_empty()
         || code.len() > 32
-        || !code.chars().all(|c| {
-            c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'
-        })
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
     {
         return Err(ApiError::bad_request("invalid stock code"));
     }
     Ok(code.to_owned())
 }
 
-async fn lookup_quote(registry: &MarketRegistry, code: &str) -> Result<MarketData<Quote>, ApiError> {
-    registry.lookup_quote_with_metadata(code).await.map_err(map_provider_error)
+async fn lookup_quote(
+    registry: &MarketRegistry,
+    code: &str,
+) -> Result<MarketData<Quote>, ApiError> {
+    registry
+        .lookup_quote_with_metadata(code)
+        .await
+        .map_err(map_provider_error)
 }
 
 async fn lookup_history(
@@ -645,14 +665,8 @@ fn price_adjustment_for(bars: &[DailyBar]) -> &'static str {
         .map(|bar| bar.source.as_str())
         .unwrap_or_default();
     match source {
-        "market.efinance"
-        | "market.akshare"
-        | "market.baostock"
-        | "market.tencent"
-        | "market.eastmoney"
-        | "market.tickflow"
-        | "market.futu"
-        | "market.longbridge"
+        "market.efinance" | "market.akshare" | "market.baostock" | "market.tencent"
+        | "market.eastmoney" | "market.tickflow" | "market.futu" | "market.longbridge"
         | "market.yfinance" => "qfq",
         _ => "none",
     }
@@ -663,11 +677,23 @@ pub fn routes() -> Router<Arc<ApiState>> {
     Router::new()
         .route("/api/v1/data/overview", get(data_overview))
         .route("/api/v1/data/capabilities", get(data_overview))
-        .route("/api/v1/stocks/extract-from-image", axum::routing::post(extract_from_image))
-        .route("/api/v1/stocks/parse-import", axum::routing::post(parse_import))
+        .route(
+            "/api/v1/stocks/extract-from-image",
+            axum::routing::post(extract_from_image),
+        )
+        .route(
+            "/api/v1/stocks/parse-import",
+            axum::routing::post(parse_import),
+        )
         .route("/api/v1/stocks/watchlist", get(get_watchlist))
-        .route("/api/v1/stocks/watchlist/add", axum::routing::post(add_to_watchlist))
-        .route("/api/v1/stocks/watchlist/remove", axum::routing::post(remove_from_watchlist))
+        .route(
+            "/api/v1/stocks/watchlist/add",
+            axum::routing::post(add_to_watchlist),
+        )
+        .route(
+            "/api/v1/stocks/watchlist/remove",
+            axum::routing::post(remove_from_watchlist),
+        )
         .route("/api/v1/stocks/{stock_code}/profile", get(profile))
         .route("/api/v1/stocks/{stock_code}/quote", get(quote))
         .route("/api/v1/stocks/{stock_code}/history", get(history))
@@ -679,18 +705,16 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::Request;
-    use dsa_plugin_api::Result as PluginResult;
-    use dsa_plugin_host::PluginHost;
     use axum::http::StatusCode;
     use axum::response::Response;
-    use dsa_service_api::{router_with, AuthState, DesktopProof};
+    use dsa_plugin_api::Result as PluginResult;
+    use dsa_plugin_host::PluginHost;
+    use dsa_service_api::{AuthState, DesktopProof, router_with};
     use dsa_ui_api::UiRegistry;
     use http_body_util::BodyExt;
-    use market_core::{
-        DailyBar, MarketDataProvider, MarketRegistry, ProviderHealth, Quote,
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use market_core::{DailyBar, MarketDataProvider, MarketRegistry, ProviderHealth, Quote};
     use std::sync::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
 
     struct Stub {
@@ -774,6 +798,106 @@ mod tests {
                 last_error: None,
             }
         }
+    }
+
+    struct FlowOnly;
+
+    #[async_trait]
+    impl MarketDataProvider for FlowOnly {
+        fn id(&self) -> &str {
+            "market.a_flow_only"
+        }
+        fn supports(&self, _: &str, _: ProviderOperation) -> bool {
+            false
+        }
+        fn supports_institutional_flow(&self, symbol: &str) -> bool {
+            symbol.ends_with(".TW")
+        }
+        async fn quote(&self, _: &str) -> PluginResult<Quote> {
+            panic!("non-price feed must never be selected for a quote")
+        }
+        async fn history(&self, _: &str, _: usize) -> PluginResult<Vec<DailyBar>> {
+            panic!("non-price feed must never be selected for OHLC")
+        }
+        fn health(&self) -> ProviderHealth {
+            ProviderHealth {
+                id: self.id().into(),
+                healthy: true,
+                latency_ms: None,
+                last_error: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_only_capability_never_becomes_an_http_price_or_history() {
+        let registry = Arc::new(MarketRegistry::default());
+        registry.register(Arc::new(FlowOnly));
+        let app = router_with(test_state(registry.clone()), routes());
+        for operation in ["quote", "history"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/stocks/2330.TW/{operation}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = body_json(response).await;
+            assert_eq!(body["current_price"], Value::Null);
+            assert_eq!(body["data"], Value::Null);
+        }
+        for (symbol, enabled, expected) in [
+            ("2330.TW", true, true),
+            ("AAPL", true, false),
+            ("2330.TW", false, false),
+        ] {
+            registry.set_enabled("market.a_flow_only", enabled);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/data/capabilities?symbol={symbol}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = body_json(response).await;
+            assert_eq!(body["capabilities"]["realtime_quote"], false);
+            assert_eq!(body["capabilities"]["daily_history"], false);
+            assert_eq!(body["capabilities"]["institutional_flow"], expected);
+            assert_eq!(body["providers"][0]["institutional_flow"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn quote_fallback_skips_supplementary_feed_and_uses_price_provider() {
+        let registry = Arc::new(MarketRegistry::default());
+        registry.register(Arc::new(FlowOnly));
+        registry.register(Arc::new(Stub {
+            id: "market.z_price",
+            fail: false,
+            quote_calls: Arc::new(AtomicUsize::new(0)),
+            history_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let app = router_with(test_state(registry), routes());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stocks/2330.TW/quote")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["current_price"], 1728.0);
+        assert_eq!(body["freshness"]["source"], "market.z_price");
     }
 
     fn test_state(registry: Arc<MarketRegistry>) -> Arc<ApiState> {
@@ -949,11 +1073,13 @@ mod tests {
             assert_eq!(providers[0]["id"], "market.primary");
             assert_eq!(providers[0]["enabled"], true);
             assert_eq!(providers[0]["healthy"], true);
-            assert!(body["provider_order"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|id| id == "market.primary"));
+            assert!(
+                body["provider_order"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == "market.primary")
+            );
             let datasets = body["datasets"].as_array().unwrap();
             assert!(datasets.iter().any(|dataset| {
                 dataset["name"] == "stock_daily" && dataset["rows"].as_i64() == Some(0)
