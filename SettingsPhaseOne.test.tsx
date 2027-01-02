@@ -32,7 +32,7 @@ test("a replacement secret sharing the saved prefix is submitted intact", async 
     expect(app.value("label:配置值 llm_api_key") === prefix).toBe(true);
   }
   await app.press("label:保存系统配置");
-  await app.waitFor("已保存 1 项配置。服务商及通知等配置可能需要重启服务端后生效。");
+  await app.waitFor("已保存 1 项配置。运行时生效状态未确认。");
   expect(intact).toBe(true);
 });
 

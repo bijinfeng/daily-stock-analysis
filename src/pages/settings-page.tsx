@@ -58,6 +58,10 @@ import {
 import { Button, Input, NumberInput, Select, Switch, TabsTrigger, Textarea } from "../components/ui";
 import {
   applyLegacyImport,
+  request,
+  type SystemConfigResponse,
+  type SystemConfigUpdateResult,
+  type SystemConfigImportResult,
   errorMessage,
   fetchAgentModels,
   fetchAgentStatus,
@@ -866,9 +870,41 @@ function errorStatus(error: unknown): number | null {
   return null;
 }
 
+// Settings-local extensions mirror system-api's schema/effective contract. The
+// general API types stay unchanged until the rest of the client adopts it.
+type SettingsField = ConfigSchemaField & { enum?: string[]; items?: { enum?: string[] }; allowed_keys?: string[] };
+type EffectiveField = { key: string; status: "applied" | "restart_required" | "failed"; supported: boolean; reason: string };
+type SettingsEffective = { fields: EffectiveField[]; reloaded: boolean; partially_applied: boolean; restart_required: boolean };
+type SettingsConfig = SystemConfigResponse & { effective?: SettingsEffective; capabilities?: { raw_backup: boolean; raw_backup_reason?: string } };
+type DraftProbe = { success: boolean; supported?: boolean; error_code?: string; retryable?: boolean; models?: string[] };
+
+function effectiveLabel(field: EffectiveField): string {
+  if (!field.supported) return "不支持";
+  if (field.status === "applied") return "已生效";
+  if (field.status === "restart_required") return "待重启";
+  return "应用失败";
+}
+function effectiveTone(field: EffectiveField): BadgeVariant {
+  if (!field.supported) return "secondary";
+  return field.status === "applied" ? "success" : field.status === "restart_required" ? "warning" : "destructive";
+}
+function effectiveSummary(value?: SettingsEffective | null): string {
+  if (!value || !value.fields.length) return "运行时生效状态未确认。";
+  if (value.partially_applied) return "部分生效";
+  if (value.reloaded) return "全部生效";
+  if (value.restart_required) return "存在待重启配置";
+  return "未确认生效，请查看逐项结果";
+}
+function settingsFailure(error: unknown): string {
+  if (error && typeof error === "object" && "code" in error && error.code === "saved_secret_destination_changed") {
+    return "目标已改变：请清空或替换旧密钥、密钥数组及认证请求头后重试。";
+  }
+  return configFailureMessage(error);
+}
+
 function SystemConfigPanel() {
   const refreshTick = signal(0);
-  const config = resource(refreshTick, async (_tick, { signal: abort }) => fetchSystemConfig(abort));
+  const config = resource(refreshTick, async (_tick, { signal: abort }) => fetchSystemConfig(abort) as Promise<SettingsConfig>);
   const schema = resource(async ({ signal: abort }) => fetchSystemConfigSchema(abort));
   const draft = signal<Record<string, string>>({});
   const addedKey = signal("");
@@ -883,8 +919,13 @@ function SystemConfigPanel() {
   const showFieldHelp = signal(false);
   const importPreview = signal<{ content: string; version?: string; keys: string[]; ignored: number } | null>(null);
   const importConfirmOpen = signal(false);
-
-  const fields = (): ConfigSchemaField[] => schema()?.fields ?? config()?.schema?.fields ?? [];
+  // A write result is evidence for that operation, not the subsequent GET's old
+  // snapshot. Explicit refresh discards it and asks for current saved evidence.
+  const operationEffective = signal<{ value?: SettingsEffective } | null>(null);
+  const effective = () => operationEffective() ? operationEffective()!.value : config()?.effective;
+  const probeMessage = signal("");
+  const discoveredModels = signal<string[]>([]);
+  const fields = (): SettingsField[] => (schema()?.fields ?? config()?.schema?.fields ?? []) as SettingsField[];
   const items = (): ConfigItem[] => config()?.items ?? [];
   const itemByKey = (key: string) => items().find((item) => item.key === key);
   const fieldByKey = (key: string) => fields().find((field) => field.key === key);
@@ -903,7 +944,16 @@ function SystemConfigPanel() {
     if (edited === undefined) delete next[key];
     else next[key] = edited;
     draft.set(next);
+    probeMessage.set("");
+    discoveredModels.set([]);
     issues.set(issues().filter((issue) => issue.key !== key));
+  };
+  const clearSecret = (key: string) => {
+    const type = fieldByKey(key)?.type;
+    draft.set({ ...draft(), [key]: type === "array" ? "[]" : type === "object" ? "{}" : "" });
+    issues.set(issues().filter((issue) => issue.key !== key));
+    probeMessage.set("");
+    discoveredModels.set([]);
   };
 
   const valueText = (item: ConfigItem): string => {
@@ -922,7 +972,25 @@ function SystemConfigPanel() {
       const parsed = Number(raw);
       return Number.isFinite(parsed) ? parsed : raw;
     }
+    if (type === "array" || type === "object") {
+      try { return JSON.parse(raw); } catch { return raw; }
+    }
     return raw;
+  };
+  const structured = (key: string): unknown => coerceValue(key, valueText(itemByKey(key) ?? { key, value: fieldByKey(key)?.default }));
+  const fallbackIds = (): string[] => {
+    const value = structured("llm_fallback_providers");
+    return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
+  };
+  const fallbackOptions = () => (fieldByKey("llm_fallback_providers")?.items?.enum ?? []).filter(id => !fallbackIds().includes(id)).map(id => ({ value: id, title: id }));
+  const moveFallback = (id: string) => {
+    const ids = [...fallbackIds()];
+    const index = ids.indexOf(id);
+    if (index > 0) { [ids[index - 1], ids[index]] = [ids[index], ids[index - 1]]; edit("llm_fallback_providers", JSON.stringify(ids)); }
+  };
+  const pluginValues = (): Record<string, boolean> => {
+    const value = structured("plugin_enabled");
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, boolean> : {};
   };
 
   const pendingItems = (): ConfigItem[] => {
@@ -942,6 +1010,14 @@ function SystemConfigPanel() {
       const raw = valueText(item);
       const original = itemByKey(item.key);
       const existingSecret = original && isSecret(original) && (original.raw_value_exists ?? (original.value !== null && original.value !== undefined && original.value !== ""));
+      if (item.key in draft() && (field?.type === "array" || field?.type === "object")) {
+        const value = coerceValue(item.key, raw);
+        const valid = field.type === "array"
+          ? Array.isArray(value) && value.every(entry => typeof entry === "string" && (!field.items?.enum || field.items.enum.includes(entry)))
+          : !!value && typeof value === "object" && !Array.isArray(value) && Object.entries(value).every(([key, entry]) => item.key === "plugin_enabled" ? typeof entry === "boolean" && (field.allowed_keys ?? []).includes(key) : typeof entry === "string");
+        if (!valid) errors.push({ key: item.key, message: field.type === "array" ? "请输入字符串数组 JSON" : item.key === "plugin_enabled" ? "请选择已注册的 LLM 路由开关" : "请输入字符串值对象 JSON" });
+      }
+      if (item.key in draft() && field?.enum && !field.enum.includes(raw)) errors.push({ key: item.key, message: "请选择服务端提供的选项" });
       if (field?.required && !raw.trim() && !existingSecret) errors.push({ key: item.key, message: "此项为必填项" });
       if (field?.type === "number" && (item.key in draft() || raw.trim()) && (!raw.trim() || !Number.isFinite(Number(raw)))) errors.push({ key: item.key, message: "请输入有效数字" });
       if (item.key === "scheduler_interval_minutes" && raw.trim() && (!Number.isInteger(Number(raw)) || Number(raw) < 1)) errors.push({ key: item.key, message: "调度间隔必须为至少 1 分钟的整数" });
@@ -951,6 +1027,51 @@ function SystemConfigPanel() {
     issues.set(errors);
     if (errors.length) message.set("请修正字段旁的配置问题");
     return errors.length === 0;
+  };
+
+  const checkDraft = async (kind: "discover" | "smoke") => {
+    if (blocked() || !localValid()) return;
+    let body: Record<string, unknown>;
+    if (kind === "smoke") {
+      body = { items: pendingItems(), mode: "chat", model: valueText(itemByKey("llm_model") ?? { key: "llm_model", value: "" }) || undefined };
+    } else {
+      // Discovery accepts only explicit edits, never saved redacted credentials or an inferred protocol.
+      const protocolValue = structured("llm_protocol");
+      const protocol = typeof protocolValue === "string" ? protocolValue.trim() : "";
+      if (!protocol) {
+        probeMessage.set("请先显式选择协议后再发现模型；不会猜测默认协议。");
+        return;
+      }
+      const key = draft().llm_api_key?.trim();
+      const keys = draft().llm_api_keys ? (coerceValue("llm_api_keys", draft().llm_api_keys) as string[]).map(key => key.trim()).filter(Boolean) : [];
+      const headers = draft().llm_extra_headers ? coerceValue("llm_extra_headers", draft().llm_extra_headers) as Record<string, string> : {};
+      if (key === "***" || keys.includes("***") || Object.values(headers).includes("***") || (!key && !keys.length && protocol !== "ollama")) {
+        probeMessage.set("模型发现需要显式草稿凭据；不会读取已保存的密钥。");
+        return;
+      }
+      body = { protocol, base_url: structured("llm_base_url"), api_key: key || undefined, api_keys: keys, extra_headers: headers };
+    }
+    busy.set(kind);
+    probeMessage.set("");
+    discoveredModels.set([]);
+    try {
+      const result = await request<DraftProbe>(kind === "smoke" ? "/api/v1/system/config/generation-backends/smoke-test" : "/api/v1/system/config/llm/discover-models", { method: "POST", body });
+      if (result.success) {
+        if (kind === "discover") {
+          discoveredModels.set(result.models ?? []);
+          probeMessage.set(`已发现 ${result.models?.length ?? 0} 个模型；选择后仅修改草稿。`);
+        } else probeMessage.set("草稿测试通过，仅验证 chat；未保存或应用。vision / tools 未测试。");
+      } else if (result.supported === false || result.error_code === "unsupported") {
+        probeMessage.set(kind === "smoke" ? "草稿测试不支持（unsupported），未保存或应用。" : "模型发现不支持（unsupported），请手动填写模型。");
+      } else {
+        // Never display provider messages or arbitrary diagnostics.
+        const knownCodes = ["not_configured", "build_failed", "unauthorized", "rate_limited", "invalid_request", "upstream_error", "transport_error", "invalid_response", "budget_exceeded", "internal_error"];
+        const code = knownCodes.includes(result.error_code ?? "") ? result.error_code : "request_failed";
+        probeMessage.set(`${kind === "smoke" ? "草稿测试" : "模型发现"}失败（${code}）${result.retryable ? "，可手动重试" : ""}；未保存或应用。`);
+      }
+    } catch (error) {
+      probeMessage.set(settingsFailure(error));
+    } finally { busy.set(""); }
   };
 
   const validate = async () => {
@@ -996,16 +1117,17 @@ function SystemConfigPanel() {
       const result = await updateSystemConfig({
         config_version: config()?.config_version,
         items: pending,
-      });
+      }) as SystemConfigUpdateResult & { effective?: SettingsEffective };
+      operationEffective.set({ value: result.effective });
       draft.set({});
       addedKey.set("");
       addedValue.set("");
-      message.set(`已保存 ${result.updated_count} 项配置。服务商及通知等配置可能需要重启服务端后生效。`);
+      message.set(`已保存 ${result.updated_count} 项配置。${effectiveSummary(result.effective)}`);
       toast("配置已保存", { kind: "success", description: `更新 ${result.updated_count} 项` });
       config.refetch();
     } catch (err) {
       actionError.set(err);
-      const detail = configFailureMessage(err);
+      const detail = settingsFailure(err);
       message.set(detail);
       toast("保存配置失败", { kind: "error", description: detail });
     } finally {
@@ -1074,7 +1196,8 @@ function SystemConfigPanel() {
       const result = await importSystemConfig({
         content,
         config_version: preview.version,
-      });
+      }) as SystemConfigImportResult & { effective?: SettingsEffective };
+      operationEffective.set({ value: result.effective });
       importText.set("");
       draft.set({});
       message.set(`已导入 ${result.imported_count} 项配置`);
@@ -1082,7 +1205,7 @@ function SystemConfigPanel() {
       config.refetch();
     } catch (err) {
       actionError.set(err);
-      const detail = configFailureMessage(err);
+      const detail = settingsFailure(err);
       message.set(detail);
       toast("导入配置失败", { kind: "error", description: detail });
     } finally {
@@ -1121,13 +1244,13 @@ function SystemConfigPanel() {
       <If when={actionError()}>
         <Alert variant={isServiceUnavailable(actionError()) ? "warning" : "destructive"} icon="triangle-alert" role="alert">
           <AlertTitle>{isServiceUnavailable(actionError()) ? "配置操作暂不可用（503）" : "配置操作未完成"}</AlertTitle>
-          <AlertDescription>{configFailureMessage(actionError())} 草稿保留在当前页；离开页面前请留意未保存的修改。</AlertDescription>
+          <AlertDescription>{settingsFailure(actionError())} 草稿保留在当前页；离开页面前请留意未保存的修改。</AlertDescription>
           <AlertAction>
             <Button variant="outline" size="sm" disabled={!!busy()} onPress={() => {
               if (errorStatus(actionError()) === 401) navigate("login");
               else if (retryAction() === "validate") void validate();
               else if (retryAction() === "export") void doExport();
-              else { config.refetch(); schema.refetch(); }
+              else { operationEffective.set(null); config.refetch(); schema.refetch(); }
             }} accessibilityLabel={errorStatus(actionError()) === 401 ? "重新登录以恢复配置操作" : retryAction() ? "重试配置只读操作" : "刷新并核对配置"}>
               {errorStatus(actionError()) === 401 ? "重新登录" : retryAction() ? "重试" : "刷新并核对"}
             </Button>
@@ -1136,6 +1259,27 @@ function SystemConfigPanel() {
       </If>
 
       <If when={config() && !config.error() && schemaReady()}>
+        <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+          <Text class="text-sm font-medium text-foreground">{effectiveSummary(effective())}</Text>
+          <Text class="text-xs text-muted-foreground">逐项状态只对应已保存值，不代表当前草稿。不支持的配置不能通过重启生效。</Text>
+          <Each of={(effective()?.fields ?? []).filter(field => !rows().some(item => item.key === field.key))} key={field => field.key}>
+            {(field) => <View class="gap-1"><Badge variant={effectiveTone(field())} accessibilityLabel={`${field().key} · ${effectiveLabel(field())}`}>{field().key} · {effectiveLabel(field())}</Badge><Text class="text-xs text-muted-foreground">{field().reason}</Text></View>}
+          </Each>
+        </View>
+        <If when={fieldByKey("llm_provider")}>
+          <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-3">
+            <Text class="text-sm font-medium text-foreground">临时 LLM 草稿检查</Text>
+            <Text class="text-xs text-muted-foreground">测试会向草稿目标发送请求，可能产生费用；不会保存配置或替换运行时。仅检查所选服务商，不验证环境备用服务商；Agent / Rig 仍由环境管理。</Text>
+            <View class="flex-row flex-wrap gap-2">
+              <Button variant="outline" size="sm" disabled={blocked()} loading={busy() === "smoke"} onPress={() => checkDraft("smoke")} accessibilityLabel="测试临时草稿">测试临时草稿</Button>
+              <Button variant="outline" size="sm" disabled={blocked()} loading={busy() === "discover"} onPress={() => checkDraft("discover")} accessibilityLabel="发现草稿模型">发现模型</Button>
+            </View>
+            <If when={probeMessage()}><Text class="text-xs text-muted-foreground" role="status">{probeMessage()}</Text></If>
+            <If when={discoveredModels().length > 0}>
+              <Select items={discoveredModels().map(id => ({ value: id, title: id }))} value={null} placeholder="选择发现的模型" disabled={!!busy()} accessibilityLabel="发现的模型" onChange={({ value }) => { if (value && !busy()) edit("llm_model", value); }} />
+            </If>
+          </View>
+        </If>
         <View class="gap-3 rounded-(--radius-md) border border-border bg-card p-4">
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-sm font-medium text-foreground">配置项</Text>
@@ -1149,6 +1293,9 @@ function SystemConfigPanel() {
               <View class="gap-1 border-t border-border pt-3">
                 <View class="flex-row flex-wrap items-center gap-2">
                   <Text class="font-mono text-xs font-medium text-foreground">{item().key}</Text>
+                  <Each of={(effective()?.fields ?? []).filter(field => field.key === item().key)} key={field => field.key}>
+                    {(field) => <Badge variant={effectiveTone(field())} accessibilityLabel={`${field().key} · ${effectiveLabel(field())}`}>{effectiveLabel(field())}</Badge>}
+                  </Each>
                   <If when={isSecret(item())}>
                     <Badge variant="warning">敏感值已隐藏</Badge>
                   </If>
@@ -1162,9 +1309,37 @@ function SystemConfigPanel() {
                 <If when={fieldByKey(item().key)?.type === "number" && !isSecret(item())}>
                   <NumberInput value={valueText(item()).trim() ? Number(valueText(item())) : null} onChange={({ value }) => edit(item().key, value === null ? "" : String(value))} invalid={fieldIssues(item().key).length > 0} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} />
                 </If>
-                <If when={isSecret(item()) || !["boolean", "number"].includes(fieldByKey(item().key)?.type ?? "string")}>
-                  <Input value={valueText(item())} onChange={({ value }) => edit(item().key, value)} masked={isSecret(item())} autoCorrect={false} invalid={fieldIssues(item().key).length > 0} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} placeholder={isSecret(item()) ? "留空保留已保存的敏感值" : "输入配置值"} />
+                <If when={fieldByKey(item().key)?.enum && !isSecret(item())}>
+                  <Select items={(fieldByKey(item().key)?.enum ?? []).map(value => ({ value, title: value }))} value={valueText(item()) || null} onChange={({ value }) => { if (value !== null) edit(item().key, value); }} disabled={!!busy() || !fieldByKey(item().key)?.enum?.length} invalid={fieldIssues(item().key).length > 0} accessibilityLabel={`配置值 ${item().key}`} placeholder="没有已注册的选项" />
                 </If>
+                <If when={item().key === "plugin_enabled" && fieldByKey(item().key)?.allowed_keys}>
+                  <Each of={fieldByKey(item().key)?.allowed_keys ?? []} key={id => id}>
+                    {(id) => <View class="flex-row items-center justify-between gap-2"><Text class="text-xs text-foreground">{id()}</Text><Switch checked={pluginValues()[id()] !== false} disabled={!!busy()} accessibilityLabel={`路由开关 ${id()}`} onChange={({ checked }) => edit("plugin_enabled", JSON.stringify({ ...pluginValues(), [id()]: checked }))} /></View>}
+                  </Each>
+                  <Text class="text-xs text-muted-foreground">仅控制已注册 LLM 服务商的路由；不是 worker 生命周期开关。所选服务商关闭时，插件开关不能覆盖它。</Text>
+                </If>
+                <If when={item().key === "llm_fallback_providers" && fieldByKey(item().key)?.items?.enum}>
+                  <Each of={fallbackIds()} key={id => id}>
+                    {(id, index) => <View class="flex-row flex-wrap items-center gap-2"><Text class="min-w-0 flex-1 text-xs text-foreground">{index() + 1}. {id()}</Text><Button size="xs" variant="ghost" disabled={!!busy() || index() === 0} accessibilityLabel={`提前备用 ${id()}`} onPress={() => moveFallback(id())}>提前</Button><Button size="xs" variant="ghost" disabled={!!busy()} accessibilityLabel={`移除备用 ${id()}`} onPress={() => edit("llm_fallback_providers", JSON.stringify(fallbackIds().filter(value => value !== id())))}>移除</Button></View>}
+                  </Each>
+                  <Select items={fallbackOptions()} value={null} accessibilityLabel="添加备用服务商" placeholder="添加备用服务商" disabled={!!busy() || !fallbackOptions().length} onChange={({ value }) => { if (value) edit("llm_fallback_providers", JSON.stringify([...fallbackIds(), value])); }} />
+                  <Text class="text-xs text-muted-foreground">按顺序尝试其他已配置的注册服务商；这里只调整顺序，不为备用服务商设置凭据。</Text>
+                </If>
+                <If when={isSecret(item()) || (!["boolean", "number"].includes(fieldByKey(item().key)?.type ?? "string") && !fieldByKey(item().key)?.enum && !(item().key === "plugin_enabled" && fieldByKey(item().key)?.allowed_keys) && !(item().key === "llm_fallback_providers" && fieldByKey(item().key)?.items?.enum))}>
+                  <Input value={valueText(item())} onChange={({ value }) => edit(item().key, value)} masked={isSecret(item())} autoCorrect={false} invalid={fieldIssues(item().key).length > 0} disabled={!!busy()} accessibilityLabel={`配置值 ${item().key}`} placeholder={isSecret(item()) ? "留空保留；使用清空按钮删除已保存值" : ["array", "object"].includes(fieldByKey(item().key)?.type ?? "") ? "输入 JSON" : "输入配置值"} />
+                </If>
+                <If when={isSecret(item())}>
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <Button variant="ghost" size="xs" disabled={!!busy()} accessibilityLabel={`清空敏感值 ${item().key}`} onPress={() => clearSecret(item().key)}>清空已保存值</Button>
+                    <If when={draft()[item().key] === "" || draft()[item().key] === "[]" || draft()[item().key] === "{}"}><Text class="text-xs text-warning">保存后清空</Text></If>
+                    <If when={item().key in draft()}><Button variant="ghost" size="xs" disabled={!!busy()} accessibilityLabel={`保留敏感值 ${item().key}`} onPress={() => edit(item().key, "")}>撤销敏感值修改</Button></If>
+                  </View>
+                  <If when={fieldByKey(item().key)?.type === "array"}><Text class="text-xs text-muted-foreground">JSON 字符串数组，按顺序轮换密钥；*** 按索引保留旧值，[] 清空。模型发现不接受掩码。</Text></If>
+                  <If when={fieldByKey(item().key)?.type === "object"}><Text class="text-xs text-muted-foreground">JSON 对象，请求头值须为字符串；空对象清空，掩码保留原值。更换目标前清空或替换认证信息。</Text></If>
+                </If>
+                <Each of={(effective()?.fields ?? []).filter(field => field.key === item().key)} key={field => field.key}>
+                  {(field) => <Text class="text-xs text-muted-foreground">{field().reason}</Text>}
+                </Each>
                 <Each of={fieldIssues(item().key)} key={(issue) => issue.key}>
                   {(issue) => <Text class="text-xs text-destructive" role="alert">{issue().message}</Text>}
                 </Each>
@@ -1211,7 +1386,7 @@ function SystemConfigPanel() {
               <Text class="text-sm text-current">保存配置</Text>
             </Button>
             <View class="flex-1" />
-            <Button variant="ghost" size="sm" disabled={!!busy()} loading={config.loading() || schema.loading()} onPress={() => { config.refetch(); schema.refetch(); }} accessibilityLabel="刷新系统配置">
+            <Button variant="ghost" size="sm" disabled={!!busy()} loading={config.loading() || schema.loading()} onPress={() => { operationEffective.set(null); config.refetch(); schema.refetch(); }} accessibilityLabel="刷新系统配置">
               <Text class="text-sm text-current">刷新</Text>
             </Button>
           </View>
@@ -1227,8 +1402,9 @@ function SystemConfigPanel() {
 
         <View class="gap-2 rounded-(--radius-md) border border-border bg-card p-4">
           <Text class="text-sm font-medium text-foreground">导入与导出配置</Text>
-          <Text class="text-xs text-muted-foreground">导入会覆盖同名项，没有自动备份。导出接口可能返回明文凭据，本页仅展示所有值均隐藏的预览，不提供原始敏感文件下载。</Text>
-          {/* TODO: backend redacted export / secure local backup download contract. */}
+          <Text class="text-xs text-muted-foreground">导入会覆盖同名项，没有自动备份。普通导出由服务端递归脱敏，本页进一步隐藏所有值，不能用作凭据备份。</Text>
+          <Text class="text-xs text-warning">原始备份不可用：缺少独立桌面授权。</Text>
+          <Text class="text-xs text-muted-foreground">登录状态、关闭登录保护或桌面请求头都不能授权原始导入 / 导出。</Text>
           <Textarea
             autoCorrect={false}
             autoCapitalize="none"
@@ -1250,7 +1426,7 @@ function SystemConfigPanel() {
             <AlertDialogContent size="sm">
               <AlertDialogHeader>
                 <AlertDialogTitle>确认配置导入？</AlertDialogTitle>
-                <AlertDialogDescription>仅预览键名，不显示配置值。最终确认后覆盖同名配置；未列出的配置保留。服务商与通知等变更可能需要重启生效。</AlertDialogDescription>
+                <AlertDialogDescription>仅预览键名，不显示配置值。最终确认后覆盖同名配置；未列出的配置保留。保存不代表生效，请核对导入后的逐项状态；不支持的配置不能通过重启生效。</AlertDialogDescription>
               </AlertDialogHeader>
               <Text class="text-sm text-foreground">覆盖 {importPreview()?.keys.filter((key) => !!itemByKey(key)).length ?? 0} 项 · 新增 {importPreview()?.keys.filter((key) => !itemByKey(key)).length ?? 0} 项</Text>
               <Scroll style={{ maxHeight: 200 }}>

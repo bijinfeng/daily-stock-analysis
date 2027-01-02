@@ -14,19 +14,19 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dsa_service_api::{
-    apply_system_config_keys, persist_system_auth_config_tx, validate_system_auth_config, ApiError,
-    ApiState, AuthMutationLock,
+    ApiError, ApiState, AuthMutationLock, apply_system_config_keys, persist_system_auth_config_tx,
+    validate_system_auth_config,
 };
 use dsa_service_config::{
     common_schema, config_version, load_system_config, load_watchlist, now_utc,
 };
 use dsa_service_storage::Database;
 use llm_core::{ChatMessage, ChatRequest, LlmRegistry};
-use notify_core::service::{NotifyService, SendOptions};
 use notify_core::NotificationMessage;
+use notify_core::service::{NotifyService, SendOptions};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 static SCHEDULER_RUNNING: AtomicBool = AtomicBool::new(false);
 static SCHEDULER_LAST_RUN: Mutex<Option<String>> = Mutex::new(None);
@@ -58,9 +58,8 @@ pub fn scheduler_settings(db: &Database) -> SchedulerSettings {
 }
 
 /// One scheduled job: runs a full cycle and returns its JSON stats report.
-pub type SchedulerJob = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync,
->;
+pub type SchedulerJob =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync>;
 
 pub struct SchedulerBusy;
 
@@ -154,9 +153,9 @@ impl Scheduler {
                 .and_then(|guard| guard.clone())
                 .or_else(|| {
                     let last = last_run_at.as_deref()?;
-                    chrono::DateTime::parse_from_rfc3339(last).ok().map(|stamp| {
-                        (stamp + chrono::Duration::minutes(interval)).to_rfc3339()
-                    })
+                    chrono::DateTime::parse_from_rfc3339(last)
+                        .ok()
+                        .map(|stamp| (stamp + chrono::Duration::minutes(interval)).to_rfc3339())
                 })
         } else {
             None
@@ -247,28 +246,11 @@ fn save_system_config_tx(
     Ok(())
 }
 
-fn is_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    lower.contains("token")
-        || lower.contains("password")
-        || lower.contains("secret")
-        || lower.ends_with("_key")
-        || lower == "api_key"
-}
-
-fn redact_value(key: &str, value: &Value) -> (Value, bool) {
-    if is_secret_key(key) {
-        let exists = match value {
-            Value::Null => false,
-            Value::String(text) => !text.is_empty(),
-            _ => true,
-        };
-        if exists {
-            return (Value::String("***".into()), true);
-        }
-    }
-    (value.clone(), false)
-}
+use dsa_service_config::{is_secret_key, redact_config_value as redact_value};
+mod effective;
+pub use effective::{
+    EffectiveConfig, LlmSettingsBuildError, LlmSettingsBuilder, apply_effective_config,
+};
 
 fn config_items(values: &BTreeMap<String, Value>) -> Vec<Value> {
     values
@@ -353,16 +335,57 @@ fn schema_fields() -> Vec<Value> {
         })
         .collect();
     fields.extend(extra_schema_fields());
+    fields.extend(vec![
+        json!({"key":"llm_protocol","type":"string","secret":false,"enum":["openai","anthropic","gemini","ollama","azure"],"description":"HTTP wire protocol; cloud signing and local CLI are unsupported by saved settings"}),
+        json!({"key":"llm_api_keys","type":"array","items":{"type":"string"},"secret":true,"default":[],"description":"Ordered API keys; masked entries preserve saved keys by index"}),
+        json!({"key":"llm_extra_headers","type":"object","secret":true,"default":{},"description":"Additional request headers; values are redacted"}),
+        json!({"key":"llm_enabled","type":"boolean","secret":false,"default":true,"description":"Enable the selected provider routing gate"}),
+        json!({"key":"llm_fallback_providers","type":"array","items":{"type":"string"},"secret":false,"default":[],"description":"Provider priority after the preferred provider; other configured registry providers remain fallback candidates"}),
+        json!({"key":"plugin_enabled","type":"object","secret":false,"default":{},"description":"Only registered LLM provider routing gates; not worker start/stop"}),
+    ]);
+    fields
+}
+
+fn schema_fields_for_state(state: &ApiState) -> Vec<Value> {
+    let mut fields = schema_fields();
+    let ids = state
+        .extension::<LlmRegistry>()
+        .map(|r| r.ids())
+        .unwrap_or_default();
+    for field in &mut fields {
+        match field["key"].as_str().unwrap_or("") {
+            "llm_provider" => field["enum"] = json!(ids),
+            "llm_fallback_providers" => field["items"]["enum"] = json!(ids),
+            "plugin_enabled" => {
+                field["allowed_keys"] = json!(
+                    state
+                        .host
+                        .report()
+                        .statuses
+                        .iter()
+                        .filter(|s| s.id.starts_with("llm."))
+                        .map(|s| s.id.clone())
+                        .collect::<Vec<_>>()
+                )
+            }
+            _ => (),
+        }
+    }
     fields
 }
 
 fn schema_type(key: &str) -> Option<&'static str> {
     match key {
-        "admin_auth_enabled" | "scheduler_enabled" | "screening_enabled"
-        | "portfolio_fx_refresh_enabled" => Some("boolean"),
+        "admin_auth_enabled"
+        | "scheduler_enabled"
+        | "screening_enabled"
+        | "portfolio_fx_refresh_enabled"
+        | "llm_enabled" => Some("boolean"),
         "scheduler_interval_minutes" | "news_intel_retention_days" => Some("number"),
         "listen_addr" | "log_level" | "llm_provider" | "llm_model" | "llm_base_url"
-        | "agent_backend" => Some("string"),
+        | "agent_backend" | "llm_protocol" => Some("string"),
+        "llm_api_keys" | "llm_fallback_providers" => Some("array"),
+        "llm_extra_headers" | "plugin_enabled" => Some("object"),
         "llm_api_key" => Some("secret"),
         _ => None,
     }
@@ -375,6 +398,12 @@ fn validate_values(values: &BTreeMap<String, Value>) -> Vec<Value> {
             issues.push(json!({"key": key, "message": "key must not be empty"}));
             continue;
         }
+        if key == "scheduler_interval_minutes"
+            && !value.as_i64().is_some_and(|minutes| minutes > 0)
+        {
+            issues.push(json!({"key":key,"message":"scheduler interval must be a positive i64 integer"}));
+            continue;
+        }
         let Some(expected) = schema_type(key) else {
             continue;
         };
@@ -382,6 +411,18 @@ fn validate_values(values: &BTreeMap<String, Value>) -> Vec<Value> {
             "boolean" => value.is_boolean(),
             "number" => value.is_number(),
             "string" | "secret" => value.is_string(),
+            "array" => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string)),
+            "object" => value.as_object().is_some_and(|map| {
+                map.values().all(|v| {
+                    if key == "plugin_enabled" {
+                        v.is_boolean()
+                    } else {
+                        v.is_string()
+                    }
+                })
+            }),
             _ => true,
         };
         if !matches {
@@ -394,8 +435,95 @@ fn validate_values(values: &BTreeMap<String, Value>) -> Vec<Value> {
     issues
 }
 
+fn validate_destination_binding(
+    previous: &BTreeMap<String, Value>,
+    values: &BTreeMap<String, Value>,
+) -> Result<(), ApiError> {
+    let changed = ["llm_provider", "llm_base_url", "llm_protocol"]
+        .iter()
+        .any(|key| previous.get(*key) != values.get(*key));
+    if !changed {
+        return Ok(());
+    }
+    fn leaves(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(text) if !text.is_empty() => out.push(text.clone()),
+            Value::Array(items) => items.iter().for_each(|value| leaves(value, out)),
+            Value::Object(map) => map.values().for_each(|value| leaves(value, out)),
+            _ => (),
+        }
+    }
+    let mut saved = Vec::new();
+    let mut proposed = Vec::new();
+    for key in ["llm_api_key", "llm_api_keys", "llm_extra_headers"] {
+        if let Some(value) = previous.get(key) {
+            leaves(value, &mut saved);
+        }
+        if let Some(value) = values.get(key) {
+            leaves(value, &mut proposed);
+        }
+    }
+    if saved.iter().any(|secret| proposed.contains(secret)) {
+        return Err(ApiError::bad_request_code(
+            "saved_secret_destination_changed",
+            "Saved credentials are bound to their saved provider, protocol and URL; clear or replace them before changing destination",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_runtime_values(state: &ApiState, values: &BTreeMap<String, Value>) -> Vec<Value> {
+    let mut issues = validate_values(values);
+    let ids = state
+        .extension::<LlmRegistry>()
+        .map(|registry| registry.ids())
+        .unwrap_or_default();
+    if let Some(provider) = values
+        .get("llm_provider")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if !ids.iter().any(|id| id == provider) {
+            issues.push(
+                json!({"key":"llm_provider","message":"Choose a compiled and registered provider"}),
+            );
+        }
+    }
+    if let Some(fallback) = values.get("llm_fallback_providers") {
+        if !fallback.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item.as_str()
+                    .is_some_and(|id| ids.iter().any(|candidate| candidate == id))
+            })
+        }) {
+            issues.push(json!({"key":"llm_fallback_providers","message":"Fallbacks must be registered provider ids"}));
+        }
+    }
+    if let Some(toggles) = values.get("plugin_enabled").and_then(Value::as_object) {
+        let registered = state.host.report().statuses;
+        if toggles
+            .keys()
+            .any(|id| !id.starts_with("llm.") || !registered.iter().any(|status| status.id == *id))
+        {
+            issues.push(json!({"key":"plugin_enabled","message":"Only registered LLM provider routing gates are supported; worker lifecycle controls are unavailable"}));
+        }
+    }
+    if let Some(protocol) = values.get("llm_protocol") {
+        if !protocol
+            .as_str()
+            .is_some_and(|id| ["openai", "anthropic", "gemini", "ollama", "azure"].contains(&id))
+        {
+            issues.push(json!({"key":"llm_protocol","message":"Unsupported protocol"}));
+        }
+    }
+    issues
+}
+
 fn coerce_import_value(key: &str, raw: &str) -> Value {
     match schema_type(key) {
+        Some("array") | Some("object") => {
+            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()))
+        }
         Some("boolean") => match raw.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Value::Bool(true),
             "false" | "0" | "no" | "off" => Value::Bool(false),
@@ -407,7 +535,10 @@ fn coerce_import_value(key: &str, raw: &str) -> Value {
             .map(|value| json!(value))
             .or_else(|_| raw.trim().parse::<f64>().map(|value| json!(value)))
             .unwrap_or_else(|_| Value::String(raw.to_owned())),
-        _ => Value::String(raw.to_owned()),
+        _ => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(|v| v.is_object() || v.is_array())
+            .unwrap_or_else(|| Value::String(raw.to_owned())),
     }
 }
 
@@ -427,12 +558,14 @@ async fn get_config(
     let mut payload = json!({
         "config_version": version,
         "items": config_items(&values),
+        "effective": effective::snapshot(&state, &values),
+        "capabilities": {"raw_backup":false,"raw_backup_reason":"Independent desktop authorization is unavailable"},
         "values": values.iter().map(|(key, value)| {
             (key.clone(), redact_value(key, value).0)
         }).collect::<BTreeMap<_, _>>(),
     });
     if query.include_schema.unwrap_or(true) {
-        payload["schema"] = json!({ "fields": schema_fields() });
+        payload["schema"] = json!({ "fields": schema_fields_for_state(&state) });
     }
     Ok(Json(payload))
 }
@@ -455,12 +588,15 @@ struct UpdateConfigRequest {
     current_password: Option<String>,
 }
 
-fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(
+    body: &Bytes,
+) -> Result<T, ApiError> {
     if body.is_empty() {
         return Ok(T::default());
     }
-    serde_json::from_slice(body)
-        .map_err(|error| ApiError::bad_request_code("validation_error", format!("invalid JSON body: {error}")))
+    serde_json::from_slice(body).map_err(|error| {
+        ApiError::bad_request_code("validation_error", format!("invalid JSON body: {error}"))
+    })
 }
 
 fn is_runtime_config_key(key: &str) -> bool {
@@ -468,6 +604,32 @@ fn is_runtime_config_key(key: &str) -> bool {
         key.trim(),
         "admin_auth_enabled" | "scheduler_enabled" | "scheduler_interval_minutes"
     )
+}
+
+fn preserve_masks(previous: &Value, draft: &Value, mask: &str) -> Value {
+    match draft {
+        Value::String(text) if text == mask || text == "***" => previous.clone(),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    preserve_masks(previous.get(index).unwrap_or(&Value::Null), item, mask)
+                })
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| {
+                    (
+                        key.clone(),
+                        preserve_masks(previous.get(key).unwrap_or(&Value::Null), item, mask),
+                    )
+                })
+                .collect(),
+        ),
+        _ => draft.clone(),
+    }
 }
 
 fn apply_items(
@@ -490,7 +652,8 @@ fn apply_items(
         if is_mask {
             continue;
         }
-        values.insert(key.to_owned(), item.value.clone());
+        let previous = values.get(key).unwrap_or(&Value::Null);
+        values.insert(key.to_owned(), preserve_masks(previous, &item.value, mask));
         applied_keys.push(key.to_owned());
         updated += 1;
     }
@@ -529,9 +692,12 @@ async fn update_config(
             return Ok(conflict_response(&current));
         }
     }
+    let previous = values.clone();
     let previous_auth_enabled = values.get("admin_auth_enabled").cloned();
-    let (updated, applied_keys) = apply_items(&mut values, &request.items, request.mask_token.as_deref());
-    let issues = validate_values(&values);
+    let (updated, applied_keys) =
+        apply_items(&mut values, &request.items, request.mask_token.as_deref());
+    validate_destination_binding(&previous, &values)?;
+    let issues = validate_runtime_values(&state, &values);
     if !issues.is_empty() {
         return Ok((
             StatusCode::BAD_REQUEST,
@@ -557,25 +723,14 @@ async fn update_config(
     tx.commit().map_err(storage_error)?;
     drop(connection);
     let reload_requested = request.reload_now.unwrap_or(true);
-    let runtime_updated = applied_keys.iter().any(|key| is_runtime_config_key(key));
-    let restart_required = applied_keys.iter().any(|key| !is_runtime_config_key(key))
-        || (runtime_updated && !reload_requested);
-    let reloaded = reload_requested && runtime_updated;
-    if reloaded {
-        apply_system_config_keys(&state, &values, &applied_keys);
-        if applied_keys
-            .iter()
-            .any(|key| matches!(key.trim(), "scheduler_enabled" | "scheduler_interval_minutes"))
-        {
-            if let Some(scheduler) = state.extension::<Scheduler>() {
-                scheduler.wake();
-            }
-        }
-    }
+    let effective = apply_effective_config(&state, &values, &applied_keys, reload_requested);
+    let restart_required = effective["restart_required"].clone();
+    let reloaded = effective["reloaded"].clone();
     let next = config_version(&values);
     Ok(Json(json!({
         "config_version": next,
         "updated_count": updated,
+        "effective": effective,
         "reloaded": reloaded,
         "restart_required": restart_required,
         "config": {
@@ -586,10 +741,10 @@ async fn update_config(
     .into_response())
 }
 
-async fn get_schema() -> Json<Value> {
+async fn get_schema(State(state): State<Arc<ApiState>>) -> Json<Value> {
     Json(json!({
-        "version": "v1",
-        "fields": schema_fields(),
+        "version": "v2",
+        "fields": schema_fields_for_state(&state),
     }))
 }
 
@@ -606,8 +761,10 @@ async fn validate_config(
 ) -> Result<Json<Value>, ApiError> {
     let db = database(&state)?;
     let mut values = load_system_config(&db);
+    let previous = values.clone();
     apply_items(&mut values, &request.items, request.mask_token.as_deref());
-    let issues = validate_values(&values);
+    validate_destination_binding(&previous, &values)?;
+    let issues = validate_runtime_values(&state, &values);
     Ok(Json(json!({
         "valid": issues.is_empty(),
         "issues": issues,
@@ -618,37 +775,47 @@ fn render_env(values: &BTreeMap<String, Value>) -> String {
     let mut lines = Vec::new();
     for (key, value) in values {
         let key = key.to_ascii_uppercase();
-        let rendered = if is_secret_key(&key) {
-            match value {
-                Value::Null => String::new(),
-                Value::String(text) if text.is_empty() => String::new(),
-                _ => "***".to_owned(),
-            }
-        } else {
-            match value {
-                Value::String(text) => text.clone(),
-                Value::Null => String::new(),
-                other => other.to_string(),
-            }
+        let display = redact_value(&key, value).0;
+        let rendered = match display {
+            Value::String(text) => text,
+            Value::Null => String::new(),
+            other => other.to_string(),
         };
         lines.push(format!("{key}={rendered}"));
     }
     lines.join("\n")
 }
 
-async fn export_config(State(state): State<Arc<ApiState>>) -> Result<Json<Value>, ApiError> {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ExportQuery {
+    raw: bool,
+}
+fn raw_backup_denied() -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({"error":"raw_backup_forbidden", "message":"Raw backup requires independent desktop authorization, which is not available"}))).into_response()
+}
+async fn export_config(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    if query.raw {
+        return Ok(raw_backup_denied());
+    }
     let db = database(&state)?;
     let values = load_system_config(&db);
     Ok(Json(json!({
         "config_version": config_version(&values),
         "content": render_env(&values),
         "exported_at": now_utc(),
-    })))
+        "redacted": true,
+    }))
+    .into_response())
 }
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct ImportRequest {
+    raw: bool,
     config_version: Option<String>,
     content: String,
     reload_now: Option<bool>,
@@ -683,10 +850,29 @@ fn parse_env(content: &str) -> BTreeMap<String, Value> {
     parsed
 }
 
+// Secret containers taint every nested value, including arbitrary header names.
+// Empty values and masks are safe: they clear or preserve, never restore a secret.
+fn contains_plaintext_secret(key: &str, value: &Value) -> bool {
+    fn visit(value: &Value, secret: bool) -> bool {
+        match value {
+            Value::Object(map) => map.iter().any(|(key, value)| visit(value, secret || is_secret_key(key))),
+            Value::Array(items) => items.iter().any(|value| visit(value, secret)),
+            Value::String(text) => secret && !text.is_empty() && text != "***",
+            Value::Null => false,
+            _ => secret,
+        }
+    }
+    visit(value, is_secret_key(key))
+}
+
 async fn import_config(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<ImportRequest>,
 ) -> Result<Response, ApiError> {
+    let imported = parse_env(&request.content);
+    if request.raw || imported.iter().any(|(key, value)| contains_plaintext_secret(key, value)) {
+        return Ok(raw_backup_denied());
+    }
     let auth_lock = state.extension::<AuthMutationLock>();
     let _auth_guard = auth_lock
         .as_ref()
@@ -703,19 +889,16 @@ async fn import_config(
             return Ok(conflict_response(&current));
         }
     }
-    let imported = parse_env(&request.content);
+    let previous = values.clone();
     let previous_auth_enabled = values.get("admin_auth_enabled").cloned();
-    let mut restart_required = false;
-    let mut runtime_updated = false;
     let mut imported_keys = Vec::new();
     let mut imported_count = 0;
     for (key, value) in imported {
         if is_secret_key(&key) && value.as_str() == Some("***") {
             continue;
         }
-        runtime_updated |= is_runtime_config_key(&key);
-        restart_required |= !is_runtime_config_key(&key);
         imported_keys.push(key.clone());
+        let value = preserve_masks(values.get(&key).unwrap_or(&Value::Null), &value, "***");
         values.insert(key, value);
         imported_count += 1;
     }
@@ -723,7 +906,8 @@ async fn import_config(
         .iter()
         .any(|key| key.trim() == "admin_auth_enabled")
         && previous_auth_enabled != values.get("admin_auth_enabled").cloned();
-    let issues = validate_values(&values);
+    validate_destination_binding(&previous, &values)?;
+    let issues = validate_runtime_values(&state, &values);
     if !issues.is_empty() {
         return Ok((
             StatusCode::BAD_REQUEST,
@@ -747,22 +931,13 @@ async fn import_config(
     tx.commit().map_err(storage_error)?;
     drop(connection);
     let reload_requested = request.reload_now.unwrap_or(true);
-    restart_required |= runtime_updated && !reload_requested;
-    let reloaded = reload_requested && runtime_updated;
-    if reloaded {
-        apply_system_config_keys(&state, &values, &imported_keys);
-        if imported_keys
-            .iter()
-            .any(|key| matches!(key.trim(), "scheduler_enabled" | "scheduler_interval_minutes"))
-        {
-            if let Some(scheduler) = state.extension::<Scheduler>() {
-                scheduler.wake();
-            }
-        }
-    }
+    let effective = apply_effective_config(&state, &values, &imported_keys, reload_requested);
+    let reloaded = effective["reloaded"].clone();
+    let restart_required = effective["restart_required"].clone();
     Ok(Json(json!({
         "config_version": config_version(&values),
         "imported_count": imported_count,
+        "effective": effective,
         "reloaded": reloaded,
         "restart_required": restart_required,
     }))
@@ -792,23 +967,19 @@ struct LegacyApplyRequest {
 
 fn legacy_import_error(error: import_core::ImportError) -> ApiError {
     match error {
-        import_core::ImportError::PathNotFound(_) => ApiError::not_found_code(
-            "legacy_import_path_not_found",
-            error.to_string(),
-        ),
-        import_core::ImportError::InvalidPath(_) => ApiError::bad_request_code(
-            "invalid_legacy_import_path",
-            error.to_string(),
-        ),
+        import_core::ImportError::PathNotFound(_) => {
+            ApiError::not_found_code("legacy_import_path_not_found", error.to_string())
+        }
+        import_core::ImportError::InvalidPath(_) => {
+            ApiError::bad_request_code("invalid_legacy_import_path", error.to_string())
+        }
         import_core::ImportError::InvalidKind(_) => {
             ApiError::bad_request_code("invalid_import_kind", error.to_string())
         }
         import_core::ImportError::ConfirmRequired => {
             ApiError::unprocessable("应用旧数据导入需要 confirm=true")
         }
-        import_core::ImportError::Validation(_) => {
-            ApiError::unprocessable(error.to_string())
-        }
+        import_core::ImportError::Validation(_) => ApiError::unprocessable(error.to_string()),
         import_core::ImportError::IdentityConflict(ref conflicts) => {
             let message = error.to_string();
             ApiError::conflict_code_with_details(
@@ -833,8 +1004,8 @@ async fn legacy_import_validate(
     Json(request): Json<LegacyValidateRequest>,
 ) -> Result<Json<import_core::ValidateResult>, ApiError> {
     let path = import_core::resolve_source_path(request.path.as_deref());
-    let result = import_core::validate(&path, request.kinds.as_deref())
-        .map_err(legacy_import_error)?;
+    let result =
+        import_core::validate(&path, request.kinds.as_deref()).map_err(legacy_import_error)?;
     Ok(Json(result))
 }
 
@@ -843,17 +1014,14 @@ async fn legacy_import_apply(
     Json(request): Json<LegacyApplyRequest>,
 ) -> Result<Json<import_core::ApplyResult>, ApiError> {
     if !request.confirm {
-        return Err(legacy_import_error(import_core::ImportError::ConfirmRequired));
+        return Err(legacy_import_error(
+            import_core::ImportError::ConfirmRequired,
+        ));
     }
     let db = database(&state)?;
     let path = import_core::resolve_source_path(request.path.as_deref());
-    let result = import_core::apply(
-        &db,
-        &path,
-        request.kinds.as_deref(),
-        request.confirm,
-    )
-    .map_err(legacy_import_error)?;
+    let result = import_core::apply(&db, &path, request.kinds.as_deref(), request.confirm)
+        .map_err(legacy_import_error)?;
     if let Some(scheduler) = state.extension::<Scheduler>() {
         scheduler.wake();
     }
@@ -861,7 +1029,9 @@ async fn legacy_import_apply(
 }
 
 fn llm_status(registry: Option<&LlmRegistry>) -> Value {
-    let descriptors = registry.map(|registry| registry.descriptors()).unwrap_or_default();
+    let descriptors = registry
+        .map(|registry| registry.descriptors())
+        .unwrap_or_default();
     let configured: Vec<&llm_core::ProviderDescriptor> = descriptors
         .iter()
         .filter(|provider| provider.enabled && provider.configured)
@@ -883,9 +1053,12 @@ fn llm_status(registry: Option<&LlmRegistry>) -> Value {
     })
 }
 
-async fn agent_backend_status(State(state): State<Arc<ApiState>>) -> Json<Value> {
-    let registry = state.extension::<LlmRegistry>();
-    Json(llm_status(registry.as_deref()))
+fn unsupported_agent_settings() -> Value {
+    json!({"backend":"agent-core","available":false,"supported":false,"error_code":"unsupported","message":"Agent-core/Rig uses environment-managed configuration; saved LLM registry settings do not configure that separate agent backend"})
+}
+
+async fn agent_backend_status() -> Json<Value> {
+    Json(unsupported_agent_settings())
 }
 
 async fn generation_backend_status(State(state): State<Arc<ApiState>>) -> Json<Value> {
@@ -900,39 +1073,52 @@ struct PreviewRequest {
     mask_token: Option<String>,
 }
 
-fn draft_llm_status(state: &ApiState, body: &Bytes) -> Result<Value, ApiError> {
-    let request: PreviewRequest = parse_optional_json(body)?;
-    let registry = state.extension::<LlmRegistry>();
-    let mut status = llm_status(registry.as_deref());
-    let db = state.extension::<Database>();
-    let mut values = db
+fn draft_values(
+    state: &ApiState,
+    items: &[ConfigItemInput],
+    mask: Option<&str>,
+) -> Result<BTreeMap<String, Value>, ApiError> {
+    let mut values = state
+        .extension::<Database>()
         .as_deref()
         .map(load_system_config)
         .unwrap_or_default();
-    apply_items(&mut values, &request.items, request.mask_token.as_deref());
-    let draft_key = values
-        .get("llm_api_key")
-        .and_then(Value::as_str)
-        .map(|value| !value.trim().is_empty() && value != "***")
-        .unwrap_or(false);
-    let draft_url = values
-        .get("llm_base_url")
-        .and_then(Value::as_str)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false);
-    if !status["available"].as_bool().unwrap_or(false) && (draft_key || draft_url) {
-        status["available"] = json!(true);
-        status["error_code"] = Value::Null;
-        status["message"] = json!("draft configuration looks ready");
+    let previous = values.clone();
+    apply_items(&mut values, items, mask);
+    validate_destination_binding(&previous, &values)?;
+    let issues = validate_runtime_values(state, &values);
+    if !issues.is_empty() {
+        return Err(ApiError::bad_request_code(
+            "validation_failed",
+            "Invalid draft settings",
+        ));
     }
-    Ok(status)
+    Ok(values)
+}
+
+fn draft_llm_status(state: &ApiState, body: &Bytes) -> Result<Value, ApiError> {
+    let request: PreviewRequest = parse_optional_json(body)?;
+    let values = draft_values(state, &request.items, request.mask_token.as_deref())?;
+    let Some(builder) = state.extension::<LlmSettingsBuilder>() else {
+        return Ok(
+            json!({"available":false,"error_code":"unsupported","supported":false,"message":"Isolated draft builder is unavailable"}),
+        );
+    };
+    match (builder.0)(&values, false) {
+        Ok(registry) => Ok(llm_status(Some(&registry))),
+        Err(error) => Ok(
+            json!({"available":false,"error_code":if error == LlmSettingsBuildError::Unsupported {"unsupported"} else {"build_failed"},"supported":error != LlmSettingsBuildError::Unsupported,"message":"Draft provider could not be built; the selected protocol or configuration may be unsupported"}),
+        ),
+    }
 }
 
 async fn agent_backend_preview(
     State(state): State<Arc<ApiState>>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(draft_llm_status(&state, &body)?))
+    let request: PreviewRequest = parse_optional_json(&body)?;
+    let _ = draft_values(&state, &request.items, request.mask_token.as_deref())?;
+    Ok(Json(unsupported_agent_settings()))
 }
 
 async fn generation_backend_preview(
@@ -958,17 +1144,29 @@ async fn smoke_test_generation(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let request: SmokeTestRequest = parse_optional_json(&body)?;
-    let Some(registry) = state.extension::<LlmRegistry>().map(|r| (*r).clone()) else {
-        return Ok(Json(json!({
-            "success": false,
-            "message": "llm registry is not attached",
-            "error": "llm registry is not attached",
-            "error_code": "not_configured",
-            "stage": "validate",
-            "retryable": false,
-            "resolved_model": null,
-            "latency_ms": null,
-        })));
+    let values = draft_values(&state, &request.items, request.mask_token.as_deref())?;
+    let Some(builder) = state.extension::<LlmSettingsBuilder>() else {
+        return Ok(Json(
+            json!({"success":false,"error_code":"unsupported","supported":false,"stage":"validate","retryable":false,"message":"Isolated draft builder is unavailable"}),
+        ));
+    };
+    if request.timeout_seconds.is_some()
+        || request
+            .mode
+            .as_deref()
+            .is_some_and(|mode| mode != "chat" && mode != "generation")
+    {
+        return Ok(Json(
+            json!({"success":false,"error_code":"unsupported","supported":false,"stage":"validate","retryable":false,"message":"Custom timeout or requested probe mode is unsupported"}),
+        ));
+    }
+    let registry = match (builder.0)(&values, false) {
+        Ok(registry) => registry,
+        Err(error) => {
+            return Ok(Json(
+                json!({"success":false,"error_code":if error == LlmSettingsBuildError::Unsupported {"unsupported"} else {"build_failed"},"supported":error != LlmSettingsBuildError::Unsupported,"stage":"validate","retryable":false,"message":"Draft provider could not be built; the selected protocol or configuration may be unsupported"}),
+            ));
+        }
     };
     let available = registry
         .descriptors()
@@ -997,7 +1195,10 @@ async fn smoke_test_generation(
         ..Default::default()
     };
     let outcome = tokio::task::spawn_blocking(move || {
-        registry.chat(request.backend_id.as_deref(), &chat_request)
+        registry.chat(
+            request.backend_id.as_deref().filter(|id| *id != "llm-core"),
+            &chat_request,
+        )
     })
     .await;
     match outcome {
@@ -1013,18 +1214,18 @@ async fn smoke_test_generation(
         }))),
         Ok(Err(error)) => Ok(Json(json!({
             "success": false,
-            "message": error.to_string(),
-            "error": error.to_string(),
+            "message": "Draft provider request failed; inspect the error code",
+            "error": error.code(),
             "error_code": error.code(),
             "stage": "request",
             "retryable": error.provider_retryable(),
             "resolved_model": request.model,
             "latency_ms": started.elapsed().as_millis() as u64,
         }))),
-        Err(error) => Ok(Json(json!({
+        Err(_) => Ok(Json(json!({
             "success": false,
-            "message": error.to_string(),
-            "error": error.to_string(),
+            "message": "Draft provider task failed",
+            "error": "internal_error",
             "error_code": "internal_error",
             "stage": "request",
             "retryable": false,
@@ -1050,6 +1251,14 @@ async fn test_notification_channel(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let request: NotificationTestRequest = parse_optional_json(&body)?;
+    if !request.items.is_empty()
+        || request.timeout_seconds.is_some()
+        || request.mask_token.is_some()
+    {
+        return Ok(Json(
+            json!({"success":false,"error_code":"unsupported","supported":false,"message":"Draft notification credentials and custom timeout are unsupported; notification credentials are environment-only"}),
+        ));
+    }
     let channel = request
         .channel
         .map(|value| value.trim().to_owned())
@@ -1202,7 +1411,9 @@ async fn scheduler_status(State(state): State<Arc<ApiState>>) -> Result<Json<Val
     let db = database(&state)?;
     let settings = scheduler_settings(&db);
     if let Some(scheduler) = state.extension::<Scheduler>() {
-        return Ok(Json(scheduler.status(settings.enabled, settings.interval_minutes)));
+        return Ok(Json(
+            scheduler.status(settings.enabled, settings.interval_minutes),
+        ));
     }
     let last_run = SCHEDULER_LAST_RUN
         .lock()
@@ -1330,7 +1541,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use dsa_plugin_host::PluginHost;
-    use dsa_service_api::{router_with, AuthState, DesktopProof};
+    use dsa_service_api::{AuthState, DesktopProof, router_with};
     use dsa_ui_api::UiRegistry;
     use http_body_util::BodyExt;
     use std::sync::RwLock;
@@ -1353,7 +1564,8 @@ mod tests {
         let db = Arc::new(Database::in_memory().unwrap());
         db.migrate().unwrap();
         let mut auth = AuthState::disabled();
-        auth.credential = Some(dsa_service_security::create_credential("fixture-credential").unwrap());
+        auth.credential =
+            Some(dsa_service_security::create_credential("fixture-credential").unwrap());
         let state = ApiState::new(
             Arc::new(PluginHost::new()),
             Arc::new(RwLock::new(UiRegistry::default())),
@@ -1383,7 +1595,329 @@ mod tests {
             .unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn settings_recursive_redaction_and_mask_roundtrip_preserve_secret_arrays() {
+        let state = state();
+        let payload = json!({"items":[
+            {"key":"llm_api_keys","value":["fixture-one","fixture-two"]},
+            {"key":"nested","value":{"credentials":{"value":"fixture-nested"},"extra_headers":{"X-Auth":"fixture-header"},"model":"m"}}
+        ]});
+        let (_, saved) = call(state.clone(), "PUT", "/api/v1/system/config", Some(payload)).await;
+        let (_, after) = call(state.clone(), "GET", "/api/v1/system/config", None).await;
+        let (_, exported) = call(state.clone(), "GET", "/api/v1/system/config/export", None).await;
+        for output in [saved, after.clone(), exported] {
+            for secret in [
+                "fixture-one",
+                "fixture-two",
+                "fixture-nested",
+                "fixture-header",
+            ] {
+                assert!(
+                    !output.to_string().contains(secret),
+                    "secret leaked in {output}"
+                );
+            }
+        }
+        let (_, result) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({"items":after["items"]})),
+        )
+        .await;
+        assert!(result["config_version"].is_string());
+        let values = load_system_config(&database(&state).unwrap());
+        assert_eq!(
+            values["llm_api_keys"],
+            json!(["fixture-one", "fixture-two"])
+        );
+        assert_eq!(values["nested"]["credentials"]["value"], "fixture-nested");
+    }
+
+    #[tokio::test]
+    async fn correctness_scheduler_interval_requires_a_positive_i64_integer() {
+        let state = state();
+        state.extensions.insert_arc(Scheduler::new(Arc::new(|| Box::pin(async { Ok(json!({})) }))));
+        for value in [json!(0), json!(-1), json!(1.5), json!(1.0), json!(9223372036854775808_u64), json!(1e100)] {
+            let body = json!({"items":[{"key":"scheduler_interval_minutes","value":value}]});
+            let (status, validated) = call(state.clone(), "POST", "/api/v1/system/config/validate", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(validated["valid"], false, "accepted {value}: {validated}");
+            let before = load_system_config(&database(&state).unwrap());
+            let (status, output) = call(state.clone(), "PUT", "/api/v1/system/config", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "accepted {value}: {output}");
+            assert_eq!(load_system_config(&database(&state).unwrap()), before);
+        }
+        for value in [1_i64, 60, i64::MAX] {
+            let body = json!({"items":[{"key":"scheduler_interval_minutes","value":value}]});
+            let (_, validated) = call(state.clone(), "POST", "/api/v1/system/config/validate", Some(body.clone())).await;
+            assert_eq!(validated["valid"], true, "{validated}");
+            let (status, output) = call(state.clone(), "PUT", "/api/v1/system/config", Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{output}");
+            assert_eq!(output["effective"]["fields"][0]["status"], "applied");
+            assert_eq!(scheduler_settings(&database(&state).unwrap()).interval_minutes, value);
+        }
+    }
+
+    #[tokio::test]
+    async fn correctness_portfolio_fx_request_consumer_is_immediately_applied() {
+        let state = state();
+        for value in [true, false] {
+            let (status, output) = call(state.clone(), "PUT", "/api/v1/system/config", Some(json!({"reload_now":false,"items":[{"key":"portfolio_fx_refresh_enabled","value":value}]}))).await;
+            assert_eq!(status, StatusCode::OK, "{output}");
+            assert_eq!(output["effective"]["fields"][0]["supported"], true, "{output}");
+            assert_eq!(output["effective"]["fields"][0]["status"], "applied", "request-time consumer needs no reload: {output}");
+            assert_eq!(load_system_config(&database(&state).unwrap())["portfolio_fx_refresh_enabled"], value);
+            let (_, after) = call(state.clone(), "GET", "/api/v1/system/config", None).await;
+            assert_eq!(after["effective"]["fields"][0]["status"], "applied", "{after}");
+        }
+    }
+
+    #[tokio::test]
+    async fn effective_readback_never_claims_unsupported_or_deferred_values_applied() {
+        let state = state();
+        let (_, saved) = call(state.clone(), "PUT", "/api/v1/system/config", Some(json!({
+            "reload_now":false,"items":[{"key":"scheduler_enabled","value":true},{"key":"notify_token","value":"fixture-token"}]
+        }))).await;
+        assert_eq!(saved["reloaded"], false);
+        let (_, after) = call(state, "GET", "/api/v1/system/config", None).await;
+        let fields = after["effective"]["fields"]
+            .as_array()
+            .expect("typed effective snapshot");
+        let notify = fields
+            .iter()
+            .find(|field| field["key"] == "notify_token")
+            .unwrap();
+        assert_eq!(notify["status"], "failed");
+        assert_eq!(notify["supported"], false);
+        assert!(!after["effective"].to_string().contains("fixture-token"));
+        assert!(
+            fields
+                .iter()
+                .filter(|field| field["key"] == "scheduler_enabled")
+                .all(|field| field["status"] != "applied")
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_credentials_cannot_follow_a_changed_destination_or_unknown_provider() {
+        let state = state();
+        let (_, _) = call(state.clone(), "PUT", "/api/v1/system/config", Some(json!({"items":[
+            {"key":"llm_base_url","value":"http://localhost/saved"}, {"key":"llm_api_key","value":"fixture-bound"}
+        ]}))).await;
+        let before = load_system_config(&database(&state).unwrap());
+        for (method, uri, body) in [
+            (
+                "PUT",
+                "/api/v1/system/config",
+                json!({"items":[{"key":"llm_base_url","value":"http://localhost/other"},{"key":"llm_api_key","value":"***"}]}),
+            ),
+            (
+                "POST",
+                "/api/v1/system/config/generation-backends/status/preview",
+                json!({"items":[{"key":"llm_base_url","value":"http://localhost/other"}]}),
+            ),
+            (
+                "POST",
+                "/api/v1/system/config/import",
+                json!({"content":"LLM_BASE_URL=http://localhost/other"}),
+            ),
+        ] {
+            let (status, result) = call(state.clone(), method, uri, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+            assert_eq!(result["error"], "saved_secret_destination_changed");
+            assert!(!result.to_string().contains("fixture-bound"));
+            assert_eq!(load_system_config(&database(&state).unwrap()), before);
+        }
+        let (status, _) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({"items":[{"key":"llm_provider","value":"unknown-provider"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(load_system_config(&database(&state).unwrap()), before);
+    }
+
+    #[tokio::test]
+    async fn security_plaintext_import_is_denied_by_content_before_any_write() {
+        for content in [
+            "LLM_API_KEY=fixture-import",
+            "LLM_API_KEYS=[\"fixture-import\"]",
+            "LLM_EXTRA_HEADERS={\"Cookie\":\"fixture-import\",\"X-Arbitrary\":\"fixture-custom\"}",
+            "NESTED={\"providers\":[{\"credentials\":{\"value\":\"fixture-import\"}}]}",
+            "NESTED={\"llm_extra_headers\":{\"anything\":\"fixture-import\"}}",
+        ] {
+            for raw in [None, Some(false), Some(true)] {
+                let state = state();
+                let db = database(&state).unwrap();
+                let before = db.connection().unwrap().total_changes();
+                let mut body = json!({"content":format!("STOCK_LIST=000001\n{content}")});
+                if let Some(raw) = raw { body["raw"] = json!(raw); }
+                let (status, output) = call(state.clone(), "POST", "/api/v1/system/config/import", Some(body)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "raw={raw:?}, {output}");
+                assert_eq!(output["error"], "raw_backup_forbidden");
+                assert!(load_system_config(&db).is_empty());
+                assert_eq!(db.connection().unwrap().total_changes(), before, "denial must precede writes");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn security_header_redaction_and_safe_import_roundtrip() {
+        let state = state();
+        let headers = json!({"Cookie":"fixture-cookie", "X-Arbitrary":"fixture-custom"});
+        call(state.clone(), "PUT", "/api/v1/system/config", Some(json!({"items":[
+            {"key":"llm_extra_headers", "value":headers},
+            {"key":"llm_api_keys", "value":["fixture-key"]},
+            {"key":"nested", "value":{"credentials":{"value":"fixture-credential"}}}
+        ]}))).await;
+        let db = database(&state).unwrap();
+        let before = load_system_config(&db);
+        let (_, readback) = call(state.clone(), "GET", "/api/v1/system/config", None).await;
+        let (_, exported) = call(state.clone(), "GET", "/api/v1/system/config/export", None).await;
+        assert_eq!(exported["redacted"], true);
+        for output in [&readback, &exported] {
+            for secret in ["fixture-cookie", "fixture-custom", "fixture-key", "fixture-credential"] {
+                assert!(!output.to_string().contains(secret), "plaintext leaked: {output}");
+            }
+        }
+        let (status, _) = call(state.clone(), "PUT", "/api/v1/system/config", Some(json!({"items":readback["items"]}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, output) = call(state.clone(), "POST", "/api/v1/system/config/import", Some(json!({"content":exported["content"], "raw":false}))).await;
+        assert_eq!(status, StatusCode::OK, "{output}");
+        assert_eq!(load_system_config(&db), before);
+        let (status, output) = call(state, "POST", "/api/v1/system/config/import", Some(json!({"content":"STOCK_LIST=000001\nLLM_EXTRA_HEADERS={\"Cookie\":\"***\",\"X-Arbitrary\":\"***\"}"}))).await;
+        assert_eq!(status, StatusCode::OK, "{output}");
+        assert_eq!(load_system_config(&db)["llm_extra_headers"], headers);
+    }
+
+    #[tokio::test]
+    async fn raw_backup_is_denied_independently_without_writing() {
+        let state = state();
+        let (status, exported) = call(
+            state.clone(),
+            "GET",
+            "/api/v1/system/config/export?raw=true",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{exported}");
+        assert_eq!(exported["error"], "raw_backup_forbidden");
+        let (status, imported) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/import",
+            Some(json!({"raw":true,"content":"LLM_API_KEY=fixture-raw"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{imported}");
+        assert!(load_system_config(&database(&state).unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_application_is_not_reported_as_a_complete_reload() {
+        let state = state();
+        state.extensions.insert_arc(Scheduler::new(Arc::new(|| {
+            Box::pin(async { Ok(json!({})) })
+        })));
+        let (_, result)=call(state.clone(),"PUT","/api/v1/system/config",Some(json!({"items":[{"key":"scheduler_enabled","value":true},{"key":"notify_token","value":"fixture-token"}]}))).await;
+        assert_eq!(result["reloaded"], false, "{result}");
+        assert_eq!(result["effective"]["partially_applied"], true);
+        let (_, after) = call(state, "GET", "/api/v1/system/config", None).await;
+        assert_eq!(after["effective"]["reloaded"], false);
+        assert_eq!(after["effective"]["partially_applied"], true);
+    }
+
+    #[tokio::test]
+    async fn unknown_plugin_enable_is_rejected_before_persistence() {
+        let state = state();
+        let (status, result) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({"items":[{"key":"plugin_enabled","value":{"invented.worker":false}}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert!(load_system_config(&database(&state).unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn env_only_llm_values_and_notification_drafts_are_explicitly_unsupported() {
+        let state = state();
+        let (_, result) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/notification/test-channel",
+            Some(json!({"items":[{"key":"notify_token","value":"fixture-draft"}]})),
+        )
+        .await;
+        assert_eq!(result["error_code"], "unsupported", "{result}");
+        let (_, result) = call(
+            state.clone(),
+            "PUT",
+            "/api/v1/system/config",
+            Some(json!({"items":[{"key":"llm_temperature","value":0.5}]})),
+        )
+        .await;
+        let field = &result["effective"]["fields"][0];
+        assert_eq!(field["supported"], false);
+        assert_eq!(field["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn forged_desktop_headers_do_not_authorize_raw_backup() {
+        let response = router_with(state(), routes())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/config/export?raw=true")
+                    .header("x-dsa-desktop-proof", "forged-proof")
+                    .header("x-dsa-desktop", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn agent_backend_settings_do_not_claim_to_configure_the_env_managed_agent() {
+        let state = state();
+        for (method, uri, body) in [
+            ("GET", "/api/v1/system/config/agent-backends/status", None),
+            (
+                "POST",
+                "/api/v1/system/config/agent-backends/status/preview",
+                Some(json!({})),
+            ),
+        ] {
+            let (_, result) = call(state.clone(), method, uri, body).await;
+            assert_eq!(result["supported"], false, "{result}");
+            assert_eq!(result["error_code"], "unsupported");
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_smoke_without_builder_does_not_fall_through_to_live_registry() {
+        let state = state();
+        let (_, result) = call(
+            state.clone(),
+            "POST",
+            "/api/v1/system/config/generation-backends/smoke-test",
+            Some(json!({"items":[{"key":"llm_api_key","value":"fixture-draft"}]})),
+        )
+        .await;
+        assert_eq!(result["error_code"], "unsupported");
+        assert!(load_system_config(&database(&state).unwrap()).is_empty());
     }
 
     #[tokio::test]
@@ -1408,7 +1942,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{updated}");
         assert_eq!(updated["reloaded"], false);
-        assert_eq!(updated["restart_required"], true);
+        assert_eq!(updated["restart_required"], false);
+        assert!(
+            updated["effective"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["status"] == "failed")
+        );
         let next = updated["config_version"].as_str().unwrap().to_owned();
         assert_ne!(next, version);
 
@@ -1433,7 +1974,8 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(conflict["error"], "config_version_conflict");
 
-        let (status, exported) = call(state.clone(), "GET", "/api/v1/system/config/export", None).await;
+        let (status, exported) =
+            call(state.clone(), "GET", "/api/v1/system/config/export", None).await;
         assert_eq!(status, StatusCode::OK);
         let exported_content = exported["content"].as_str().unwrap();
         assert!(exported_content.contains("LLM_API_KEY=***"));
@@ -1453,6 +1995,9 @@ mod tests {
     #[tokio::test]
     async fn masked_items_do_not_block_runtime_config_application() {
         let state = state();
+        state.extensions.insert_arc(Scheduler::new(Arc::new(|| {
+            Box::pin(async { Ok(json!({})) })
+        })));
         let (status, updated) = call(
             state,
             "PUT",
@@ -1474,6 +2019,9 @@ mod tests {
     #[tokio::test]
     async fn deferred_runtime_config_reports_not_active_yet() {
         let state = state();
+        state.extensions.insert_arc(Scheduler::new(Arc::new(|| {
+            Box::pin(async { Ok(json!({})) })
+        })));
         let (status, updated) = call(
             state,
             "PUT",
@@ -1530,7 +2078,8 @@ mod tests {
     #[tokio::test]
     async fn schema_validate_doctor_and_scheduler_respond() {
         let state = state();
-        let (status, schema) = call(state.clone(), "GET", "/api/v1/system/config/schema", None).await;
+        let (status, schema) =
+            call(state.clone(), "GET", "/api/v1/system/config/schema", None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!schema["fields"].as_array().unwrap().is_empty());
 
@@ -1558,13 +2107,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(scheduler["running"], false);
 
-        let (status, accepted) = call(
-            state,
-            "POST",
-            "/api/v1/system/scheduler/run-now",
-            None,
-        )
-        .await;
+        let (status, accepted) =
+            call(state, "POST", "/api/v1/system/scheduler/run-now", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(accepted["accepted"], true);
     }
@@ -1663,13 +2207,7 @@ mod tests {
         state.extensions.insert_arc(Scheduler::new(slow_job));
         let busy_state = state.clone();
         let first = tokio::spawn(async move {
-            call(
-                busy_state,
-                "POST",
-                "/api/v1/system/scheduler/run-now",
-                None,
-            )
-            .await
+            call(busy_state, "POST", "/api/v1/system/scheduler/run-now", None).await
         });
         tokio::task::yield_now().await;
         let (status, busy) = call(
@@ -1711,11 +2249,7 @@ mod tests {
             "name: momentum\ndisplay_name: Momentum\ndescription: 动量策略\n",
         )
         .unwrap();
-        std::fs::write(
-            root.join("token.json"),
-            r#"{"access_token":"abc"}"#,
-        )
-        .unwrap();
+        std::fs::write(root.join("token.json"), r#"{"access_token":"abc"}"#).unwrap();
         let conn = rusqlite::Connection::open(root.join("stock_analysis.db")).unwrap();
         conn.execute_batch(
             "CREATE TABLE analysis_history (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, name TEXT, created_at TEXT);\n\
@@ -1746,11 +2280,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{scan}");
         assert_eq!(scan["exists"], true);
         assert_eq!(scan["items"].as_array().unwrap().len(), 4);
-        assert!(scan["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["found"] == true));
+        assert!(
+            scan["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["found"] == true)
+        );
 
         let (status, missing_scan) = call(
             state.clone(),
@@ -1795,7 +2331,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
-        assert_eq!(applied["imported"]["env_keys"], json!(["llm_api_key", "log_level"]));
+        assert_eq!(
+            applied["imported"]["env_keys"],
+            json!(["llm_api_key", "log_level"])
+        );
         assert_eq!(applied["imported"]["database"]["rows_total"], 1);
         assert_eq!(applied["imported"]["oauth_tokens"], json!(["token.json"]));
         assert_eq!(applied["imported"]["strategies"], json!(["momentum"]));
@@ -1901,10 +2440,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
         assert_eq!(conflict["error"], "legacy_import_identity_conflict");
-        assert!(conflict["message"]
-            .as_str()
-            .unwrap()
-            .contains("身份冲突"));
+        assert!(conflict["message"].as_str().unwrap().contains("身份冲突"));
         let conflicts = conflict["conflicts"].as_array().unwrap();
         assert_eq!(conflicts.len(), 1, "{conflict}");
         assert_eq!(conflicts[0]["table"], "portfolio_accounts");
