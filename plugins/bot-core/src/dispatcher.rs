@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dsa_service_storage::Database;
 
-use crate::{bot_session_id, BotError, BotMessage, BotReply, BotSessionStore};
+use crate::{BotError, BotMessage, BotReply, BotSessionStore, bot_session_id};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotCommand {
@@ -95,7 +95,7 @@ impl BotDispatcher {
         if !self.sessions.record_inbound(&message)? {
             return Ok(None);
         }
-        let session_id = bot_session_id(&message.platform, &message.chat_id);
+        let session_id = bot_session_id(&message.platform, &message.user_id, &message.chat_id);
         let text = self.respond(&session_id, &message.text).await;
         let reply = BotReply {
             chat_id: message.chat_id.clone(),
@@ -103,8 +103,12 @@ impl BotDispatcher {
             reply_to: (!message.message_id.trim().is_empty()).then(|| message.message_id.clone()),
             markdown: true,
         };
-        self.sessions
-            .record_outbound(&message.platform, &message.chat_id, &reply)?;
+        self.sessions.record_outbound(
+            &message.platform,
+            &message.user_id,
+            &message.chat_id,
+            &reply,
+        )?;
         Ok(Some(reply))
     }
 
@@ -204,25 +208,34 @@ mod tests {
     fn parses_supported_commands_and_prefixes() {
         assert_eq!(parse_command("/help"), BotCommand::Help);
         assert_eq!(parse_command("!status"), BotCommand::Status);
-        assert_eq!(parse_command("/quote 600519"), BotCommand::Quote("600519".into()));
+        assert_eq!(
+            parse_command("/quote 600519"),
+            BotCommand::Quote("600519".into())
+        );
         assert_eq!(
             parse_command("/analyze 000001"),
             BotCommand::Analyze("000001".into())
         );
-        assert_eq!(parse_command("/unknown"), BotCommand::Unknown("unknown".into()));
-        assert_eq!(parse_command("hello there"), BotCommand::Chat("hello there".into()));
+        assert_eq!(
+            parse_command("/unknown"),
+            BotCommand::Unknown("unknown".into())
+        );
+        assert_eq!(
+            parse_command("hello there"),
+            BotCommand::Chat("hello there".into())
+        );
     }
 
     #[tokio::test]
     async fn dispatches_commands_and_free_text() {
         let db = database();
-        let dispatcher = BotDispatcher::new(
-            db.clone(),
-            Arc::new(FakeBackend { chat: true }),
-        );
+        let dispatcher = BotDispatcher::new(db.clone(), Arc::new(FakeBackend { chat: true }));
         assert!(dispatcher.respond("s", "/help").await.contains("/quote"));
         assert_eq!(dispatcher.respond("s", "/status").await, "status: ok");
-        assert_eq!(dispatcher.respond("s", "/quote 600519").await, "quote 600519");
+        assert_eq!(
+            dispatcher.respond("s", "/quote 600519").await,
+            "quote 600519"
+        );
         assert_eq!(
             dispatcher.respond("s", "/analyze 600519").await,
             "analyze 600519"
@@ -237,10 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn free_text_falls_back_to_help_without_agent() {
-        let dispatcher = BotDispatcher::new(
-            database(),
-            Arc::new(FakeBackend { chat: false }),
-        );
+        let dispatcher = BotDispatcher::new(database(), Arc::new(FakeBackend { chat: false }));
         let reply = dispatcher.respond("s", "hello").await;
         assert!(reply.contains("未配置分析助手"));
         assert!(reply.contains("/help"));
@@ -249,10 +259,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_persists_bot_session_and_dedupes_message_ids() {
         let db = database();
-        let dispatcher = BotDispatcher::new(
-            db.clone(),
-            Arc::new(FakeBackend { chat: false }),
-        );
+        let dispatcher = BotDispatcher::new(db.clone(), Arc::new(FakeBackend { chat: false }));
         let message = BotMessage::new("discord", "chan-1", "/status")
             .with_user("user-1")
             .with_message_id("m-1");
@@ -263,11 +270,14 @@ mod tests {
 
         let session_id = dispatcher
             .sessions()
-            .session_for("discord", "chan-1")
+            .session_for("discord", "user-1", "chan-1")
             .unwrap()
             .expect("bot session persisted");
-        assert_eq!(session_id, "bot:discord:chan-1");
-        let history = dispatcher.sessions().history("discord", "chan-1", 10).unwrap();
+        assert_eq!(session_id, "bot:v2:[\"discord\",\"user-1\",\"chan-1\"]");
+        let history = dispatcher
+            .sessions()
+            .history("discord", "user-1", "chan-1", 10)
+            .unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].role, "user");
         assert_eq!(history[1].role, "assistant");
